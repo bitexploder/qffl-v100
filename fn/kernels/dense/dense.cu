@@ -393,7 +393,8 @@ __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, 
 // ptxas could not prove the warps converged either. FMU2: the joint kernel calls it per block of n_warps rows.
 template <int LR = lane_rows>
 __device__ __forceinline__ void route_epilogue(const float * logits, const float * gate, int32_t * ids, float * wts,
-                                               float * sg, uint8_t * sm, int32_t rows, int32_t b0 = 0) {
+                                               float * sg, uint8_t * sm, int32_t rows, int32_t b0 = 0,
+                                               int32_t * sm_ids_out = nullptr) {
     const int32_t lane = lane_id(), w = static_cast<int32_t>(threadIdx.x >> 5);
     if (w >= rows) {
         return;
@@ -529,6 +530,9 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     }
     if (lane < route_used) {
         ids[mb * route_used + lane] = ia;
+        if (sm_ids_out != nullptr) {
+            sm_ids_out[b * route_used + lane] = ia;
+        }
         wts[mb * route_used + lane] = pa * rcp_normal(fmaxf(ws, route_floor)); // in [route_floor, 10]: p <= 1
     } else if (lane == 31) {
         sg[mb] = 1.0f / (1.0f + expf(-g));
@@ -607,7 +611,7 @@ template <fmt F> struct wide_w {
 };
 template <fmt F, int B>
 __device__ __forceinline__ void run_wide(const launch_desc & L, const mat_desc & md, int32_t tile, int32_t kp) {
-    static_assert(F == fmt::bf16 || F == fmt::f32, "a wide format");
+    static_assert(F == fmt::bf16 || F == fmt::f32 || F == fmt_f16, "a wide format");
     constexpr int32_t WB = wide_w<F>::bytes, SK = wide_w<F>::sub_k, LW = wide_w<F>::lane_w;
     const int32_t lane = lane_id();
     const int32_t k = L.k;
@@ -634,7 +638,7 @@ __device__ __forceinline__ void run_wide(const launch_desc & L, const mat_desc &
 #pragma unroll
         for (int32_t b = 0; b < B; ++b) {
             const float4 * xp = reinterpret_cast<const float4 *>(L.xf + b * k + SK * s + LW * lane);
-            if constexpr (F == fmt::bf16) {
+            if constexpr (F == fmt::bf16 || F == fmt_f16) {
                 const float4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
                 const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
@@ -642,8 +646,14 @@ __device__ __forceinline__ void run_wide(const launch_desc & L, const mat_desc &
 #pragma unroll
                     for (int32_t i = 0; i < 4; ++i) {
                         const uint32_t wd = word(v[r], i);
-                        acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
-                        acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        if constexpr (F == fmt::bf16) {
+                            acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        } else {
+                            const float2 hf = __half22float2(*reinterpret_cast<const half2 *>(&wd));
+                            acc[r][b] = fmaf(hf.x, xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(hf.y, xv[2 * i + 1], acc[r][b]);
+                        }
                     }
                 }
             } else {
@@ -824,7 +834,7 @@ __device__ __forceinline__ void run_units(const launch_desc & L, int32_t mi, con
     // the end, read from the parameter bank each unit in the BF16 path (held across it, B = 4 spilled it)
     const auto end = [&](int32_t m) { return m + 1 < L.n_mats ? L.mats[m + 1].unit_base : L.n_units; };
     const int32_t u1 = end(mi);
-    constexpr bool wide = F == fmt::bf16 || F == fmt::f32;
+    constexpr bool wide = F == fmt::bf16 || F == fmt::f32 || F == fmt_f16;
 #pragma unroll 1
     for (int32_t u = first; u < (wide ? end(opaque(mi)) : u1); u += n_grid_warps) {
         const int32_t rel = u - md.unit_base;
@@ -859,7 +869,7 @@ template <bool W32> __device__ __forceinline__ void prefetch_first_unit(const la
     const int32_t tile = gw / md.split, s0 = (gw - tile * md.split) * md.sp;
     const fmt f = static_cast<fmt>(md.f);
     const bool f32 = W32 && f == fmt::f32;
-    if (f == fmt::bf16 || f32) {
+    if (f == fmt::bf16 || f == fmt_f16 || f32) {
         const int32_t row = tile_bf * tile + (lane >> 2);
         if (row < md.m) {
             prefetch_l2(md.w + (int64_t(row) * L.k + int64_t(s0) * step_k) * (f32 ? 4 : 2) + 128 * (lane & 3));
@@ -978,6 +988,11 @@ __device__ __forceinline__ void product_body(const launch_desc & L, const stage_
                     if constexpr (W32) {
                         run_units<fmt::f32, B>(L, mi, x, grid);
                     }
+                    break;
+                case fmt_f16:
+                    run_units<fmt_f16, B>(L, mi, x, grid);
+                    break;
+                default:
                     break;
             }
         }
@@ -1336,12 +1351,38 @@ __device__ __forceinline__ void mma_step(const dec64 & o, int32_t s, bool live, 
     }
 }
 
-// FMS6 (dense.h joint_args::dense_f16): one step s in FP16 on the tensor cores, accumulating in place. A is each
-// weight's value in FP16, the part's scales folded in on the decode lane (the lane's own row, so no shuffles); B is
-// each activation's value code x RN16(d); acc[nt] carries the F32 sums across every part and step of the unit, and
-// the quarters are summed as mma_step's. A is converted once per 16-byte chunk and reused across the n-tiles. live:
-// as mma_step; a quarter that is not live has A = 0 (its tail decode) and takes activation scale 0, its meta not read
-// (the run index can point past the meta array).
+// QFFL7 7B.1: conflict-free swizzle for pre-scaled FP16 activations (16-byte chunks = 8 halves, 4 banks/chunk).
+// For any fixed row b and K % 64 == 0, this is an invertible bijection on idx in [0, K/8) with zero bank conflicts
+// across both Q8_0/Q4_K/Q5_K and Q6_K mma884 quarter-warp lds128 loads.
+__device__ __forceinline__ int32_t swz_f16(int32_t b, int32_t idx) {
+    return idx ^ ((b & 3) | ((((idx >> 3) ^ (idx >> 1)) & 1) << 2));
+}
+
+// QFFL7 7B.1: convert one 32-element activation run (c0, c1 signed int8 codes + scale d) to pre-scaled FP16 ONCE
+// during staging, bitwise identical to mma_step_f16's per-use biased16 -> hsub2(1152) -> hmul2(f16x2(d)).
+__device__ __forceinline__ void stage_f16_run(uint4 c0, uint4 c1, float scale, uint8_t * sm, int32_t b, int32_t j,
+                                              int32_t k) {
+    constexpr uint32_t b1152 = 0x64806480u;
+    const uint32_t xd = mma::f16x2(scale);
+    const auto cvt = [&](uint32_t w) -> uint2 {
+        uint32_t h0, h1;
+        mma::biased16(w ^ 0x80808080u, h0, h1);
+        h0 = mma::hmul2(mma::hsub2(h0, b1152), xd);
+        h1 = mma::hmul2(mma::hsub2(h1, b1152), xd);
+        return make_uint2(h0, h1);
+    };
+    const uint2 p0 = cvt(c0.x), p1 = cvt(c0.y), p2 = cvt(c0.z), p3 = cvt(c0.w);
+    const uint2 p4 = cvt(c1.x), p5 = cvt(c1.y), p6 = cvt(c1.z), p7 = cvt(c1.w);
+    uint4 * dst = reinterpret_cast<uint4 *>(sm + b * (2 * k));
+    dst[swz_f16(b, 4 * j + 0)] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+    dst[swz_f16(b, 4 * j + 1)] = make_uint4(p2.x, p2.y, p3.x, p3.y);
+    dst[swz_f16(b, 4 * j + 2)] = make_uint4(p4.x, p4.y, p5.x, p5.y);
+    dst[swz_f16(b, 4 * j + 3)] = make_uint4(p6.x, p6.y, p7.x, p7.y);
+}
+
+// FMS6 / QFFL7 7B.1: one step s in FP16 on the tensor cores, accumulating in place. A is each weight's value in FP16,
+// the part's scales folded in on the decode lane; B is read directly as pre-scaled FP16 half2 fragments staged once in
+// shared memory (zero inner-loop activation unpack, zero meta loads, zero bank conflicts).
 template <fmt F, int R>
 __device__ __forceinline__ void mma_step_f16(const dec64 & o, int32_t s, bool live, const act & x,
                                              float (&acc)[joint_tiles<R>][8]) {
@@ -1349,7 +1390,6 @@ __device__ __forceinline__ void mma_step_f16(const dec64 & o, int32_t s, bool li
     constexpr bool q6 = F == fmt::q6_k;
     constexpr bool kq = F == fmt::q4_k || F == fmt::q5_k;
     constexpr int32_t NP = q6 ? 4 : 2, WP = 16 / NP; // parts a step, code words a part
-    constexpr uint32_t b1152 = 0x64806480u;           // 1,152 in both halves: biased16's 1,024 + the staging's 128
     const int32_t lane = lane_id();
     const int32_t p = (lane >> 2) & 3, n = mma::frag_row(lane);
 #pragma unroll
@@ -1358,13 +1398,6 @@ __device__ __forceinline__ void mma_step_f16(const dec64 & o, int32_t s, bool li
         const uint32_t fw = mma::f16x2(q6 ? o.d * static_cast<float>(o.sc[g]) : (g ? o.f1 : o.f0));
         const uint32_t mw = kq ? mma::f16x2(-(g ? o.m1 : o.m0)) : 0u;
         const int32_t ch = q6 ? 16 * s + 8 * (p >> 1) + (p & 1) + 2 * g : 16 * s + 4 * p + 2 * g;
-        const int32_t run = q6 ? 8 * s + 4 * (p >> 1) + g : 8 * s + 2 * p + g;
-        uint32_t xd[NT]; // the lane's B column's activation scale d of the run, RN16
-#pragma unroll
-        for (int32_t nt = 0; nt < NT; ++nt) {
-            const int32_t bn = min(8 * nt + n, R - 1);
-            xd[nt] = mma::f16x2(live ? __uint_as_float(mma::lds32(x.meta + bn * (x.k / 32) + run)) : 0.0f);
-        }
 #pragma unroll
         for (int32_t c = 0; c < WP / 4; ++c) {
             uint32_t a[8];
@@ -1385,18 +1418,17 @@ __device__ __forceinline__ void mma_step_f16(const dec64 & o, int32_t s, bool li
                     a[2 * t + 1] = mma::hmul2(hi, fw);
                 }
             }
+            const int32_t idx0 = 2 * (ch + c);
 #pragma unroll
             for (int32_t nt = 0; nt < NT; ++nt) {
                 const int32_t bn = min(8 * nt + n, R - 1);
-                const uint4 v = live ? mma::lds128(x.xs + bn * x.k + 16 * swz(ch + c)) : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-                for (int32_t t = 0; t < 4; ++t) {
-                    uint32_t b0, b1;
-                    mma::biased16(word(v, t), b0, b1); // 1,152 + s
-                    b0 = mma::hmul2(mma::hsub2(b0, b1152), xd[nt]);
-                    b1 = mma::hmul2(mma::hsub2(b1, b1152), xd[nt]);
-                    mma::mma884(acc[nt], a[2 * t], a[2 * t + 1], b0, b1);
-                }
+                const uint8_t * row_p = x.xs + bn * (2 * x.k);
+                const uint4 v0 = live ? mma::lds128(row_p + 16 * swz_f16(bn, idx0)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v1 = live ? mma::lds128(row_p + 16 * swz_f16(bn, idx0 + 1)) : make_uint4(0u, 0u, 0u, 0u);
+                mma::mma884(acc[nt], a[0], a[1], v0.x, v0.y);
+                mma::mma884(acc[nt], a[2], a[3], v0.z, v0.w);
+                mma::mma884(acc[nt], a[4], a[5], v1.x, v1.y);
+                mma::mma884(acc[nt], a[6], a[7], v1.z, v1.w);
             }
         }
     }
@@ -1423,18 +1455,19 @@ __device__ __forceinline__ joint_unit unit_of(const mat_desc & md, int32_t u) {
 }
 
 // the IQ3_S grid in shared memory past the staged activations and meta (joint_kernel), formed where used
-template <int U, int LR> __device__ const __forceinline__ uint32_t * joint_grid(const launch_desc & L) {
-    constexpr int32_t       R = LR * U;
+template <int U, int LR, bool F16 = false>
+__device__ const __forceinline__ uint32_t * joint_grid(const launch_desc & L) {
+    constexpr int32_t R = LR * U;
     extern __shared__ uint4 smem4[];
     const int32_t k = opaque(L.k);
-    return reinterpret_cast<const uint32_t *>(reinterpret_cast<uint8_t *>(smem4) +
-                                              (L.need_xq ? R * k + R * (k / 32) * 16 : 0));
+    const int32_t act_bytes = F16 ? R * (2 * k) : R * k + R * (k / 32) * 16;
+    return reinterpret_cast<const uint32_t *>(reinterpret_cast<uint8_t *>(smem4) + (L.need_xq ? act_bytes : 0));
 }
 
 // the warp's conv_silu scratch: tile_q x R floats past the grid (launch_joint)
-template <int U, int LR> __device__ __forceinline__ float * conv_scratch(const launch_desc & L) {
+template <int U, int LR, bool F16 = false> __device__ __forceinline__ float * conv_scratch(const launch_desc & L) {
     constexpr int32_t R = LR * U;
-    return reinterpret_cast<float *>(const_cast<uint32_t *>(joint_grid<U, LR>(L)) +
+    return reinterpret_cast<float *>(const_cast<uint32_t *>(joint_grid<U, LR, F16>(L)) +
                                      (L.need_grid ? iq3s_grid_bytes / 4 : 0)) +
            static_cast<int32_t>(threadIdx.x >> 5) * tile_q * R;
 }
@@ -1601,7 +1634,7 @@ __device__ __forceinline__ void run_q_joint(const joint_desc & J,
 #pragma unroll 1
         for (int32_t s = s0; s < s_last; ++s) {
             // q and the grid formed again: not held across the step
-            decode<F>(v, (lane_id() >> 2) & 3, kv, F == fmt::iq3_s ? joint_grid<U, LR>(L) : grid, o);
+            decode<F>(v, (lane_id() >> 2) & 3, kv, F == fmt::iq3_s ? joint_grid<U, LR, F16>(L) : grid, o);
             sp += full;
             load_joint<F>(v, sp);
             step_of<F, R, F16>(o, s, true, x, acc);
@@ -1634,7 +1667,7 @@ __device__ __forceinline__ void run_q_joint(const joint_desc & J,
     const bool conv = md.e == static_cast<int32_t>(epi::conv_silu);
     const joint_unit un = unit_of(md, u);
     const int32_t tile = un.tile, kp = un.kp;
-    float *          cx = conv ? conv_scratch<U, LR>(L) : nullptr;
+    float *          cx = conv ? conv_scratch<U, LR, F16>(L) : nullptr;
     // quadpair q writes (conv: into the scratch) or puts its elements e with e & 3 = q
 #pragma unroll
     for (int32_t nt = 0; nt < NT; ++nt) {
@@ -1678,7 +1711,7 @@ __device__ __forceinline__ void run_q_joint(const joint_desc & J,
 // row 5u + i of L.xf. FMS13: lane u's LR rows each run_wide<LR>'s chain, the form of U LR > 15.
 template <fmt F, int U, int LR>
 __device__ __forceinline__ void run_wide_per_lane(const joint_desc & J, const mat_desc & md, int32_t tile, int32_t kp) {
-    static_assert(F == fmt::bf16, "the joint launch's wide format");
+    static_assert(F == fmt::bf16 || F == fmt_f16, "the joint launch's wide format");
     constexpr int32_t   WB = wide_w<F>::bytes, SK = wide_w<F>::sub_k, LW = wide_w<F>::lane_w, B = LR;
     const launch_desc & L = J.L;
     const int32_t lane = lane_id();
@@ -1718,8 +1751,14 @@ __device__ __forceinline__ void run_wide_per_lane(const joint_desc & J, const ma
 #pragma unroll
                     for (int32_t i = 0; i < 4; ++i) {
                         const uint32_t wd = word(v[r], i);
-                        acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
-                        acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        if constexpr (F == fmt::bf16) {
+                            acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        } else {
+                            const float2 hf = __half22float2(*reinterpret_cast<const half2 *>(&wd));
+                            acc[r][b] = fmaf(hf.x, xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(hf.y, xv[2 * i + 1], acc[r][b]);
+                        }
                     }
                 }
             }
@@ -1777,7 +1816,7 @@ __device__ __forceinline__ void run_wide_per_lane(const joint_desc & J, const ma
 // its X-HMIX slot or row 5 (b / LR) + b % LR of L.xf. FMS13: the form of U LR <= 15.
 template <fmt F, int U, int LR>
 __device__ __forceinline__ void run_wide_joint(const joint_desc & J, const mat_desc & md, int32_t tile, int32_t kp) {
-    static_assert(F == fmt::bf16, "the joint launch's wide format");
+    static_assert(F == fmt::bf16 || F == fmt_f16, "the joint launch's wide format");
     constexpr int32_t   WB = wide_w<F>::bytes, SK = wide_w<F>::sub_k, LW = wide_w<F>::lane_w, R = LR * U;
     constexpr int32_t WR = 2, NO = (WR * R + 31) / 32;
     const launch_desc & L = J.L;
@@ -1824,8 +1863,14 @@ __device__ __forceinline__ void run_wide_joint(const joint_desc & J, const mat_d
 #pragma unroll
                     for (int32_t i = 0; i < 4; ++i) {
                         const uint32_t wd = word(v[r], i);
-                        acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
-                        acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        if constexpr (F == fmt::bf16) {
+                            acc[r][b] = fmaf(__uint_as_float(wd << 16), xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(__uint_as_float(wd & 0xffff0000u), xv[2 * i + 1], acc[r][b]);
+                        } else {
+                            const float2 hf = __half22float2(*reinterpret_cast<const half2 *>(&wd));
+                            acc[r][b] = fmaf(hf.x, xv[2 * i], acc[r][b]);
+                            acc[r][b] = fmaf(hf.y, xv[2 * i + 1], acc[r][b]);
+                        }
                     }
                 }
             }
@@ -1887,7 +1932,7 @@ __device__ __forceinline__ void run_units_joint(const joint_desc & J,
     const int32_t gw = static_cast<int32_t>(threadIdx.x >> 5) * n_sm + static_cast<int32_t>(blockIdx.x);
     const int32_t u0 = md.unit_base, first = u0 + (gw - u0 % n_grid_warps + n_grid_warps) % n_grid_warps;
     const auto end = [&](int32_t m) { return m + 1 < L.n_mats ? L.mats[m + 1].unit_base : L.n_units; };
-    constexpr bool wide = F == fmt::bf16;
+    constexpr bool wide = F == fmt::bf16 || F == fmt_f16;
 #pragma unroll 1
     for (int32_t u = first; u < end(opaque(mi)); u += n_grid_warps) {
         const int32_t rel = u - md.unit_base;
@@ -1907,7 +1952,7 @@ __device__ __forceinline__ void run_units_joint(const joint_desc & J,
             run_wide_per_lane<F, U, LR>(J, md, tile, kp);
         } else if constexpr (wide) {
             run_wide_joint<F, U, LR>(J, md, tile, kp);
-        } else if constexpr (U * LR <= 10) {  // FMS3 item 1
+        } else if constexpr (!F16 && U * LR <= 10) {  // FMS3 item 1 (QFFL5 5B: F16 uses mma_step_f16 at U * LR >= 8)
             run_q_joint_int<F, U, LR>(J, md, tile, kp, x, grid);
         } else {
             run_q_joint<F, U, LR, F16>(J, md, u, x, grid);
@@ -1988,14 +2033,28 @@ __global__ void __launch_bounds__(n_threads, 1) joint_q8f_kernel(const __grid_co
 }
 
 // F16 (FMS6, U = 3 and 4; FMS13: U LR >= 12): the quantized products on mma_step_f16. S (TTTS6): the formats compiled
-// QFFL2: build the cross-user grouped MoE schedule right inside the router's last CTA (0 extra launches).
+// QFFL5 5C: shared-memory handoff offset for top-k IDs between route_epilogue and build_group_meta_block,
+// placed past both route_epilogue's working area and group_meta_smem so neither aliases it.
+template <int U, int LR> __host__ __device__ constexpr size_t route_ids_offset() {
+    constexpr int32_t R    = LR * U;
+    const size_t      r_sz = size_t(R < n_warps ? R : n_warps) * route_row_bytes;
+    const size_t      g_sz = sizeof(fn::experts::group_meta_smem<U, LR>);
+    const size_t      base = r_sz > g_sz ? r_sz : g_sz;
+    return (base + 15u) & ~size_t(15u);
+}
+
+template <int U, int LR> __host__ __device__ constexpr size_t route_ids_total_smem() {
+    return route_ids_offset<U, LR>() + size_t(LR * U) * route_used * sizeof(int32_t);
+}
+
+// QFFL2 / QFFL5 5C: build the cross-user grouped MoE schedule right inside the router's last CTA (0 extra launches),
+// reading top-k IDs from shared memory (zero global read-after-write latency).
 // Out of line so router_tc_kernel / joint_kernel keep their exact register budget.
 template <int U, int LR>
-__device__ __noinline__ void finish_group_meta(const joint_desc & J, uint8_t * sm) {
+__device__ __noinline__ void finish_group_meta(const joint_desc & J, uint8_t * sm, const int32_t * sm_ids) {
     __syncthreads();
-    const int32_t * const ids = J.L.ids;
     fn::experts::build_group_meta_block<U, LR>(
-        [&](int32_t ln, int32_t idx) { return ids[ln * lane_rows * route_used + idx]; },
+        [&](int32_t ln, int32_t idx) { return sm_ids[ln * LR * route_used + idx]; },
         J.lane_meta, nullptr, J.group_meta, sm);
 }
 
@@ -2007,8 +2066,8 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
     uint8_t * sm = reinterpret_cast<uint8_t *>(smem4);
     const int32_t nblk = L.k / 32;
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    float4 * meta = reinterpret_cast<float4 *>(sm + R * L.k);
-    uint32_t * grid = reinterpret_cast<uint32_t *>(sm + (L.need_xq ? R * L.k + R * nblk * 16 : 0));
+    float4 * meta = F16 ? nullptr : reinterpret_cast<float4 *>(sm + R * L.k);
+    uint32_t * grid = reinterpret_cast<uint32_t *>(sm + (L.need_xq ? (F16 ? R * (2 * L.k) : R * L.k + R * nblk * 16) : 0));
     if (L.hmix != nullptr) {
         prefetch_first_unit<false>(L);
     }
@@ -2027,24 +2086,29 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
                 c1 = __ldg(src + 1);
                 sc                = __ldg(L.xs + (LR == lane_rows ? i : mb * nblk + j));
             }
-            int32_t slo = 0, shi = 0;
-#pragma unroll
-            for (int32_t t = 0; t < 4; ++t) {
-                slo = dp4a(word(c0, t), 0x01010101u, slo);
-                shi = dp4a(word(c1, t), 0x01010101u, shi);
-            }
-            uint4 * xs = reinterpret_cast<uint4 *>(sm + b * L.k);
-            if constexpr (U * LR <= 10) {  // FMS3 item 1: signed codes, the integer dots' operand (main's staging)
-                xs[swz(2 * j)] = c0;
-                xs[swz(2 * j + 1)] = c1;
+            if constexpr (F16) {
+                // QFFL7 7B.1: pre-scaled FP16 activation staging ONCE (zero dp4a sums, zero meta array, conflict-free)
+                stage_f16_run(c0, c1, sc.x, sm, b, j, L.k);
             } else {
-                // FMS2 build item 4: staged as unsigned codes s + 128, the tensor cores' biased B
-                // (the sums are the codes')
-                const uint4 flip = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
-                xs[swz(2 * j)] = make_uint4(c0.x ^ flip.x, c0.y ^ flip.y, c0.z ^ flip.z, c0.w ^ flip.w);
-                xs[swz(2 * j + 1)] = make_uint4(c1.x ^ flip.x, c1.y ^ flip.y, c1.z ^ flip.z, c1.w ^ flip.w);
+                int32_t slo = 0, shi = 0;
+#pragma unroll
+                for (int32_t t = 0; t < 4; ++t) {
+                    slo = dp4a(word(c0, t), 0x01010101u, slo);
+                    shi = dp4a(word(c1, t), 0x01010101u, shi);
+                }
+                uint4 * xs = reinterpret_cast<uint4 *>(sm + b * L.k);
+                if constexpr (U * LR <= 10) {  // FMS3 item 1: signed codes, the integer dots' operand (main's staging)
+                    xs[swz(2 * j)] = c0;
+                    xs[swz(2 * j + 1)] = c1;
+                } else {
+                    // FMS2 build item 4: staged as unsigned codes s + 128, the tensor cores' biased B
+                    // (the sums are the codes')
+                    const uint4 flip = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                    xs[swz(2 * j)] = make_uint4(c0.x ^ flip.x, c0.y ^ flip.y, c0.z ^ flip.z, c0.w ^ flip.w);
+                    xs[swz(2 * j + 1)] = make_uint4(c1.x ^ flip.x, c1.y ^ flip.y, c1.z ^ flip.z, c1.w ^ flip.w);
+                }
+                meta[i] = make_float4(sc.x, sc.y, __int_as_float(slo), __int_as_float(shi));
             }
-            meta[i] = make_float4(sc.x, sc.y, __int_as_float(slo), __int_as_float(shi));
         };
         if constexpr (S == fset::all) {
             for (int32_t i = tid; i < R * nblk; i += n_threads) {
@@ -2107,7 +2171,10 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
                 case fmt::bf16:
                     run_units_joint<fmt::bf16, U, LR, F16>(J, mi, x, grid);
                     break;
-                case fmt::f32:  // rejected by product_joint
+                case fmt_f16:
+                    run_units_joint<fmt_f16, U, LR, F16>(J, mi, x, grid);
+                    break;
+                default:  // f32 rejected by product_joint
                     break;
             }
         }
@@ -2126,16 +2193,18 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
             }
         }
         if (__syncthreads_or(last) != 0) {
+            int32_t * const sm_ids =
+                J.group_meta != nullptr ? reinterpret_cast<int32_t *>(sm + route_ids_offset<U, LR>()) : nullptr;
             // the rows in blocks of n_warps: warp w runs packed row b0 + w at its memory row mb (FMS13/QFFL2: all
             // R <= 16 rows run in one parallel pass even when LR < lane_rows, instead of U serial passes)
 #pragma unroll 1
             for (int32_t b0 = 0; b0 < R; b0 += n_warps) {
                 route_epilogue<LR>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts, L.sg, sm,
-                                   R - b0, b0);
+                                   R - b0, b0, sm_ids);
                 __syncwarp();
             }
             if (J.group_meta != nullptr) {
-                finish_group_meta<U, LR>(J, sm);
+                finish_group_meta<U, LR>(J, sm, sm_ids);
             }
         }
     }
@@ -2180,8 +2249,8 @@ __device__ __forceinline__ uint32_t rtc_f16(uint32_t v) {
     return *reinterpret_cast<const uint32_t *>(&h); // reinterpret: half2 is the word's two halves
 }
 
-// FMS13: U lanes of LR rows, packed as joint_kernel's (row b = LR u + i, memory row mrow(b))
-template <int U, int LR>
+// FMS13 / QFFL7 7C: U lanes of LR rows, packed as joint_kernel's; F16W = true reads pre-converted FP16 weights directly
+template <int U, int LR, bool F16W = false>
 __global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const __grid_constant__ joint_desc J) {
     constexpr int32_t       R = LR * U, NT = (R + 7) / 8, steps = rtc_half / 32;
     const launch_desc & L = J.L;
@@ -2247,7 +2316,10 @@ __global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const __grid_co
     const uint8_t * xs = sm + r * rtc_stage + (kh * rtc_half + 8 * p) * 2;
 #pragma unroll
     for (int32_t it = 0; it < steps; ++it) {
-        const uint32_t a0 = rtc_f16(wv[it].x), a1 = rtc_f16(wv[it].y), a2 = rtc_f16(wv[it].z), a3 = rtc_f16(wv[it].w);
+        const uint32_t a0 = F16W ? wv[it].x : rtc_f16(wv[it].x);
+        const uint32_t a1 = F16W ? wv[it].y : rtc_f16(wv[it].y);
+        const uint32_t a2 = F16W ? wv[it].z : rtc_f16(wv[it].z);
+        const uint32_t a3 = F16W ? wv[it].w : rtc_f16(wv[it].w);
 #pragma unroll
         for (int32_t nt = 0; nt < NT; ++nt) {
             const uint8_t * s = xs + nt * 8 * rtc_stage + 64 * it;
@@ -2334,24 +2406,26 @@ __global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const __grid_co
         }
     }
     if (__syncthreads_or(last) != 0) {
+        int32_t * const sm_ids =
+            J.group_meta != nullptr ? reinterpret_cast<int32_t *>(sm + route_ids_offset<U, LR>()) : nullptr;
 #pragma unroll 1
         for (int32_t b0 = 0; b0 < R; b0 += n_warps) {
-            route_epilogue<LR>(lm.out, gm.out, L.ids, L.wts, L.sg, sm, R - b0, b0);
+            route_epilogue<LR>(lm.out, gm.out, L.ids, L.wts, L.sg, sm, R - b0, b0, sm_ids);
             __syncwarp();
         }
         if (J.group_meta != nullptr) {
-            finish_group_meta<U, LR>(J, sm);
+            finish_group_meta<U, LR>(J, sm, sm_ids);
         }
     }
 }
 
 // ---- host ------------------------------------------------------------------------------------------------------
 bool is_q(fmt f) {
-    return f != fmt::bf16 && f != fmt::f32 && f != fmt_q8_0f;
+    return f != fmt::bf16 && f != fmt::f32 && f != fmt_q8_0f && f != fmt_f16;
 }
 
 bool known(fmt f) {
-    return static_cast<int32_t>(f) >= 0 && static_cast<int32_t>(f) <= static_cast<int32_t>(fmt_q8_0f);  // TTTS3
+    return static_cast<int32_t>(f) >= 0 && static_cast<int32_t>(f) <= static_cast<int32_t>(fmt_f16);  // TTTS3/QFFL7
 }
 
 // the route epilogue's shared memory: a row's e values and candidates for each of B rows
@@ -2498,7 +2572,8 @@ bool describe(int32_t rows, const product_args & a, launch_desc & L) {
     if (has_route(a)) {
         const int32_t li = a.route.logits, gi = a.route.gate;
         const auto route_mat = [&](int32_t i, int32_t m) {
-            return i >= 0 && i < a.n_mats && (a.mats[i].f == fmt::bf16 || a.mats[i].f == fmt::f32) &&
+            return i >= 0 && i < a.n_mats &&
+                   (a.mats[i].f == fmt::bf16 || a.mats[i].f == fmt::f32 || a.mats[i].f == fmt_f16) &&
                    a.mats[i].m == m && a.mats[i].e == epi::f32 && a.mats[i].scale == nullptr;
         };
         if (!route_mat(li, route_experts) || !route_mat(gi, 1) || li == gi || !aligned(a.mats[li].out, 16) ||
@@ -2604,6 +2679,11 @@ bool fset_of(const product_args & a, fset & s) {
     }
     bool bf = false;
     for (int32_t i = 0; i < a.n_mats && i < max_mats; ++i) {
+        if (a.mats[i].f == fmt_f16) {
+            // QFFL7 7C: router F16 matrices use router_tc_kernel or fset::all; never fail q8 check
+            s = fset::all;
+            return true;
+        }
         if (a.mats[i].f == fmt::bf16) {
             bf = true;
         } else if (a.mats[i].f != fmt::q8_0) {
@@ -2677,6 +2757,9 @@ const char * fmt_name(fmt f) {
     if (f == fmt_q8_0f) {  // TTTS3
         return "Q8_0F";
     }
+    if (f == fmt_f16) {  // QFFL7 7C
+        return "F16";
+    }
     switch (f) {
         case fmt::q4_k:
             return "Q4_K";
@@ -2706,7 +2789,7 @@ int64_t row_bytes(fmt f, int32_t k) {
     if (!known(f) || k <= 0) {
         return 0;
     }
-    if (f == fmt::bf16) {
+    if (f == fmt::bf16 || f == fmt_f16) {
         return int64_t(2) * k;
     }
     if (f == fmt::f32) {
@@ -3068,29 +3151,36 @@ static_assert(size_t(max_joint_rows) * max_k_b5 * 3 / 2 + iq3s_grid_bytes <= 96 
                   size_t(max_joint_rows) * route_row_bytes <= 96 * 1024,
               "the joint product's dynamic shared memory (the V100's 96 KB opt-in)");
 
-template <int U, int LR, bool F16, fset S>
-bool launch_joint_k(const joint_desc & J, const stage_steps * M, cudaStream_t st) {
-    constexpr int32_t   R    = LR * U;
+template <int U, int LR, bool F16>
+size_t joint_smem_bytes(const joint_desc & J) {
+    constexpr int32_t R = LR * U;
     const launch_desc & L = J.L;
-    size_t smem = (L.need_xq ? size_t(R) * L.k * 3 / 2 : 0) + (L.need_grid ? iq3s_grid_bytes : 0);
-    // run_q_joint's conv scratch (the integer step at up to 10 rows, FMS3 item 1, needs none)
-    smem += R > 10 && L.conv_w != nullptr ? size_t(n_warps) * tile_q * R * sizeof(float) : 0;
+    size_t smem = (L.need_xq ? (F16 ? size_t(R) * L.k * 2 : size_t(R) * L.k * 3 / 2) : 0) +
+                  (L.need_grid ? iq3s_grid_bytes : 0);
+    // run_q_joint's conv scratch (the integer step at up to 10 rows when !F16 needs none)
+    smem += (F16 || R > 10) && L.conv_w != nullptr ? size_t(n_warps) * tile_q * R * sizeof(float) : 0;
     smem = L.route_cnt != nullptr ? std::max(smem, route_smem(R)) : smem;
     if (J.group_meta != nullptr) {
-        smem = std::max(smem, sizeof(fn::experts::group_meta_smem<U, LR>));
+        smem = std::max(smem, route_ids_total_smem<U, LR>());
     }
+    return smem;
+}
+
+template <int U, int LR, bool F16, fset S>
+bool launch_joint_k(const joint_desc & J, const stage_steps * M, cudaStream_t st) {
+    const size_t smem = joint_smem_bytes<U, LR, F16>(J);
     if (smem > 96 * 1024) {
         return reject("joint: dynamic shared memory past 96 KB", -1);
     }
     if constexpr (S == fset::all) {
-        if (smem > 48 * 1024 &&
+        if (smem + 256 > 48 * 1024 &&
             cudaFuncSetAttribute(joint_kernel<U, LR, F16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem)) != cudaSuccess) {
             return false;
         }
         joint_kernel<U, LR, F16><<<n_sm, n_threads, smem, st>>>(J);
     } else {  // TTTS6
-        if (smem > 48 * 1024 &&
+        if (smem + 256 > 48 * 1024 &&
             cudaFuncSetAttribute(joint_fs_kernel<U, LR, F16, S>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem)) != cudaSuccess) {
             return false;
@@ -3112,32 +3202,42 @@ bool launch_joint_fs(const joint_desc & J, fset fs, const stage_steps * M, cudaS
     }
 }
 
-// FMS6: f16 takes the FP16 step at U = 3 and 4; U = 2 keeps the integer step (FMS3 item 1). FMS13: keyed on the rows,
-// the FP16 step at 12 rows or more (12 take 16's two n-tiles), the integer step at up to 10
+// QFFL5 5B / QFFL7 7B.1: mma_step_f16 at U * LR >= 8 with pre-scaled FP16 smem (falls back to !F16 if > 96 KB)
 template <int U, int LR>
 bool launch_joint(const joint_desc & J, bool f16, fset fs, const stage_steps * M, cudaStream_t st) {
-    if constexpr (U * LR >= 12) {
-        if (f16) {
+    if constexpr (U * LR >= 8) {
+        if (f16 && joint_smem_bytes<U, LR, true>(J) <= 96 * 1024) {
             return launch_joint_fs<U, LR, true>(J, fs, M, st);
         }
     }
     return launch_joint_fs<U, LR, false>(J, fs, M, st);
 }
 
-// FMS5: the staging, the halves' reduction and, after them, the route epilogue's rows
+// FMS5 / QFFL7 7C: the staging, the halves' reduction and, after them, the route epilogue's rows
 template <int U, int LR> bool launch_router_tc(const joint_desc & J, cudaStream_t st) {
     constexpr int32_t R = LR * U, NT = (R + 7) / 8;
     size_t smem = std::max(size_t(NT) * 8 * rtc_stage + size_t(8) * NT * 64 * sizeof(float), route_smem(R));
     if (J.group_meta != nullptr) {
-        smem = std::max(smem, sizeof(fn::experts::group_meta_smem<U, LR>));
+        smem = std::max(smem, route_ids_total_smem<U, LR>());
     }
     static_assert(size_t(rtc_cols) * rtc_stage + size_t(8) * (rtc_cols / 8) * 64 * sizeof(float) <= 96 * 1024,
                   "the tensor-core router's shared memory");
-    if (smem > 48 * 1024 && cudaFuncSetAttribute(router_tc_kernel<U, LR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                 static_cast<int>(smem)) != cudaSuccess) {
-        return false;
+    const bool f16w = static_cast<fmt>(J.L.mats[J.L.route_logits].f) == fmt_f16;
+    if (f16w) {
+        if (smem + 256 > 48 * 1024 &&
+            cudaFuncSetAttribute(router_tc_kernel<U, LR, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem)) != cudaSuccess) {
+            return false;
+        }
+        router_tc_kernel<U, LR, true><<<rtc_blocks, n_threads, smem, st>>>(J);
+    } else {
+        if (smem + 256 > 48 * 1024 &&
+            cudaFuncSetAttribute(router_tc_kernel<U, LR, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem)) != cudaSuccess) {
+            return false;
+        }
+        router_tc_kernel<U, LR, false><<<rtc_blocks, n_threads, smem, st>>>(J);
     }
-    router_tc_kernel<U, LR><<<rtc_blocks, n_threads, smem, st>>>(J);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -3294,14 +3394,14 @@ bool product_joint(const product_args & a, const joint_args & j, void * stream) 
                 return launch_joint_q8f_u<4>(J, j.rows, st);
         }
     }
-    if (j.router_tc && has_route(a)) { // FMS5
+    if (j.router_tc && has_route(a)) { // FMS5 / QFFL7 7C
         const mat_desc & lm = L.mats[L.route_logits];
         const mat_desc & gm = L.mats[L.route_gate];
-        if (a.n_mats != 2 || L.k != rtc_k || a.route.logits < 0 || a.route.gate < 0 ||
-            lm.f != static_cast<int32_t>(fmt::bf16) || lm.m != route_experts ||
-            gm.f != static_cast<int32_t>(fmt::bf16) || gm.m != 1 || lane_out || j.peer != nullptr ||
-            !aligned(a.work, 16)) {
-            return reject("joint: the tensor-core router needs the BF16 logits [2560 -> 512] and gate [2560 -> 1], "
+        const bool same_bf = lm.f == static_cast<int32_t>(fmt::bf16) && gm.f == static_cast<int32_t>(fmt::bf16);
+        const bool same_f16 = lm.f == static_cast<int32_t>(fmt_f16) && gm.f == static_cast<int32_t>(fmt_f16);
+        if (a.n_mats != 2 || L.k != rtc_k || a.route.logits < 0 || a.route.gate < 0 || (!same_bf && !same_f16) ||
+            lm.m != route_experts || gm.m != 1 || lane_out || j.peer != nullptr || !aligned(a.work, 16)) {
+            return reject("joint: the tensor-core router needs BF16 or F16 logits [K -> NE] and gate [K -> 1], "
                           "no lane outputs, no peer and a 16-byte aligned region",
                           -1);
         }

@@ -97,11 +97,11 @@ template <int U, int LR> constexpr int32_t gu_group_smem_bytes() {
     return M * (x_codes + x_meta) + red_bytes;
 }
 
-// ---- 72-CTA cross-user grouped gate_up kernel (Q4_K / Q5_K routed + Q8_0 shared) ---------------------------------
+// ---- 72-CTA cross-user grouped gate_up kernel (Q4_K / Q5_K / Q8_0 routed + Q8_0 shared) -------------------------
 template <fmt F, int U, int LR, int DEPTH>
 __global__ void __launch_bounds__(gu_threads, 1)
     gate_up_group_kernel(const __grid_constant__ gate_up_lanes_args p) {
-    static_assert(gu_codec<F>::kq, "QFFL2 grouped gate_up supports K-quant routed formats");
+    static_assert(gu_codec<F>::kq || F == fmt::q8_0, "QFFL2/QFFL6 grouped gate_up supports K-quant and Q8_0 routed formats");
     constexpr int32_t M         = U * LR;
     constexpr int32_t n_runs    = M * n_sub;
     constexpr int32_t n_run_it  = (n_runs + gu_threads - 1) / gu_threads;
@@ -185,15 +185,38 @@ __global__ void __launch_bounds__(gu_threads, 1)
         const int32_t e  = static_cast<int32_t>(__ldg(&gm->gu_e[ge]));
         return w_base + (int64_t(e) * n_group + g) * T;
     };
+    // QFFL6 6C: detect split multi-hit experts (popc > group_gu_kcap -> consecutive duplicate gu_e entries in bucket 0)
+    // so multi-CTA Q8_0 expert tiles read through L2 (__ldg) while 1-touch expert tiles stream via __ldcs.
+    const auto is_multi_hit = [&](int32_t t) -> bool {
+        if constexpr (F != fmt::q8_0) {
+            return false;
+        } else {
+            if (t < 0) {
+                return false;
+            }
+            const int32_t ge = t / n_group;
+            const uint16_t e = __ldg(&gm->gu_e[ge]);
+            return (ge > 0 && __ldg(&gm->gu_e[ge - 1]) == e) || (ge + 1 < n_gu_e && __ldg(&gm->gu_e[ge + 1]) == e);
+        }
+    };
+    const auto load_q = [&](const uint8_t * tl, int32_t q, uint32_t z, bool cached) -> uint4 {
+        if constexpr (F == fmt::q8_0) {
+            return cached ? CD::load_ldg(tl, q, z, tid, j, sb, rs) : CD::load(tl, q, z, tid, j, sb, rs);
+        } else {
+            return CD::load(tl, q, z, tid, j, sb, rs);
+        }
+    };
 
     // 3. Prime weight ring BEFORE polling X-HMIX and storing staged activations.
     ring<DEPTH>     rg;
     const uint8_t * tile = w_base;
+    bool            tile_cached = false;
     if (t_first >= 0) {
-        tile = tile_of(t_first);
+        tile        = tile_of(t_first);
+        tile_cached = is_multi_hit(t_first);
 #pragma unroll
         for (int32_t q = 0; q < DEPTH; ++q) {
-            rg.s[q] = CD::load(tile, q, 0u, tid, j, sb, rs);
+            rg.s[q] = load_q(tile, q, 0u, tile_cached);
         }
     }
 
@@ -244,6 +267,7 @@ __global__ void __launch_bounds__(gu_threads, 1)
             const uint32_t    mask      = __ldg(&gm->gu_mask[ge]);
             const int32_t     tn        = unit_at(i + 1);
             const uint8_t *   tile_next = tn >= 0 ? tile_of(tn) : tile;
+            const bool        next_cached = tn >= 0 ? is_multi_hit(tn) : tile_cached;
 
             const int32_t b0 = __ffs(static_cast<int32_t>(mask)) - 1;
             uint32_t      act1[8];
@@ -262,18 +286,21 @@ __global__ void __launch_bounds__(gu_threads, 1)
             const float4   xm1  = xm[b0 * n_sub + j];
             const uint32_t rest = mask & (mask - 1u);
 
-            float   dh8[8], mn8[8];
-            bytes8  ax8 = {0, 0}, sc8 = {0, 0};
-            uint4   held = {0u, 0u, 0u, 0u};
-            row_dec rd;
+            float dh8[8];
+            [[maybe_unused]] float   mn8[8];
+            [[maybe_unused]] bytes8  ax8 = {0, 0}, sc8 = {0, 0};
+            [[maybe_unused]] uint4   held = {0u, 0u, 0u, 0u};
+            [[maybe_unused]] row_dec rd;
+            [[maybe_unused]] uint4   q8_v0  = {0u, 0u, 0u, 0u};
+            [[maybe_unused]] int32_t q8_is0 = 0;
 #pragma unroll
             for (int32_t q = 0; q < CC; ++q) {
                 const int32_t  sl = (P + q) % DEPTH;
                 const uint4    v  = rg.s[sl];
                 const int32_t  qn = q + DEPTH;
                 const uint32_t z  = order_after(v.x, mz);
-                rg.s[sl] = qn < CC ? CD::load(tile, qn, z, tid, j, sb, rs)
-                                   : CD::load(tile_next, qn - CC, z, tid, j, sb, rs);
+                rg.s[sl] = qn < CC ? load_q(tile, qn, z, tile_cached)
+                                   : load_q(tile_next, qn - CC, z, next_cached);
                 if (q == 0) {
 #pragma unroll
                     for (int32_t mr = 0; mr < 8; ++mr) {
@@ -281,14 +308,58 @@ __global__ void __launch_bounds__(gu_threads, 1)
                     }
                     continue;
                 }
-                CD::take(q, v, dh8, mn8, ax8, sc8, held, rd, nullptr, j, rs, [&](const kq_row & kr, int32_t r) {
-                    kq_store(CD::part(kr, act1, xm1.x, xm1.y), red + r * red_stride + w, lane);
-                    if (rest != 0u) {
-                        kq_out_group<CD>(kr, xs, xm, j, rest, red, r, w, lane);
+                if constexpr (F == fmt::q8_0) {
+                    const int32_t c    = q - 1;
+                    const int32_t mrow = c >> 1, hh = c & 1;
+                    if (hh == 0) {
+                        q8_v0 = v;
+                        int32_t acc0 = 0;
+#pragma unroll
+                        for (int32_t k = 0; k < 4; ++k) {
+                            acc0 = __dp4a(static_cast<int32_t>(word_of(v, k)), static_cast<int32_t>(act1[k]), acc0);
+                        }
+                        q8_is0 = acc0;
+                    } else {
+                        const int32_t r    = rs + 8 * mrow;
+                        int32_t       acc0 = q8_is0;
+#pragma unroll
+                        for (int32_t k = 0; k < 4; ++k) {
+                            acc0 = __dp4a(static_cast<int32_t>(word_of(v, k)), static_cast<int32_t>(act1[4 + k]), acc0);
+                        }
+                        kq_store((dh8[mrow] * xm1.x) * static_cast<float>(acc0), red + r * red_stride + w, lane);
+                        if (rest != 0u) {
+                            uint32_t r_mask = rest;
+                            int32_t  slot   = 1;
+#pragma unroll 1
+                            for (; r_mask != 0u; r_mask &= r_mask - 1u, ++slot) {
+                                const int32_t b   = __ffs(static_cast<int32_t>(r_mask)) - 1;
+                                const uint4 * xb  = reinterpret_cast<const uint4 *>(xs + b * x_codes);
+                                const uint4   c0  = xb[fn::dense::swz(2 * j)], c1 = xb[fn::dense::swz(2 * j + 1)];
+                                int32_t       acc = 0;
+                                acc = __dp4a(static_cast<int32_t>(q8_v0.x), static_cast<int32_t>(c0.x), acc);
+                                acc = __dp4a(static_cast<int32_t>(q8_v0.y), static_cast<int32_t>(c0.y), acc);
+                                acc = __dp4a(static_cast<int32_t>(q8_v0.z), static_cast<int32_t>(c0.z), acc);
+                                acc = __dp4a(static_cast<int32_t>(q8_v0.w), static_cast<int32_t>(c0.w), acc);
+                                acc = __dp4a(static_cast<int32_t>(v.x), static_cast<int32_t>(c1.x), acc);
+                                acc = __dp4a(static_cast<int32_t>(v.y), static_cast<int32_t>(c1.y), acc);
+                                acc = __dp4a(static_cast<int32_t>(v.z), static_cast<int32_t>(c1.z), acc);
+                                acc = __dp4a(static_cast<int32_t>(v.w), static_cast<int32_t>(c1.w), acc);
+                                kq_store((dh8[mrow] * xm[b * n_sub + j].x) * static_cast<float>(acc),
+                                         red + (slot * 64 + r) * red_stride + w, lane);
+                            }
+                        }
                     }
-                });
+                } else {
+                    CD::take(q, v, dh8, mn8, ax8, sc8, held, rd, nullptr, j, rs, [&](const kq_row & kr, int32_t r) {
+                        kq_store(CD::part(kr, act1, xm1.x, xm1.y), red + r * red_stride + w, lane);
+                        if (rest != 0u) {
+                            kq_out_group<CD>(kr, xs, xm, j, rest, red, r, w, lane);
+                        }
+                    });
+                }
             }
-            tile = tile_next;
+            tile        = tile_next;
+            tile_cached = next_cached;
             __syncthreads();
             const int32_t nr = __popc(mask);
             if (w < nr) {

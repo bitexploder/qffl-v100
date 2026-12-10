@@ -179,22 +179,27 @@ template <> struct w_slot<true> {
 
 // The lane's weight pointers: row stride rs, the slice at row r (+ an opaque zero z): BF16 one uint4, Q8_0 the q
 // words and the scale of the lane's block (blk_row scales a row, the lane's at blk_lane)
-template <bool Q> struct w_lane;
+template <bool Q, bool L2 = false> struct w_lane;
 
-template <> struct w_lane<false> {
+template <bool L2> struct w_lane<false, L2> {
     const uint4 * p;
     int32_t rs;
     __device__ __forceinline__ uint4 at(int32_t r, uint32_t z = 0u) const { return __ldcs(p + r * rs + z); }
 };
 
-template <> struct w_lane<true> {
+template <bool L2> struct w_lane<true, L2> {
     const uint2 * q;
     const unsigned short * d;
     int32_t rs, ds;
     __device__ __forceinline__ q8w at(int32_t r, uint32_t z = 0u) const {
         q8w w;
-        w.q = __ldcs(q + r * rs + z);
-        w.d = __ldcs(d + r * ds + z);
+        if constexpr (L2) {
+            w.q = __ldg(q + r * rs + z);
+            w.d = __ldg(d + r * ds + z);
+        } else {
+            w.q = __ldcs(q + r * rs + z);
+            w.d = __ldcs(d + r * ds + z);
+        }
         return w;
     }
 };
@@ -238,12 +243,12 @@ struct w_lane_mix {
 };
 
 // the lane's weight reader and slot of a down phase: BF16, Q8_0, or (M) the mixed layout
-template <bool Q, bool M> struct w_pick {
-    using lane = w_lane<Q>;
+template <bool Q, bool M, bool L2 = false> struct w_pick {
+    using lane = w_lane<Q, L2>;
     using slot = typename w_slot<Q>::type;
 };
 
-template <> struct w_pick<true, true> {
+template <bool L2> struct w_pick<true, true, L2> {
     using lane = w_lane_mix;
     using slot = mixw;
 };
@@ -256,7 +261,7 @@ template <> struct w_pick<true, true> {
 // ME12: vb is the block's (virtual) index, blockIdx.x except in the paired launch, which runs two down tasks a block.
 // U (the paired launch): act is in the dynamic region at every B, so the up phase's arrays reuse it (one arena).
 // M (TTTS2, with Q, not head mode or fused): the mixed layout, Q8_0 rows and BF16 inject rows (w_lane_mix).
-template <int B, int D, bool X, bool H, bool Q, bool FUSED, int NT, bool U = false, bool M = false>
+template <int B, int D, bool X, bool H, bool Q, bool FUSED, int NT, bool U = false, bool M = false, bool L2 = false>
 __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type & p, float * own_mom, int32_t vb) {
     static_assert(D >= 1 && D <= rows_per_warp, "stream depth");
     static_assert(!M || (Q && !H && !FUSED), "the mixed layout is the target's Q8_0 down (TTTS2)");
@@ -320,7 +325,7 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
     const int32_t c = warp % n_col;
     const int32_t rg = warp / n_col;
     const int32_t row0 = s * n_rows_w + g * down_rows + rg * rpw;
-    typename w_pick<Q, M>::lane wrow;
+    typename w_pick<Q, M, L2>::lane wrow;
     if constexpr (M) {
         // the head layout's q and d planes of the n_down rows, then the BF16 inject rows [s][k][i] (hc.h)
         const uint8_t * wb = p.w;
@@ -347,7 +352,7 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
                                : n_down - 1 - (g * down_rows + rg * rows_per_warp);
     const bool clamp = H || FUSED;
     // D rows a lane in flight; row q + D goes out once row q is consumed (HC1c)
-    typename w_pick<Q, M>::slot w[D];
+    typename w_pick<Q, M, L2>::slot w[D];
 #pragma unroll
     for (int32_t q = 0; q < D; ++q) {
         w[q] = wrow.at(clamp ? min(q, qmax) : q);
@@ -1070,7 +1075,8 @@ struct up2_q8_lanes_args {
 
 template <int B>
 __global__ void __launch_bounds__(n_thread, 1) hc_down_lanes_kernel(const __grid_constant__ down2_q8_lanes_args p) {
-    down_phase<B, shipped_depth_down, true, false, true, false, n_thread>(p.a[blockIdx.y], nullptr, blockIdx.x);
+    down_phase<B, shipped_depth_down, true, false, true, false, n_thread, false, false, true>(p.a[blockIdx.y], nullptr,
+                                                                                              blockIdx.x);
 }
 
 // TTTS2: the target's mixed down (Q8_0 rows, BF16 inject rows), lone and in lanes as hc_down_lanes_kernel
@@ -1095,7 +1101,8 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up2_lanes_kernel(const __grid_
 template <int B>
 __global__ void __launch_bounds__(n_thread, 1) hc_head_down_lanes_kernel(
     const __grid_constant__ down2_q8_lanes_args p) {
-    down_phase<B, shipped_depth_down, true, true, true, false, n_thread>(p.a[blockIdx.y], nullptr, blockIdx.x);
+    down_phase<B, shipped_depth_down, true, true, true, false, n_thread, false, false, true>(p.a[blockIdx.y], nullptr,
+                                                                                             blockIdx.x);
 }
 
 template <int B>
@@ -1138,10 +1145,11 @@ static_assert(sub_dyn_bytes<5>() <= 48 * 1024, "SP2: the B = 5 region fits stati
 // ME12, COMMON (the paired launch, FUSED): low and the inverse RMS come formed from common ([B][80] float4 of low in
 // the stored [row][octet][float4] order, then [B][4] inverse RMS; pair_common wrote them before the grid barrier), so
 // the phase polls no moment and has no injector; the arrays are in the dynamic region at every B (down_phase's U).
-template <int B, bool H, bool FUSED, bool COMMON = false>
-__device__ __forceinline__ void up_phase(const up2_args & a, const float * hres, const float * hx, const float * hpost,
-                                         const float * own_ring, int32_t g, uint32_t mz,
+template <int B, bool H, bool FUSED, bool COMMON = false, bool Q = false, bool L2 = false>
+__device__ __forceinline__ void up_phase(const typename up2_param<Q>::type & p, const float * hres, const float * hx,
+                                         const float * hpost, const float * own_ring, int32_t g, uint32_t mz,
                                          const float * common = nullptr) {
+    const up2_args & a = up_base(p);
     constexpr int32_t D = shipped_depth_up;
     constexpr int32_t n_low_warp = low_warps_row * B;
     constexpr int32_t n_mix_warp = n_warp_up - n_low_warp;
@@ -1177,12 +1185,23 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     // the weights first (HC-6), D rows a lane, then a barrier: coherent loads cannot cross it (HC1-L5)
-    const uint4 * wrow =
-        reinterpret_cast<const uint4 *>(a.w_up) + ((c0 + rg * up_rows) * n_stream + s) * (n_down / 8) + o * 8 + k8;
-    uint4 w[D];
+    const int32_t row0 = (c0 + rg * up_rows) * n_stream + s;
+    w_lane<Q, L2> wrow;
+    if constexpr (Q) {
+        const uint8_t * wb = p.w;
+        wrow.q  = reinterpret_cast<const uint2 *>(wb) + row0 * (n_down / 8) + o * 8 + k8;
+        wrow.d  = reinterpret_cast<const unsigned short *>(wb + n_own * n_stream * n_down) + row0 * (n_down / 32) +
+                  o * 2 + k8 / 4;
+        wrow.rs = n_stream * (n_down / 8);
+        wrow.ds = n_stream * (n_down / 32);
+    } else {
+        wrow.p  = reinterpret_cast<const uint4 *>(a.w_up) + row0 * (n_down / 8) + o * 8 + k8;
+        wrow.rs = row_u4;
+    }
+    typename w_slot<Q>::type w[D];
 #pragma unroll
     for (int32_t q = 0; q < D; ++q) {
-        w[q] = __ldcs(wrow + q * row_u4);
+        w[q] = wrow.at(q);
     }
     __syncthreads();
 
@@ -1334,11 +1353,11 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         float acc[B];
 #pragma unroll
         for (int32_t b = 0; b < B; ++b) {
-            acc[b] = dot8(w[q % D], a0[b], a1[b], 0.0f, z);
+            acc[b] = dot8w(w[q % D], a0[b], a1[b], 0.0f, z);
         }
         z = order_after(acc[B - 1], mz);
         if (q + D < up_rows) { // the refill's address carries z, so it waits for this row's FMAs
-            w[q % D] = __ldcs(wrow + (q + D) * row_u4 + z);
+            w[q % D] = wrow.at(q + D, z);
         }
 #pragma unroll
         for (int32_t b = 0; b < B; ++b) {
@@ -1395,6 +1414,16 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
 
 template <int B, bool H> __global__ void __launch_bounds__(n_thread_up, 1) hc_up3_kernel(const up2_args a) {
     up_phase<B, H, false>(a, nullptr, nullptr, nullptr, nullptr, blockIdx.x, gridDim.x == n_up_block ? 0u : ~0u);
+}
+
+// QFFL5: run-aligned Q8_0 multi-lane HC up (grid = (32, U) = 64/96/128 CTAs at U = 2/3/4).
+// Eliminates cross-CTA __threadfence(), a.runs atomicAdd, and global hmix_own re-reads, and cuts waves
+// from 2/3/3 (104/156/208 CTAs) to 1.00/1.33/1.78 (64/96/128 CTAs) while caching w_up via __ldg.
+template <int B, bool H>
+__global__ void __launch_bounds__(n_thread_up, 1)
+    hc_up3_q8_lanes_kernel(const __grid_constant__ up2_q8_lanes_args p) {
+    up_phase<B, H, false, false, true, true>(p.a[blockIdx.y], nullptr, nullptr, nullptr, nullptr,
+                                             static_cast<int32_t>(blockIdx.x), gridDim.x == n_up_block ? 0u : ~0u);
 }
 
 // HC4 (B3): the sublayer in one launch (hc.h sub). One cooperative grid of 72 blocks of 640 threads, one block an SM:
@@ -2888,7 +2917,7 @@ template <int B> struct down_mix_lanes_k {
 
 template <int B> struct up2_lanes_k {
     static void launch(dim3 g, const up2_q8_lanes_args & p, cudaStream_t st) {
-        hc_up2_lanes_kernel<B><<<g, n_thread, 0, st>>>(p);
+        hc_up3_q8_lanes_kernel<B, false><<<dim3(n_up_block, g.y), n_thread_up, 0, st>>>(p);
     }
 };
 
@@ -2992,20 +3021,20 @@ bool head_up2_q8_lanes(int32_t lanes, int32_t rows, const up2_q8_args * a, void 
         }
         p.a[u] = a[u];
     }
-    const dim3   grid(n_block, static_cast<uint32_t>(lanes));
+    const dim3   grid(n_up_block, static_cast<uint32_t>(lanes));
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (rows) {
         case 2:
-            hc_head_up2_lanes_kernel<2><<<grid, n_thread, 0, st>>>(p);
+            hc_up3_q8_lanes_kernel<2, true><<<grid, n_thread_up, 0, st>>>(p);
             break;
         case 3:
-            hc_head_up2_lanes_kernel<3><<<grid, n_thread, 0, st>>>(p);
+            hc_up3_q8_lanes_kernel<3, true><<<grid, n_thread_up, 0, st>>>(p);
             break;
         case 4:
-            hc_head_up2_lanes_kernel<4><<<grid, n_thread, 0, st>>>(p);
+            hc_up3_q8_lanes_kernel<4, true><<<grid, n_thread_up, 0, st>>>(p);
             break;
         default:
-            hc_head_up2_lanes_kernel<5><<<grid, n_thread, 0, st>>>(p);
+            hc_up3_q8_lanes_kernel<5, true><<<grid, n_thread_up, 0, st>>>(p);
             break;
     }
     return cudaPeekAtLastError() == cudaSuccess;

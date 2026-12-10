@@ -493,6 +493,8 @@ using gu_iq3  = gu_family<fmt::iq3_xxs, fmt::iq3_s>;
 // TTTS3 item 3: the K-quants (UD-Q4_K_XL's routed gate/up), one format a family, B = 1-5
 using gu_q4_k = gu_family<fmt::q4_k>;
 using gu_q5_k = gu_family<fmt::q5_k>;
+// QFFL6 6C: Q8_0 family body (B = 1-5) for Q8_0 lanes
+using gu_q8_0 = gu_family<fmt::q8_0>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
@@ -1578,9 +1580,8 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
             return launch_gate_up<F, FG, FU, 3>(a, st);
         case 4:
             return launch_gate_up<F, FG, FU, 4>(a, st);
-        case 5: // SP2: the target's verification rows; the draft's Q8_0 layer runs B <= 4 (catch-up has no FFN); ME7:
-                // its Q2_0 too
-            if constexpr (F != fmt::q8_0 && F != fmt::q2_0) {
+        case 5: // SP2/QFFL6: target verification rows (Q8_0 target runs B = 1..5; Q2_0 draft runs B <= 4)
+            if constexpr (F != fmt::q2_0) {
                 return launch_gate_up<F, FG, FU, 5>(a, st);
             }
             return false;

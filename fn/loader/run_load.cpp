@@ -11,6 +11,9 @@
 #include "fn/xchg/xchg.h"
 
 #include <cuda_runtime_api.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
@@ -33,6 +36,51 @@ bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
 
 double since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// QFFL6 6A: after GPU weight upload completes, drop cold non-PLE mapped GGUF ranges (e.g. 35.61 GiB Q8_0 shard 1 +
+// MTP) from process PTEs and the OS page cache so 30.5 GiB host RAM cleanly holds the 20.27 GiB Q8_0 PLE table.
+void release_non_ple_mappings(const model::model & m) {
+    const long page_l = sysconf(_SC_PAGESIZE);
+    if (page_l <= 0 || (page_l & (page_l - 1)) != 0) {
+        return;
+    }
+    const uint64_t  page   = static_cast<uint64_t>(page_l);
+    const uintptr_t ple_lo = m.ple_table != nullptr && m.ple_bytes > 0 ? reinterpret_cast<uintptr_t>(m.ple_table) : 0u;
+    const uintptr_t ple_hi = ple_lo + static_cast<uintptr_t>(m.ple_bytes);
+    const auto      drop   = [&](const model::mapped_file & f, uint64_t off, uint64_t len) {
+        if (len == 0 || off + len > f.size()) {
+            return;
+        }
+        // reason: posix_madvise takes a mutable pointer; DONTNEED on a read-only mapping writes nothing
+        (void) posix_madvise(const_cast<uint8_t *>(f.data() + off), size_t(len), POSIX_MADV_DONTNEED);
+        const int fd = ::open(f.path().c_str(), O_RDONLY);
+        if (fd >= 0) {
+            (void) posix_fadvise(fd, off_t(off), off_t(len), POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+    };
+    for (const auto & fp : m.files) {
+        if (fp == nullptr || fp->data() == nullptr || fp->size() == 0) {
+            continue;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(fp->data());
+        const uintptr_t end  = base + static_cast<uintptr_t>(fp->size());
+        if (ple_lo != 0u && ple_hi > base && ple_lo < end) {
+            const uint64_t rel_lo = ple_lo > base ? static_cast<uint64_t>(ple_lo - base) : 0u;
+            const uint64_t rel_hi = ple_hi < end ? static_cast<uint64_t>(ple_hi - base) : fp->size();
+            const uint64_t pre_hi = rel_lo & ~(page - 1u);
+            const uint64_t suf_lo = (rel_hi + page - 1u) & ~(page - 1u);
+            if (pre_hi > 0u) {
+                drop(*fp, 0u, pre_hi);
+            }
+            if (suf_lo < fp->size()) {
+                drop(*fp, suf_lo, fp->size() - suf_lo);
+            }
+        } else {
+            drop(*fp, 0u, fp->size());
+        }
+    }
 }
 
 } // namespace
@@ -342,6 +390,7 @@ bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_
     if (!filled) {
         return false;
     }
+    release_non_ple_mappings(m);
     if (pin != nullptr) {
         if (!populated || !pin->pin(pin_err)) {
             err = pin_err;

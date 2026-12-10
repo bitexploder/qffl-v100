@@ -17,6 +17,7 @@
 // The output buffer is the round's upload slot: the caller refills it only after the round completes (FC-PLE1, FC-RD2).
 
 #include "fn/model/shapes.h"
+#include "fn/quant/formats.h"
 
 #include <atomic>
 #include <cstdint>
@@ -28,9 +29,10 @@ namespace fn::runtime {
 constexpr int32_t ple_ngram = 3;
 constexpr int32_t ple_heads_per_ngram = 8;
 constexpr int32_t ple_heads = (ple_ngram - 1) * ple_heads_per_ngram; // 16
-constexpr int32_t ple_head_dim = fn::ple_head_dim_model;             // n_embd_per_layer (160 FN38, 128 Q4-35B)
-constexpr int32_t ple_row_bytes = ple_head_dim / 32 * 18;            // 5 IQ4_NL blocks: 90 bytes
-constexpr int32_t ple_input = ple_heads * ple_head_dim;              // 2,560 = D
+constexpr int32_t ple_head_dim = fn::ple_head_dim_model;             // n_embd_per_layer (128 Q4-35B)
+constexpr int32_t ple_row_bytes = ple_head_dim / 32 * 18;            // 4 IQ4_NL blocks: 72 bytes
+constexpr int32_t ple_q8_row_bytes = ple_head_dim / 32 * 34;         // 4 Q8_0 blocks: 136 bytes
+constexpr int32_t ple_input = ple_heads * ple_head_dim;              // 2,048 = D
 constexpr int32_t ple_conv_kernel = 4;
 constexpr int32_t ple_layer = 1;
 constexpr int32_t ple_eos = 248044; // FC-K: ple.eos_token_id (not the tokenizer's 248,046)
@@ -43,6 +45,8 @@ struct ple_params {
     uint32_t offset[ple_heads] = {}; // ple.head_offsets
     uint32_t vocab[ple_heads] = {};  // ple.head_vocab_sizes
     int64_t table_rows = 0;          // per_layer_token_embd's rows
+    fn::quant::wfmt table_fmt = fn::quant::wfmt::iq4_nl;
+    int32_t row_bytes = ple_row_bytes; // 72 B for IQ4_NL, 136 B for Q8_0
 };
 
 // Reads the ple.* keys and the table's shape from the model's GGUF files (first shard; the table may be in any

@@ -46,8 +46,8 @@ template <int U, int LR> struct group_meta_smem {
     int32_t   pad;
     meta_c<C> sm_m[U];
     uint8_t   lane_sb[U][fn::n_expert];
-    int32_t   sm_wdn[8];
-    int32_t   sm_wgu[8];
+    int32_t   sm_wdn[5][8];
+    int32_t   sm_wgu0[8];
 };
 
 // Block-wide builder callable from either a 256-thread standalone CTA or a 512-thread router CTA.
@@ -145,76 +145,105 @@ __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
     const uint32_t full     = 0xffffffffu;
     const uint32_t lt       = (1u << lane) - 1u;
 
-    int32_t dn_off = 0, gu_off = 0;
-#pragma unroll 1
-    for (int32_t bk = 0; bk < 5; ++bk) {
-        int32_t dn_inw = 0, my_gu = 0, gu_inc = 0;
-        const bool in = (tid < n_exp) && (bkt == bk);
-        if (tid < n_exp) {
-            const uint32_t b_in = __ballot_sync(full, in);
-            dn_inw              = __popc(b_in & lt);
-            my_gu               = in ? gu_parts : 0;
-            gu_inc              = my_gu;
+    // QFFL5 5C: single-pass 5-bucket prefix scatter (1 barrier instead of 10).
+    // Only bucket 0 (cnt >= 5) can have gu_parts > 1; buckets 1..4 (cnt 4..1) always have gu_parts == 1.
+    int32_t dn_inw = 0, gu_inw = 0;
+    if (tid < n_exp) {
+        const uint32_t b0 = __ballot_sync(full, bkt == 0);
+        const uint32_t b1 = __ballot_sync(full, bkt == 1);
+        const uint32_t b2 = __ballot_sync(full, bkt == 2);
+        const uint32_t b3 = __ballot_sync(full, bkt == 3);
+        const uint32_t b4 = __ballot_sync(full, bkt == 4);
+        const int32_t  my_gu0  = (bkt == 0) ? gu_parts : 0;
+        int32_t        gu0_inc = my_gu0;
 #pragma unroll
-            for (int32_t off = 1; off < 32; off <<= 1) {
-                const int32_t v = __shfl_up_sync(full, gu_inc, off);
-                if (lane >= off) {
-                    gu_inc += v;
+        for (int32_t off = 1; off < 32; off <<= 1) {
+            const int32_t v = __shfl_up_sync(full, gu0_inc, off);
+            if (lane >= off) {
+                gu0_inc += v;
+            }
+        }
+        if (lane == 31) {
+            sm.sm_wdn[0][w] = __popc(b0);
+            sm.sm_wdn[1][w] = __popc(b1);
+            sm.sm_wdn[2][w] = __popc(b2);
+            sm.sm_wdn[3][w] = __popc(b3);
+            sm.sm_wdn[4][w] = __popc(b4);
+            sm.sm_wgu0[w]   = gu0_inc;
+        }
+        if (bkt == 0) {
+            dn_inw = __popc(b0 & lt);
+            gu_inw = gu0_inc - my_gu0;
+        } else if (bkt > 0) {
+            const uint32_t bb = bkt == 1 ? b1 : bkt == 2 ? b2 : bkt == 3 ? b3 : b4;
+            dn_inw            = __popc(bb & lt);
+            gu_inw            = dn_inw;
+        }
+    }
+    __syncthreads();
+
+    if (tid < n_exp && bkt >= 0) {
+        int32_t dn_base = 0, gu_base = 0;
+#pragma unroll
+        for (int32_t bk = 0; bk < 5; ++bk) {
+            if (bk < bkt) {
+#pragma unroll
+                for (int32_t k = 0; k < 8; ++k) {
+                    const int32_t c_dn = sm.sm_wdn[bk][k];
+                    dn_base += c_dn;
+                    gu_base += bk == 0 ? sm.sm_wgu0[k] : c_dn;
+                }
+            } else if (bk == bkt) {
+#pragma unroll
+                for (int32_t k = 0; k < 8; ++k) {
+                    if (k < w) {
+                        const int32_t c_dn = sm.sm_wdn[bk][k];
+                        dn_base += c_dn;
+                        gu_base += bk == 0 ? sm.sm_wgu0[k] : c_dn;
+                    }
                 }
             }
-            if (lane == 31) {
-                sm.sm_wdn[w] = __popc(b_in);
-                sm.sm_wgu[w] = gu_inc;
-            }
         }
-        __syncthreads();
-        int32_t w_dn = 0, w_gu = 0, tot_dn = 0, tot_gu = 0;
+        const int32_t di = dn_base + dn_inw;
+        gm->dn_e[di]     = static_cast<uint16_t>(e);
+        gm->dn_mask[di]  = mask;
 #pragma unroll
-        for (int32_t k = 0; k < 8; ++k) {
-            const int32_t c_dn = sm.sm_wdn[k];
-            const int32_t c_gu = sm.sm_wgu[k];
-            if (k < w) {
-                w_dn += c_dn;
-                w_gu += c_gu;
-            }
-            tot_dn += c_dn;
-            tot_gu += c_gu;
+        for (int32_t ln = 0; ln < U; ++ln) {
+            const uint32_t m_ln    = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            gm->dn_lane_sb[di][ln] = m_ln != 0u ? sm.lane_sb[ln][e] : 0u;
         }
-        if (in) {
-            const int32_t di = dn_off + w_dn + dn_inw;
-            gm->dn_e[di]     = static_cast<uint16_t>(e);
-            gm->dn_mask[di]  = mask;
-#pragma unroll
-            for (int32_t ln = 0; ln < U; ++ln) {
-                const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
-                gm->dn_lane_sb[di][ln] = m_ln != 0u ? sm.lane_sb[ln][e] : 0u;
+        const int32_t gi  = gu_base + gu_inw;
+        uint32_t      rem = mask;
+        for (int32_t c = 0; c < gu_parts; ++c) {
+            uint32_t cmask = 0u;
+            for (int32_t k = 0; k < group_gu_kcap && rem != 0u; ++k) {
+                const int32_t  r      = __ffs(static_cast<int32_t>(rem)) - 1;
+                rem                  &= rem - 1u;
+                cmask                |= 1u << r;
+                const int32_t  ln     = r / LR;
+                const int32_t  b      = r - ln * LR;
+                const uint32_t m_ln   = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+                const int32_t  slot   = static_cast<int32_t>(sm.lane_sb[ln][e]) + __popc(m_ln & ((1u << b) - 1u));
+                gm->gu_dst[gi + c][k] = static_cast<uint8_t>((ln << 6) | slot);
             }
-            int32_t  gi  = gu_off + w_gu + (gu_inc - my_gu);
-            uint32_t rem = mask;
-            for (int32_t c = 0; c < gu_parts; ++c) {
-                uint32_t cmask = 0u;
-                for (int32_t k = 0; k < group_gu_kcap && rem != 0u; ++k) {
-                    const int32_t  r    = __ffs(static_cast<int32_t>(rem)) - 1;
-                    rem                &= rem - 1u;
-                    cmask              |= 1u << r;
-                    const int32_t  ln   = r / LR;
-                    const int32_t  b    = r - ln * LR;
-                    const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
-                    const int32_t  slot = static_cast<int32_t>(sm.lane_sb[ln][e]) + __popc(m_ln & ((1u << b) - 1u));
-                    gm->gu_dst[gi + c][k] = static_cast<uint8_t>((ln << 6) | slot);
-                }
-                gm->gu_e[gi + c]    = static_cast<uint16_t>(e);
-                gm->gu_mask[gi + c] = cmask;
-            }
+            gm->gu_e[gi + c]    = static_cast<uint16_t>(e);
+            gm->gu_mask[gi + c] = cmask;
         }
-        dn_off += tot_dn;
-        gu_off += tot_gu;
-        __syncthreads();
     }
 
     if (tid == 0) {
-        gm->n_e    = dn_off;
-        gm->n_gu_e = gu_off;
+        int32_t tot_dn = 0, tot_gu = 0;
+#pragma unroll
+        for (int32_t bk = 0; bk < 5; ++bk) {
+#pragma unroll
+            for (int32_t k = 0; k < 8; ++k) {
+                const int32_t c_dn = sm.sm_wdn[bk][k];
+                tot_dn += c_dn;
+                tot_gu += bk == 0 ? sm.sm_wgu0[k] : c_dn;
+            }
+        }
+        gm->n_e    = tot_dn;
+        gm->n_gu_e = tot_gu;
         gm->bad    = 0;
     }
 }

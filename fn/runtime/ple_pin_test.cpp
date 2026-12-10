@@ -1,5 +1,7 @@
 #include "fn/runtime/ple_pin_test.h"
 
+#include "fn/quant/decode.h"
+#include "fn/quant/synth.h"
 #include "fn/runtime/ple_host.h"
 
 #include <cuda_runtime_api.h>
@@ -375,6 +377,51 @@ int unit(const char * dir, int device) {
             check(foll_pinned() - f0 < pages, "failure: nothing pinned");
             check(cudaGetLastError() == cudaSuccess, "failure: no sticky CUDA error left");
         }
+    }
+
+    // QFFL6 6A: verify Q8_0 (136 B/row) PLE gather + prefetch alongside IQ4_NL (72 B/row)
+    {
+        const int64_t q8_rows  = 256;
+        const size_t  q8_bytes = size_t(q8_rows) * size_t(rt::ple_q8_row_bytes);
+        std::vector<uint8_t> tbl(q8_bytes);
+        fn::quant::synth_blocks(fn::quant::wfmt::q8_0, fn::quant::synth_seed(0x5138u),
+                                q8_rows * (rt::ple_head_dim / 32), tbl.data());
+        rt::ple_params qp;
+        qp.table_rows = q8_rows;
+        qp.table_fmt  = fn::quant::wfmt::q8_0;
+        qp.row_bytes  = rt::ple_q8_row_bytes;
+        int32_t qidx[2 * rt::ple_heads];
+        for (int32_t i = 0; i < 2 * rt::ple_heads; ++i) {
+            qidx[i] = (i * 7 + 3) % int32_t(q8_rows);
+        }
+        std::vector<float> got(size_t(2) * rt::ple_input, 0.0f);
+        bool gok = rt::ple_gather(qp, tbl.data(), qidx, 2, got.data());
+        for (int32_t t = 0; t < 2 && gok; ++t) {
+            for (int32_t h = 0; h < rt::ple_heads && gok; ++h) {
+                float want[rt::ple_head_dim];
+                const uint8_t * row_p = tbl.data() + size_t(qidx[t * rt::ple_heads + h]) * size_t(qp.row_bytes);
+                for (int32_t b = 0; b < rt::ple_head_dim / 32; ++b) {
+                    fn::quant::decode_block(fn::quant::wfmt::q8_0, row_p + size_t(b) * 34u, want + size_t(b) * 32u);
+                }
+                gok = std::memcmp(want, got.data() + size_t(t) * rt::ple_input + size_t(h) * rt::ple_head_dim,
+                                  sizeof(want)) == 0;
+            }
+        }
+        check(gok, "Q8_0 ple_gather (136 B/row) bitwise matches decode_block");
+        const int64_t q8_file_rows = static_cast<int64_t>((n - skew) / rt::ple_q8_row_bytes);
+        rt::ple_params qfp;
+        qfp.table_rows = q8_file_rows;
+        qfp.table_fmt  = fn::quant::wfmt::q8_0;
+        qfp.row_bytes  = rt::ple_q8_row_bytes;
+        int32_t qfidx[rt::ple_heads];
+        for (int32_t h = 0; h < rt::ple_heads; ++h) {
+            qfidx[h] = static_cast<int32_t>(q8_file_rows / rt::ple_heads * h);
+        }
+        int32_t qn_ranges = -1;
+        std::string qerr;
+        const bool qpf_ok = rt::ple_prefetch(qfp, p + skew, qfidx, 1, qn_ranges, qerr);
+        check(qpf_ok && qn_ranges > 0,
+              "Q8_0 ple_prefetch (136 B/row) hints", std::to_string(qn_ranges) + " ranges " + qerr);
     }
 
     // reason: munmap takes the mapping's address as a mutable pointer

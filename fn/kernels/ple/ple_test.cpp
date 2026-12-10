@@ -1,3 +1,4 @@
+#include "fn/model/shapes.h"
 #include "fn/kernels/ple/ple_test.h"
 
 #include "fn/borrowed/gguf_tensors.h"
@@ -30,8 +31,8 @@ namespace pl = fn::ple;
 namespace rt = fn::runtime;
 namespace x = fn::xchg;
 
-constexpr int32_t D = 2560;
-constexpr int32_t F = 1280;
+constexpr int32_t D = fn::n_embd;
+constexpr int32_t F = fn::n_embd / 2;
 constexpr int32_t S = 4;
 constexpr int32_t CH = pl::n_channel;
 constexpr int32_t NH = pl::n_hist;
@@ -248,15 +249,16 @@ bool host_checks(const rt::ple_params & p, const files & f, const uint8_t * tabl
             r.row_bad++;
             continue;
         }
+        const int64_t blk_bytes = p.table_fmt == fn::quant::wfmt::q8_0 ? 34 : 18;
+        std::vector<uint8_t> raw(size_t(p.row_bytes));
         for (int32_t j = 0; j < 64; ++j) {
-            uint8_t raw[rt::ple_row_bytes];
             float want[rt::ple_head_dim];
-            if (!read_at(f.dirs[d].path, t->offset + uint64_t(idx[j]) * rt::ple_row_bytes, raw, sizeof(raw))) {
+            if (!read_at(f.dirs[d].path, t->offset + uint64_t(idx[j]) * uint64_t(p.row_bytes), raw.data(), raw.size())) {
                 r.row_bad++;
                 continue;
             }
             for (int32_t b = 0; b < rt::ple_head_dim / 32; ++b) {
-                fn::quant::decode_block(fn::quant::wfmt::iq4_nl, raw + int64_t{18} * b, want + int64_t{32} * b);
+                fn::quant::decode_block(p.table_fmt, raw.data() + blk_bytes * b, want + int64_t{32} * b);
             }
             r.rows++;
             r.row_bad += std::memcmp(want, e.data() + int64_t(j / 16) * D + int64_t(j % 16) * rt::ple_head_dim,

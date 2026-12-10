@@ -39,23 +39,30 @@ struct el_gu_a {
     }
 };
 
-// B: thread t holds tile column t (its K-quant sub-block raw at fetch, its four FP16 chunks kq_chunk's at store)
+// B: thread t holds tile column t (its sub-block raw at fetch, its four FP16 chunks at store)
 template <fmt F> struct el_gu_b {
     const uint8_t * w;
     int4            o;  // gu_offsets of the column (sub-block 0)
 
     struct raw {
-        kq_raw r;
+        raw_of<F> r;
     };
 
-    __device__ __forceinline__ void fetch(raw & x, int32_t, int32_t k0) const { x.r = kq_load<F>(w, o, k0 / ks); }
+    __device__ __forceinline__ void fetch(raw & x, int32_t, int32_t k0) const { x.r = raw_load<F>(w, o, k0 / ks); }
 
     __device__ __forceinline__ void store(uint32_t sb, const raw & x) const {
-        const int32_t  c  = static_cast<int32_t>(threadIdx.x);
-        const gu_scale sc = kq_scale(x.r);
+        const int32_t c = static_cast<int32_t>(threadIdx.x);
+        if constexpr (F == fmt::q8_0) {
 #pragma unroll
-        for (int32_t l = 0; l < 4; ++l) {
-            fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), kq_chunk<F>(x.r, sc, l));
+            for (int32_t l = 0; l < 4; ++l) {
+                fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), q8_chunk(x.r, l));
+            }
+        } else {
+            const gu_scale sc = kq_scale(x.r);
+#pragma unroll
+            for (int32_t l = 0; l < 4; ++l) {
+                fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), kq_chunk<F>(x.r, sc, l));
+            }
         }
     }
 };
@@ -236,7 +243,7 @@ int32_t el_rows(int32_t tile) {
 }
 
 bool el_takes_gate_up(fmt f) {
-    return f == fmt::q4_k || f == fmt::q5_k;
+    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q8_0;
 }
 
 bool el_takes_down(fmt f) {
@@ -260,8 +267,10 @@ bool ep_gate_up_ladder(fmt                     f,
         constexpr int32_t BM = decltype(bm)::value;
         if (f == fmt::q4_k) {
             el_gate_up_launch<fmt::q4_k, BM><<<1, 1, 0, s>>>(a, tasks, count);
-        } else {
+        } else if (f == fmt::q5_k) {
             el_gate_up_launch<fmt::q5_k, BM><<<1, 1, 0, s>>>(a, tasks, count);
+        } else {
+            el_gate_up_launch<fmt::q8_0, BM><<<1, 1, 0, s>>>(a, tasks, count);
         }
         return cudaPeekAtLastError() == cudaSuccess;
     });
@@ -305,7 +314,8 @@ bool el_resources(int32_t product, fmt f, int32_t t, fn::tc::lad_resources & r) 
         const void *      kern = nullptr;
         if (product == 0) {
             kern = f == fmt::q4_k ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q4_k, BM>) :
-                                    reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q5_k, BM>);
+                   f == fmt::q5_k ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q5_k, BM>) :
+                                    reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q8_0, BM>);
         } else {
             kern = f == fmt::q5_1 ? reinterpret_cast<const void *>(el_down_kernel<fmt::q5_1, BM>) :
                    f == fmt::q5_k ? reinterpret_cast<const void *>(el_down_kernel<fmt::q5_k, BM>) :

@@ -26,6 +26,10 @@ __device__ __forceinline__ float bf16f(uint32_t h) {
     return __uint_as_float(h << 16);
 }
 
+__device__ __forceinline__ float w16f(bool f16, uint32_t h) {
+    return f16 ? __half2float(__ushort_as_half(static_cast<unsigned short>(h))) : bf16f(h);
+}
+
 __device__ __forceinline__ float sigm(float z) {
     return 1.0f / (1.0f + expf(-z));
 }
@@ -49,8 +53,8 @@ __device__ __forceinline__ void down8(const hcp_weights & w, int32_t s, int32_t 
         const uint32_t x[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
         for (int32_t k = 0; k < 4; ++k) {
-            o[2 * k]     = bf16f(x[k] & 0xffffu);
-            o[2 * k + 1] = bf16f(x[k] >> 16);
+            o[2 * k]     = w16f(w.f16, x[k] & 0xffffu);
+            o[2 * k + 1] = w16f(w.f16, x[k] >> 16);
         }
     } else {
         const int64_t  row  = int64_t(s) * J + j;
@@ -73,8 +77,8 @@ __device__ __forceinline__ void up8(const hcp_weights & w, int32_t c, int32_t s,
         const uint32_t x[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
         for (int32_t k = 0; k < 4; ++k) {
-            o[2 * k]     = bf16f(x[k] & 0xffffu);
-            o[2 * k + 1] = bf16f(x[k] >> 16);
+            o[2 * k]     = w16f(w.f16, x[k] & 0xffffu);
+            o[2 * k + 1] = w16f(w.f16, x[k] >> 16);
         }
     } else {
         const int64_t  row  = int64_t(c) * 4 + s;
@@ -403,7 +407,7 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
             const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
 #pragma unroll
             for (int32_t k = 0; k < 4; ++k) {
-                m = fmaxf(m, fmaxf(fabsf(bf16f(x[k] & 0xffffu)), fabsf(bf16f(x[k] >> 16))));
+                m = fmaxf(m, fmaxf(fabsf(w16f(w.f16, x[k] & 0xffffu)), fabsf(w16f(w.f16, x[k] >> 16))));
             }
         }
         const int32_t e  = range_exp(warp_max(m));
@@ -412,10 +416,10 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
         for (int32_t t = 0; t < k_iters && VALUES; ++t) {
             const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
             uint4          out;
-            out.x = pack2(bf16f(x[0] & 0xffffu) * sc, bf16f(x[0] >> 16) * sc);
-            out.y = pack2(bf16f(x[1] & 0xffffu) * sc, bf16f(x[1] >> 16) * sc);
-            out.z = pack2(bf16f(x[2] & 0xffffu) * sc, bf16f(x[2] >> 16) * sc);
-            out.w = pack2(bf16f(x[3] & 0xffffu) * sc, bf16f(x[3] >> 16) * sc);
+            out.x = pack2(w16f(w.f16, x[0] & 0xffffu) * sc, w16f(w.f16, x[0] >> 16) * sc);
+            out.y = pack2(w16f(w.f16, x[1] & 0xffffu) * sc, w16f(w.f16, x[1] >> 16) * sc);
+            out.z = pack2(w16f(w.f16, x[2] & 0xffffu) * sc, w16f(w.f16, x[2] >> 16) * sc);
+            out.w = pack2(w16f(w.f16, x[3] & 0xffffu) * sc, w16f(w.f16, x[3] >> 16) * sc);
             *reinterpret_cast<uint4 *>(o.down + int64_t(row) * D + 8 * lane + 256 * t) = out;
         }
         if (lane == 0) {
@@ -436,7 +440,7 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
         const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
 #pragma unroll
         for (int32_t k = 0; k < 4; ++k) {
-            m = fmaxf(m, fmaxf(fabsf(bf16f(x[k] & 0xffffu)), fabsf(bf16f(x[k] >> 16))));
+            m = fmaxf(m, fmaxf(fabsf(w16f(w.f16, x[k] & 0xffffu)), fabsf(w16f(w.f16, x[k] >> 16))));
         }
     }
     const int32_t e  = range_exp(warp_max(m));
@@ -447,10 +451,10 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
         if (g < n_down / 8) {
             const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
             uint4          out;
-            out.x = pack2(bf16f(x[0] & 0xffffu) * sc, bf16f(x[0] >> 16) * sc);
-            out.y = pack2(bf16f(x[1] & 0xffffu) * sc, bf16f(x[1] >> 16) * sc);
-            out.z = pack2(bf16f(x[2] & 0xffffu) * sc, bf16f(x[2] >> 16) * sc);
-            out.w = pack2(bf16f(x[3] & 0xffffu) * sc, bf16f(x[3] >> 16) * sc);
+            out.x = pack2(w16f(w.f16, x[0] & 0xffffu) * sc, w16f(w.f16, x[0] >> 16) * sc);
+            out.y = pack2(w16f(w.f16, x[1] & 0xffffu) * sc, w16f(w.f16, x[1] >> 16) * sc);
+            out.z = pack2(w16f(w.f16, x[2] & 0xffffu) * sc, w16f(w.f16, x[2] >> 16) * sc);
+            out.w = pack2(w16f(w.f16, x[3] & 0xffffu) * sc, w16f(w.f16, x[3] >> 16) * sc);
             *reinterpret_cast<uint4 *>(o.up + int64_t(b) * n_down + 8 * g) = out;
         }
     }
@@ -579,13 +583,17 @@ __device__ const __forceinline__ uint16_t * half_of(const uint16_t * const (&p)[
     return h == 0 ? p[0] : p[1];
 }
 
-__device__ __forceinline__ void bf16x8(const uint4 & q, float (&v)[8]) {
+__device__ __forceinline__ void w16x8(bool f16, const uint4 & q, float (&v)[8]) {
     const uint32_t x[4] = { q.x, q.y, q.z, q.w };
 #pragma unroll
     for (int32_t k = 0; k < 4; ++k) {
-        v[2 * k]     = bf16f(x[k] & 0xffffu);
-        v[2 * k + 1] = bf16f(x[k] >> 16);
+        v[2 * k]     = w16f(f16, x[k] & 0xffffu);
+        v[2 * k + 1] = w16f(f16, x[k] >> 16);
     }
+}
+
+__device__ __forceinline__ void bf16x8(const uint4 & q, float (&v)[8]) {
+    w16x8(false, q, v);
 }
 
 __device__ __forceinline__ uint4 pack8(const float (&v)[8], float sc) {
@@ -602,7 +610,7 @@ template <bool Q8>
 __device__ __forceinline__ void down_vals(const hcp_weights & w, int32_t s, int32_t j, int32_t i, float (&v)[8]) {
     const int32_t h = i / F, ii = i - h * F;
     if constexpr (!Q8) {
-        bf16x8(__ldg(reinterpret_cast<const uint4 *>(half_of(w.down, h) + (int64_t(s) * J + j) * F + ii)), v);
+        w16x8(w.f16, __ldg(reinterpret_cast<const uint4 *>(half_of(w.down, h) + (int64_t(s) * J + j) * F + ii)), v);
     } else {
         const uint8_t * b = reinterpret_cast<const uint8_t *>(half_of(w.down, h));
         if (w.q8_inject) {
@@ -624,7 +632,7 @@ template <bool Q8> __device__ __forceinline__ void up_vals(const hcp_weights & w
     const int32_t f = up_feature(b), s = up_stream(b), h = f / F, cc = f - h * F;
     const int64_t r = int64_t(cc) * 4 + s;
     if constexpr (!Q8) {
-        bf16x8(__ldg(reinterpret_cast<const uint4 *>(half_of(w.up, h) + r * n_down + j)), v);
+        w16x8(w.f16, __ldg(reinterpret_cast<const uint4 *>(half_of(w.up, h) + r * n_down + j)), v);
     } else {
         const uint8_t * u = reinterpret_cast<const uint8_t *>(half_of(w.up, h));
         q8_vals(u + r * n_down, u + int64_t(F) * 4 * n_down + r * (n_down / 32) * 2, j, v);
@@ -728,8 +736,9 @@ inject4(const hcp_weights & hw, const hct_weights & w, int32_t s, int32_t k, int
                 reinterpret_cast<const uint8_t *>(half_of(hw.down, h)) + w_down_head_q8_bytes +
                     ((int64_t(s) * n_inject + k) * F + ii) * 2;
         const uint2 u = __ldg(reinterpret_cast<const uint2 *>(src));
+        const bool  is_f16 = (MODE == 1) && hw.f16;
         const auto  r = [&](uint32_t x) {
-            return __half2float(__float2half_rn(bf16f(x) * sc));
+            return __half2float(__float2half_rn(w16f(is_f16, x) * sc));
         };
         return make_float4(r(u.x & 0xffffu), r(u.x >> 16), r(u.y & 0xffffu), r(u.y >> 16));
     }

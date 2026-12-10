@@ -72,6 +72,8 @@ struct hcp_weights {
     // Q4-35B: when q8 is true and q8_inject is true, down[] uses the pure planar Q8_0 layout (w_down_q8_bytes, all
     // n_rows_down rows Q8_0) rather than the mixed Q8_0 + BF16 inject layout (w_down_mix_bytes).
     bool             q8_inject = false;
+    // QFFL7 7A: when q8 is false and f16 is true, down[] and up[] hold IEEE FP16 values instead of BF16.
+    bool             f16       = false;
 };
 
 struct hcp_args {

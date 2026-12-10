@@ -1134,6 +1134,7 @@ bool prompt_path::prepare(std::string & err) {
                 hw.form      = fn::hc::hcp_form::replicated;
                 hw.q8        = hm.q8_down != nullptr;
                 hw.q8_inject = hw.q8 && !hm.q8_mix;
+                hw.f16       = hm.f16;
                 for (int32_t q = 0; q < 2; ++q) {
                     hw.down[q]  = hh.down[q];
                     hw.up[q]    = hh.up[q];
@@ -1150,10 +1151,19 @@ bool prompt_path::prepare(std::string & err) {
                   !fn::dense::pd_bf16_scales(w.beta, GH, D, a.ab_s[size_t(l)] + GH, s))) ||
                 (!gdn && c == w.index_owner &&
                  (!fn::dense::pd_bf16_scales(w.idx_q, 512, D, a.idx_s[size_t(l)], s) ||
-                  !fn::dense::pd_bf16_scales(w.idx_k, 128, D, a.idx_s[size_t(l)] + 512, s))) ||
-                !fn::dense::pd_bf16_scales(w.router, NE, D, rt, s) ||
-                !fn::dense::pd_bf16_scales(w.sh_gate_w, 1, D, rt + NE, s) ||
-                !cuda_ok(cudaMemsetAsync(rt + NE + 1, 0, size_t(7) * 4, s), "router pad", err)) {
+                  !fn::dense::pd_bf16_scales(w.idx_k, 128, D, a.idx_s[size_t(l)] + 512, s)))) {
+                return err.empty() ? fail(err, "prompt: the prepared column scales") : false;
+            }
+            if (w.router_f16) {
+                std::vector<float> ones(size_t(NE + 8), 0.0f);
+                std::fill(ones.begin(), ones.begin() + NE + 1, 1.0f);
+                if (!cuda_ok(cudaMemcpyAsync(rt, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice, s),
+                             "router f16 scales", err)) {
+                    return false;
+                }
+            } else if (!fn::dense::pd_bf16_scales(w.router, NE, D, rt, s) ||
+                       !fn::dense::pd_bf16_scales(w.sh_gate_w, 1, D, rt + NE, s) ||
+                       !cuda_ok(cudaMemsetAsync(rt + NE + 1, 0, size_t(7) * 4, s), "router pad", err)) {
                 return err.empty() ? fail(err, "prompt: the prepared column scales") : false;
             }
         }
@@ -2095,6 +2105,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 ha.w.form      = fn::hc::hcp_form::replicated;
                 ha.w.q8        = hm.q8_down != nullptr;  // TTTS2
                 ha.w.q8_inject = ha.w.q8 && !hm.q8_mix;  // Q4-35B pure Q8_0 down+inject
+                ha.w.f16       = hm.f16;
                 for (int32_t q = 0; q < 2; ++q) {
                     ha.w.down[q]  = hh.down[q];
                     ha.w.up[q]    = hh.up[q];
@@ -2491,14 +2502,28 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 if (!m_->single || k == 0) {
                     float * const rsc = reinterpret_cast<float *>(a.w16 + ffn_router_s_at);
                     const fn::dense::pt_seg rs[2] = {{logits, NE, NE}, {sgl, 8, NE + 8}};
-                    if ((dconv(prompt_dense_key(static_cast<int32_t>(fn::dense::fmt::bf16), 0, D, NE + 8)) &&
-                         (!cuda_ok(
-                              cudaMemsetAsync(a.w16 + ffn_router_at + int64_t(NE + 1) * D, 0, size_t(7) * D * 2, s),
-                              "gate pad", err) ||
-                          !cuda_ok(cudaMemsetAsync(rsc + NE + 1, 0, size_t(7) * 4, s), "gate pad", err))) ||
-                        !bprod(w.router, NE, w.sh_gate_w, 1, NE + 8, ffn_router_at, ffn_router_s_at, a.rt_s[size_t(l)],
-                               mx, rs, 2) ||
-                        !fn::dense::pd_route(n, logits, sgl, ids, wts, sg, s, 8) ||
+                    bool r_ok = false;
+                    if (w.router_f16) {
+                        r_ok = cuda_ok(cudaMemcpyAsync(a.w16 + ffn_router_at, w.router, size_t(NE) * D * 2,
+                                                       cudaMemcpyDeviceToDevice, s),
+                                       "router f16", err) &&
+                               cuda_ok(cudaMemcpyAsync(a.w16 + ffn_router_at + int64_t(NE) * D, w.sh_gate_w,
+                                                       size_t(D) * 2, cudaMemcpyDeviceToDevice, s),
+                                       "gate f16", err) &&
+                               cuda_ok(cudaMemsetAsync(a.w16 + ffn_router_at + int64_t(NE + 1) * D, 0,
+                                                       size_t(7) * D * 2, s),
+                                       "gate pad", err) &&
+                               tprod(ffn_router_at, NE + 8, D, mx, rs, 2, -1);
+                    } else {
+                        r_ok = (!dconv(prompt_dense_key(static_cast<int32_t>(fn::dense::fmt::bf16), 0, D, NE + 8)) ||
+                                (cuda_ok(cudaMemsetAsync(a.w16 + ffn_router_at + int64_t(NE + 1) * D, 0,
+                                                         size_t(7) * D * 2, s),
+                                         "gate pad", err) &&
+                                 cuda_ok(cudaMemsetAsync(rsc + NE + 1, 0, size_t(7) * 4, s), "gate pad", err))) &&
+                               bprod(w.router, NE, w.sh_gate_w, 1, NE + 8, ffn_router_at, ffn_router_s_at,
+                                     a.rt_s[size_t(l)], mx, rs, 2);
+                    }
+                    if (!r_ok || !fn::dense::pd_route(n, logits, sgl, ids, wts, sg, s, 8) ||
                         (skew_ && !cuda_ok(cudaMemcpyAsync(ids, skew_host_ + int64_t(r0) * NU, size_t(n) * NU * 4,
                                                            cudaMemcpyHostToDevice, s),
                                            "skewed routes", err))) {

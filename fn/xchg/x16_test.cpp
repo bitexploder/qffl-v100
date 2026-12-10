@@ -245,6 +245,104 @@ bool joint_f32_lanes(card (&cd)[2], int64_t & words, int64_t & bad) {
     return ok;
 }
 
+bool joint_x16_lanes(card cd[2], int64_t & halves_out, int64_t & bad) {
+    constexpr int32_t R5 = x::max_rows;
+    constexpr uint32_t marker = 0x13579bdfu;
+    std::vector<float> part[2], got_out(static_cast<size_t>(x::joint_rows) * H),
+        out_fill(static_cast<size_t>(x::joint_rows) * H);
+    std::vector<uint32_t> fill(static_cast<size_t>(slot_words)), got(static_cast<size_t>(slot_words));
+    for (float & f : out_fill) {
+        std::memcpy(&f, &marker, 4);
+    }
+    bool ok = true;
+    for (int32_t U = 2; ok && U <= x::max_lanes; ++U) {
+        for (int32_t R = 2; ok && R <= R5; ++R) {
+            const auto sent = [&](int64_t row) { return row / R5 < U && row % R5 < R; };
+            for (int64_t w = 0; w < slot_words; ++w) {
+                const int64_t row = (2 * w) / x::x16_row_halves;
+                fill[size_t(w)] = (row < x::joint_rows && sent(row)) ? x::sentinel : marker;
+            }
+            for (int32_t c = 0; c < 2; ++c) {
+                part[c].assign(size_t(x::joint_rows) * D, 0.0f);
+                for (int64_t i = 0; i < int64_t(x::joint_rows) * D; ++i) {
+                    const uint32_t h = hash(uint32_t(c * 41 + U * 11 + R), 7u, uint32_t(i));
+                    part[c][size_t(i)] = !sent(i / D) || h % 997u == 0u ? std::nanf("") : random_value(h, h >> 7);
+                }
+                ok = ok && ok_cuda(cudaSetDevice(cd[c].dev), "device") &&
+                     ok_cuda(cudaMemcpyAsync(cd[c].partial, part[c].data(), part[c].size() * 4, cudaMemcpyHostToDevice,
+                                             cd[c].st),
+                             "partial") &&
+                     ok_cuda(cudaMemcpyAsync(cd[c].slot, fill.data(), size_t(slot_words) * 4, cudaMemcpyHostToDevice,
+                                             cd[c].st),
+                             "slot") &&
+                     ok_cuda(cudaMemcpyAsync(cd[c].out, out_fill.data(), out_fill.size() * 4, cudaMemcpyHostToDevice,
+                                             cd[c].st),
+                             "out") &&
+                     ok_cuda(cudaMemsetAsync(cd[c].err, 0, 4, cd[c].st), "err") &&
+                     ok_cuda(cudaStreamSynchronize(cd[c].st), "fill");
+            }
+            for (int32_t c = 0; ok && c < 2; ++c) {
+                ok = ok_cuda(cudaSetDevice(cd[c].dev), "device") &&
+                     x::send_half_joint16_lanes(U, R, 1 - c, cd[c].partial, reinterpret_cast<float *>(cd[1 - c].slot),
+                                                cd[c].err, cd[c].st) &&
+                     ok_cuda(cudaStreamSynchronize(cd[c].st), "send16");
+            }
+            int64_t b0 = bad;
+            for (int32_t r = 0; ok && r < 2; ++r) {
+                ok = ok_cuda(cudaSetDevice(cd[r].dev), "device") &&
+                     ok_cuda(cudaMemcpy(got.data(), cd[r].slot, size_t(slot_words) * 4, cudaMemcpyDeviceToHost), "slot");
+                for (int64_t i = 0; ok && i < slot_words * 2; ++i) {
+                    const uint16_t g16 = static_cast<uint16_t>(got[size_t(i / 2)] >> (16 * (i % 2)));
+                    const int64_t row = i / x::x16_row_halves, q = i % x::x16_row_halves;
+                    if (row < x::joint_rows && sent(row)) {
+                        bool o = false;
+                        const uint16_t want = x::x16_ref(part[1 - r][size_t(row * D + r * H + q)], o);
+                        bad += g16 != want ? 1 : 0;
+                        ++halves_out;
+                    } else {
+                        const uint16_t want = static_cast<uint16_t>(marker >> (16 * (i % 2)));
+                        bad += g16 != want ? 1 : 0;
+                    }
+                }
+            }
+            for (int32_t r = 0; ok && r < 2; ++r) {
+                ok = ok_cuda(cudaSetDevice(cd[r].dev), "device") &&
+                     x::recv_add_joint16_lanes(U, R, r, cd[r].partial, reinterpret_cast<float *>(cd[r].slot), cd[r].out,
+                                               cd[r].err, x::err_poll_a, cd[r].st) &&
+                     ok_cuda(cudaStreamSynchronize(cd[r].st), "recv16");
+            }
+            for (int32_t r = 0; ok && r < 2; ++r) {
+                uint32_t e = 0;
+                ok = ok_cuda(cudaSetDevice(cd[r].dev), "device") &&
+                     ok_cuda(cudaMemcpy(got_out.data(), cd[r].out, got_out.size() * 4, cudaMemcpyDeviceToHost), "out") &&
+                     ok_cuda(cudaMemcpy(got.data(), cd[r].slot, size_t(slot_words) * 4, cudaMemcpyDeviceToHost), "slot") &&
+                     ok_cuda(cudaMemcpy(&e, cd[r].err, 4, cudaMemcpyDeviceToHost), "err");
+                for (int64_t i = 0; ok && i < int64_t(got_out.size()); ++i) {
+                    const int64_t row = i / H, q = i % H;
+                    uint32_t gb = 0;
+                    std::memcpy(&gb, &got_out[size_t(i)], 4);
+                    if (!sent(row)) {
+                        bad += gb != marker ? 1 : 0;
+                    } else {
+                        bool o = false;
+                        const float peer = x::x16_to_f32(x::x16_ref(part[1 - r][size_t(row * D + r * H + q)], o));
+                        const float want = part[r][size_t(row * D + r * H + q)] + peer;
+                        bad += same_f32(got_out[size_t(i)], want) ? 0 : 1;
+                    }
+                }
+                for (int64_t w = 0; ok && w < slot_words; ++w) {
+                    const int64_t row = (2 * w) / x::x16_row_halves;
+                    bad += got[size_t(w)] != ((row < x::joint_rows && sent(row)) ? x::sentinel : marker) ? 1 : 0;
+                }
+                bad += e != 0u ? 1 : 0;
+            }
+            printf("x16-test QFFL7 7E x16 lane-strided exchange U %d R %d: %lld bad\n", U, R,
+                   static_cast<long long>(bad - b0));
+        }
+    }
+    return ok;
+}
+
 } // namespace
 
 int fnfl_x16_test(int32_t dev0, int32_t dev1) {
@@ -375,10 +473,14 @@ int fnfl_x16_test(int32_t dev0, int32_t dev1) {
     ok = ok && joint_f32_lanes(cd, lane_words, lane_bad);
     printf("x16-test FMS13: the F32 joint exchange at U 2 .. 4, R 2 .. 5: %lld words checked, %lld not as expected\n",
            static_cast<long long>(lane_words), static_cast<long long>(lane_bad));
+    int64_t x16_lane_halves = 0, x16_lane_bad = 0;
+    ok = ok && joint_x16_lanes(cd, x16_lane_halves, x16_lane_bad);
+    printf("x16-test QFFL7 7E: the FP16 lane-strided joint exchange at U 2 .. 4, R 2 .. 5: %lld halves checked, %lld bad\n",
+           static_cast<long long>(x16_lane_halves), static_cast<long long>(x16_lane_bad));
     release(cd[0]);
     release(cd[1]);
     const bool pass = ok && halves > 0 && bad_sent == 0 && bad_past == 0 && bad_out == 0 && bad_reset == 0 &&
-                      bad_err == 0 && lane_words > 0 && lane_bad == 0;
+                      bad_err == 0 && lane_words > 0 && lane_bad == 0 && x16_lane_halves > 0 && x16_lane_bad == 0;
     printf("x16-test: %lld halves checked (%lld edge, %lld overflowing placements); sent %lld bad, rows past %lld "
            "not the sentinel, outputs %lld bad, slot words not reset %lld, error words %lld bad\n",
            static_cast<long long>(halves), static_cast<long long>(n_edge), static_cast<long long>(n_over),

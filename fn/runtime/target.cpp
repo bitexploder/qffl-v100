@@ -907,7 +907,9 @@ bool target::prompt_head(std::string & err) {
                 return false;
             }
             bool ok = false;
-            if (part < 2 && p.head.q8_down != nullptr) {
+            if (part < 2 && p.head.f16) {
+                ok = model::head_f16_sub(p, head_args(c), 1, part, st_[c]);
+            } else if (part < 2 && p.head.q8_down != nullptr) {
                 // TTTS2: the Q8_0 head HC, both cards' downs (part 0) before their ups (part 1)
                 ok = model::head_q8_sub(p, head_args(c), 1, part, st_[c]);
             } else if (part < 2 && m_->single) {

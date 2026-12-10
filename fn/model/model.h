@@ -107,7 +107,7 @@ struct reserved_class {
 // repack); f32_bf16, an F32 tensor whose every value is a BF16 value, held as BF16 (each value's high 16 bits, refused
 // when a low half is not zero). TTTS3: TTTS2's q8_f32 (the PLE key and value widened to F32 rows) is gone; they stay
 // Q8_0
-enum class src_conv : uint8_t { none, f32_bf16 };
+enum class src_conv : uint8_t { none, f32_bf16, f32_f16, bf16_f16, q8_f16 };
 
 // Where one tensor's bytes come from: its file mapping and data offset (set by the loader at open).
 struct tensor_source {

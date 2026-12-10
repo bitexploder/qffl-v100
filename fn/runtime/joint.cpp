@@ -204,15 +204,8 @@ bool joint_frame::lanes(target * const                                   t[],
     jp.j.dense_work = work_[c];
     jp.j.dense_sites = layouts_;
     jp.j.dense_steps = steps_.data();  // TTTS6 item 2
-    // FMS13: the 16-bit exchange exists at five rows only; at R < 5 it is refused (named once a row count) and the
-    // round runs the default F32 exchange
-    const bool five  = rows == model::layer_max_rows;
-    if (x16_ && !five && c == 0 && !refused_noted_[rows]) {
-        refused_noted_[rows] = true;
-        fprintf(stderr, "FNFL joint: R = %d: joint_x16 refused (five-row form only); the round runs the default path\n",
-                rows);
-    }
-    jp.j.x16       = x16_ && five;
+    // QFFL7 7E: 16-bit X-A / X-F supported at R = 2..5 via lane-strided kernels
+    jp.j.x16       = x16_;
     jp.j.router_tc = router_tc_;
     jp.j.dense_f16 = dense_f16_;
     jp.j.lone       = lone_;

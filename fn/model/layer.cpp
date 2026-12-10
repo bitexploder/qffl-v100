@@ -220,9 +220,10 @@ struct finder {
             h.q8_mix              = ii >= 0 && std::strcmp(m.tp(ii).format, "BF16") == 0;
             return hc_q8(down, up, norm, h.q8_mix ? fn::hc::w_down_mix_bytes : fn::hc::w_down_q8_bytes, h);
         }
-        h.w_down = reinterpret_cast<const uint16_t *>(ptr(down)); // BF16 bits (fn::hc layout)
+        h.w_down = reinterpret_cast<const uint16_t *>(ptr(down)); // BF16 or F16 bits (fn::hc layout)
         h.w_up = reinterpret_cast<const uint16_t *>(ptr(up));
-        h.gamma = reinterpret_cast<const float *>(ptr(norm)); // F32 GGUF slice: [4][1280]
+        h.gamma = reinterpret_cast<const float *>(ptr(norm)); // F32 GGUF slice: [4][1024]
+        h.f16 = di >= 0 && std::strcmp(m.tp(di).format, "F16") == 0;
         return h.w_down != nullptr && h.w_up != nullptr && h.gamma != nullptr;
     }
     // DR1: the draft's Q8_0 modules (the loader's planar hc_down / hc_up fill, hc.h's Q8_0 layout)
@@ -358,7 +359,7 @@ bool hc_phase(card_ctx & c, const hc_module & h, int32_t set, const float * hres
     const int64_t n = u.sub;
     const int32_t s = hc_slot(u, n);
     const fn::xchg::rings & rg = *c.rings;
-    if (h.q8_down == nullptr) {
+    if (h.q8_down == nullptr && !h.f16) {
         if (fused && part == 1) {
             return true;
         }
@@ -376,12 +377,13 @@ bool hc_phase(card_ctx & c, const hc_module & h, int32_t set, const float * hres
         d2.hc_peer = rg.slot(1 - r, fn::xchg::msg::hc, s);
         d2.hc_reset = s_prev >= 0 ? rg.slot(r, fn::xchg::msg::hc, s_prev) : nullptr;
         d2.hmix_reset = s_prev >= 0 ? rg.slot(r, fn::xchg::msg::hmix, s_prev) : nullptr;
-        const fn::hc::down2_q8_args a = { d2, h.q8_down };
-        const bool ok = h.q8_mix ? fn::hc::down2_q8_mix(rows, a, c.stream) : fn::hc::down2_q8(rows, a, c.stream);
+        const bool ok = h.f16    ? fn::hc::down2_f16(rows, d2, c.stream) :
+                        h.q8_mix ? fn::hc::down2_q8_mix(rows, { d2, h.q8_down }, c.stream) :
+                                   fn::hc::down2_q8(rows, { d2, h.q8_down }, c.stream);
         if (!ok) {
-            return fail(err, "hc down2");
+            return fail(err, h.f16 ? "hc down2_f16" : "hc down2");
         }
-        note(c, h.q8_mix ? "hc.down2.mix" : "hc.down2");
+        note(c, h.f16 ? "hc.down2.f16" : h.q8_mix ? "hc.down2.mix" : "hc.down2");
         return true;
     }
     const fn::hc::up2_args u2 = {h.w_up,
@@ -395,11 +397,11 @@ bool hc_phase(card_ctx & c, const hc_module & h, int32_t set, const float * hres
                                  c.ws.hc_runs,
                                  rg.err(r),
                                  r};
-    const bool ok = fn::hc::up2_q8(rows, {u2, h.q8_up}, c.stream);
+    const bool ok = h.f16 ? fn::hc::up2_f16(rows, u2, c.stream) : fn::hc::up2_q8(rows, {u2, h.q8_up}, c.stream);
     if (!ok) {
-        return fail(err, "hc up2");
+        return fail(err, h.f16 ? "hc up2_f16" : "hc up2");
     }
-    note(c, "hc.up2");
+    note(c, h.f16 ? "hc.up2.f16" : "hc.up2");
     return true;
 }
 
@@ -411,7 +413,7 @@ static_assert(fn::hc::pair_scratch_bytes <= int64_t(layer_max_rows) * fn::hc::n_
 
 bool hc_paired(card_ctx * const c[2], const hc_module & h0, const hc_module & h1) {
     return c[0]->device == c[1]->device && c[0]->stream != nullptr && c[0]->stream == c[1]->stream &&
-           h0.q8_down == nullptr && h1.q8_down == nullptr;
+           h0.q8_down == nullptr && h1.q8_down == nullptr && !h0.f16 && !h1.f16;
 }
 
 // sublayer set's HC input on card c: the layer's input (attention), or the attention sublayer's streams, injection and
@@ -509,12 +511,12 @@ fn::dense::mat qmat(const dense_weight & d, float * out) {
     return m;
 }
 
-// a BF16 matrix (GGUF rows, read by DP2 unchanged), F32 output
-fn::dense::mat bmat(const uint16_t * w, int32_t rows, float * out) {
+// a BF16 or F16 matrix (GGUF rows, read by DP2 unchanged), F32 output
+fn::dense::mat bmat(const uint16_t * w, int32_t rows, float * out, bool f16 = false) {
     fn::dense::mat m;
-    m.f = fn::dense::fmt::bf16;
+    m.f = f16 ? fn::dense::fmt_f16 : fn::dense::fmt::bf16;
     m.m = rows;
-    m.w = reinterpret_cast<const uint8_t *>(w); // BF16 bits
+    m.w = reinterpret_cast<const uint8_t *>(w); // BF16 or F16 bits
     m.out = out;
     return m;
 }
@@ -711,8 +713,8 @@ bool ffn_router(card_ctx & c, const layer_weights & w, int32_t rows, const use_c
     fn::dense::product_args rt;
     rt.k = D;
     rt.n_mats = 2;
-    rt.mats[0] = bmat(w.router, NE, ws.logits);
-    rt.mats[1] = bmat(w.sh_gate_w, 1, ws.sg_logit);
+    rt.mats[0] = bmat(w.router, NE, ws.logits, w.router_f16);
+    rt.mats[1] = bmat(w.sh_gate_w, 1, ws.sg_logit, w.router_f16);
     acquire_input(rt, c, u);
     rt.route.logits = 0;
     rt.route.gate = 1;
@@ -889,12 +891,15 @@ bool hc_sublayer_lanes(card_ctx * const     c[],
                        int32_t              part,
                        uint32_t *           runs,
                        std::string &        err) {
-    if (lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > layer_max_rows || h.q8_down == nullptr) {
-        return fail(err, "hc lanes: 2 .. 4 lanes of a Q8_0 sublayer at 2 .. 5 rows");
+    if (lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > layer_max_rows ||
+        (h.q8_down == nullptr && !h.f16)) {
+        return fail(err, "hc lanes: 2 .. 4 lanes of a Q8_0 or F16 sublayer at 2 .. 5 rows");
     }
     const int64_t n = u.sub;
     const int32_t s = hc_slot(u, n);
     const int32_t s_prev = hc_prev_slot(u, n);
+    fn::hc::down2_args    df[fn::xchg::max_lanes] = {};
+    fn::hc::up2_args      uf[fn::xchg::max_lanes] = {};
     fn::hc::down2_q8_args d[fn::xchg::max_lanes] = {};
     fn::hc::up2_q8_args up[fn::xchg::max_lanes] = {};
     for (int32_t k = 0; k < lanes; ++k) {
@@ -909,6 +914,7 @@ bool hc_sublayer_lanes(card_ctx * const     c[],
         d2.hc_peer = rg.slot(1 - r, fn::xchg::msg::hc, s);
         d2.hc_reset = s_prev >= 0 ? rg.slot(r, fn::xchg::msg::hc, s_prev) : nullptr;
         d2.hmix_reset = s_prev >= 0 ? rg.slot(r, fn::xchg::msg::hmix, s_prev) : nullptr;
+        df[k] = d2;
         d[k] = {d2, h.q8_down};
         const fn::hc::up2_args u2 = { h.w_up,
                                       ck.ws.mom[set],
@@ -921,15 +927,20 @@ bool hc_sublayer_lanes(card_ctx * const     c[],
                                       runs != nullptr ? runs + int64_t(k) * fn::hc::n_runs_card : ck.ws.hc_runs,
                                       rg.err(r),
                                       r };
+        uf[k] = u2;
         up[k] = {u2, h.q8_up};
     }
-    const bool ok = part == 1 ? fn::hc::up2_q8_lanes(lanes, rows, up, c[0]->stream) :
+    const bool ok = h.f16    ? (part == 1 ? fn::hc::up2_f16_lanes(lanes, rows, uf, c[0]->stream) :
+                                            fn::hc::down2_f16_lanes(lanes, rows, df, c[0]->stream)) :
+                    part == 1 ? fn::hc::up2_q8_lanes(lanes, rows, up, c[0]->stream) :
                     h.q8_mix  ? fn::hc::down2_q8_mix_lanes(lanes, rows, d, c[0]->stream) :
                                 fn::hc::down2_q8_lanes(lanes, rows, d, c[0]->stream);
     if (!ok) {
-        return fail(err, part == 0 ? "hc down2 lanes" : "hc up2 lanes");
+        return fail(err, part == 0 ? (h.f16 ? "hc down2_f16 lanes" : "hc down2 lanes") :
+                                     (h.f16 ? "hc up2_f16 lanes" : "hc up2 lanes"));
     }
-    note(*c[0], part == 1 ? "hc.up2.lanes" : h.q8_mix ? "hc.down2.mix.lanes" : "hc.down2.lanes");
+    note(*c[0], h.f16 ? (part == 1 ? "hc.up2.f16.lanes" : "hc.down2.f16.lanes") :
+                        (part == 1 ? "hc.up2.lanes" : h.q8_mix ? "hc.down2.mix.lanes" : "hc.down2.lanes"));
     return true;
 }
 
@@ -1040,12 +1051,14 @@ bool resolve_weights(const model & m, int32_t layer, int32_t card, layer_weights
             }
         }
     }
-    // the router and the shared gate on both cards (XP1's V2; the placement holds them on both since LP1)
-    out.router = reinterpret_cast<const uint16_t *>(f.ptr("ffn_gate_inp.weight")); // BF16 bits
-    out.sh_gate_w = reinterpret_cast<const uint16_t *>(f.ptr("ffn_gate_inp_shexp.weight"));
+    // the router and the shared gate on both cards (XP1's V2; QFFL7 7C: native F16 or BF16)
+    int32_t rti = -1, sgi = -1;
+    out.router = reinterpret_cast<const uint16_t *>(f.ptr("ffn_gate_inp.weight", rti));
+    out.sh_gate_w = reinterpret_cast<const uint16_t *>(f.ptr("ffn_gate_inp_shexp.weight", sgi));
     if (out.router == nullptr || out.sh_gate_w == nullptr) {
         return false;
     }
+    out.router_f16 = std::strcmp(m.tp(rti).format, "F16") == 0 && std::strcmp(m.tp(sgi).format, "F16") == 0;
     if (!f.dense("ffn_gate_shexp.weight", out.sh_gate) || !f.dense("ffn_up_shexp.weight", out.sh_up) ||
         !check_dense(out.sh_gate, D, FFS, "ffn.sh_gate", err) || !check_dense(out.sh_up, D, FFS, "ffn.sh_up", err) ||
         !f.shared_down("ffn_down_shexp.weight", out.ex_sh_down, out.ex_sh_down_fmt)) {
@@ -1901,11 +1914,6 @@ size_t joint_work_offset(dense_site site) {
     return static_cast<size_t>(off);
 }
 
-// the x16 exchange's rows: every lane's five (joint_x16 runs at R = 5 only: joint.cpp refuses it at R < 5)
-int32_t joint_rows_of(const joint_lanes & j) {
-    return j.lanes * layer_max_rows;
-}
-
 // a body's first joint launch acquires every lane's X-HMIX slot of sublayer u.sub (lane 0's, then lane_floats apart);
 // a failed acquire raises the joint error word
 void acquire_joint(fn::dense::product_args & a, fn::dense::joint_args & ja, const joint_lanes & j,
@@ -1943,7 +1951,7 @@ bool joint_launch(joint_lanes & j, fn::dense::product_args a, fn::dense::joint_a
         return fail(err, std::string(piece) + ": the joint work layout is not site " + dense_site_name(site) + "'s");
     }
     a.work = static_cast<uint8_t *>(j.dense_work) + joint_work_offset(site);
-    a.q8         = j.q8;  // TTTS6
+    a.q8         = j.q8 && site != dense_site::router;  // TTTS6 / QFFL7 7C: router uses router_tc_kernel (F16/BF16)
     a.steps      = j.dense_steps != nullptr ? &j.dense_steps[i] : nullptr;
     ja.lanes = j.lanes;
     ja.rows      = j.rows;      // FMS13
@@ -2160,8 +2168,8 @@ bool ffn_joint(joint_lanes & j, const layer_weights & w, const use_counters & u,
     fn::dense::joint_args ja;
     rt.k = D;
     rt.n_mats = 2;
-    rt.mats[0] = bmat(w.router, NE, ws.logits);
-    rt.mats[1] = bmat(w.sh_gate_w, 1, ws.sg_logit);
+    rt.mats[0] = bmat(w.router, NE, ws.logits, w.router_f16);
+    rt.mats[1] = bmat(w.sh_gate_w, 1, ws.sg_logit, w.router_f16);
     acquire_joint(rt, ja, j, u);
     rt.route.logits = 0;
     rt.route.gate = 1;
@@ -2169,11 +2177,12 @@ bool ffn_joint(joint_lanes & j, const layer_weights & w, const use_counters & u,
     rt.route.wts = c0.ex.wts;
     rt.route.sg = ws.sg;
     ja.router_tc = j.router_tc; // FMS5
-    // QFFL2: dynamic active-user dispatch on Carlin's 72 SMs:
-    //   U = 1    -> solo path (72 SMs/user)
-    //   U = 2, 3 -> ungrouped lanes (36 / 24 SMs/user; avoids group_meta/staging overhead on low-overlap disjoint traffic)
-    //   U >= 4   -> cross-user grouped gate_up + down with router-fused group_meta (eliminates 18-SM island straggler)
-    const bool use_group = j.lanes >= 4 && (j.lone & joint_lone_experts) == 0 && j.group_meta != nullptr;
+    // QFFL2/QFFL6: dynamic active-user dispatch on Carlin's 72 SMs:
+    //   U = 1       -> solo path (72 SMs/user)
+    //   UD-Q4_K_XL  -> U = 2, 3 ungrouped lanes (36/24 SMs/user); U >= 4 cross-user grouped gate_up + down
+    //   Q8_0 target -> U >= 2 cross-user grouped gate_up + down (1.67 MB/expert makes dedup + 72-SM balancing win at 2u+)
+    const int32_t min_group_lanes = w.ex_gu_fmt == static_cast<int32_t>(fn::experts::fmt::q8_0) ? 2 : 4;
+    const bool    use_group       = j.lanes >= min_group_lanes && (j.lone & joint_lone_experts) == 0 && j.group_meta != nullptr;
     if (use_group) {
         ja.group_meta = j.group_meta;
         for (int32_t k = 0; k < j.lanes; ++k) {
@@ -2240,11 +2249,11 @@ bool ffn_joint(joint_lanes & j, const layer_weights & w, const use_counters & u,
 bool exchange_joint(joint_lanes & j, int32_t set, int32_t slot, bool send, std::string & err) {
     card_ctx & c0 = *j.lane[0];
     const int32_t r = c0.card;
-    const int32_t       rows = joint_rows_of(j);  // x16 only (FMS13: the F32 forms move each lane's R rows)
     const fn::xchg::msg m = set == 0 ? fn::xchg::msg::a : fn::xchg::msg::f;
     if (send) {
         float * const peer = j.jr->slot(1 - r, m, slot);
-        if (!(j.x16 ? fn::xchg::send_half_joint16(rows, 1 - r, c0.ws.partial, peer, j.jr->err(r), c0.stream) :
+        if (!(j.x16 ? fn::xchg::send_half_joint16_lanes(j.lanes, j.rows, 1 - r, c0.ws.partial, peer, j.jr->err(r),
+                                                        c0.stream) :
                       fn::xchg::send_half_joint(j.lanes, j.rows, 1 - r, c0.ws.partial, peer, c0.stream))) {
             return fail(err, "send_half_joint");
         }
@@ -2254,7 +2263,8 @@ bool exchange_joint(joint_lanes & j, int32_t set, int32_t slot, bool send, std::
     const uint32_t code = set == 0 ? fn::xchg::err_poll_a : fn::xchg::err_poll_f;
     float * const own = j.jr->slot(r, m, slot);
     if (!(j.x16 ?
-              fn::xchg::recv_add_joint16(rows, r, c0.ws.partial, own, c0.ws.out[set], j.jr->err(r), code, c0.stream) :
+              fn::xchg::recv_add_joint16_lanes(j.lanes, j.rows, r, c0.ws.partial, own, c0.ws.out[set], j.jr->err(r),
+                                               code, c0.stream) :
               fn::xchg::recv_add_joint(j.lanes, j.rows, r, c0.ws.partial, own, c0.ws.out[set], j.jr->err(r), code,
                                        c0.stream))) {
         return fail(err, "recv_add_joint");
@@ -2366,9 +2376,9 @@ namespace {
 // the joint step's checks: lanes 2..4 on one card and stream, resident banks, every lane's step (check_step)
 bool joint_check(const joint_lanes & j, const layer_weights & w, const layer_state * const st[], std::string & err) {
     if (j.lanes < 2 || j.lanes > fn::xchg::max_lanes || j.jr == nullptr || j.dense_work == nullptr || j.rows < 2 ||
-        j.rows > layer_max_rows || (j.x16 && j.rows != layer_max_rows)) {
+        j.rows > layer_max_rows) {
         return fail(err,
-                    "joint step: lanes outside 2 .. 4, rows outside 2 .. 5 (x16 at 5 only), or no joint "
+                    "joint step: lanes outside 2 .. 4, rows outside 2 .. 5, or no joint "
                     "rings or work");
     }
     for (int32_t k = 0; k < j.lanes; ++k) {
@@ -2388,7 +2398,7 @@ bool joint_check(const joint_lanes & j, const layer_weights & w, const layer_sta
 bool hc_joint(const joint_lanes & j, const layer_weights & w, const layer_input in[], int32_t sub, int32_t mode,
               const use_counters & u, std::string & err) {
     const hc_module & hm = sub == 0 ? w.hc_attn : w.hc_ffn;
-    if (hm.q8_down != nullptr && !hm.q8_mix) {
+    if (hm.f16 || (hm.q8_down != nullptr && !hm.q8_mix)) {
         // TTTS2: Q8_0 weights without the mixed layout take the lanes forms, the down phase (mode 1), the up phase
         // (mode 2) or both (3), each lane bitwise its lone launch at the round's rows (TTTS4 item 1); each lane's own
         // run counters

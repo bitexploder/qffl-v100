@@ -83,7 +83,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
         // a step's 64 bytes of a row: one line, one of its 4 threads (not for IQ2_S and IQ3_S: at 96 registers they
         // spill with it)
         const auto x_prefetch = [&](int32_t j) {
-            if (F != fmt::iq2_s && F != fmt::iq3_s && !is_kq(F) && sreal && sq == 0) {
+            if (F != fmt::iq2_s && F != fmt::iq3_s && !is_kq(F) && F != fmt::q8_0 && sreal && sq == 0) {
                 prefetch_l1(a.x + xo + j * ks);
             }
         };
@@ -115,7 +115,27 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
             const auto step = [&](auto tile, int32_t j) {
                 constexpr int32_t T = decltype(tile)::value; // j & 3
                 constexpr int32_t P = T & 1;                 // the raw slot
-                if constexpr (is_kq(F)) {
+                if constexpr (F == fmt::q8_0) {
+                    // QFFL6 6B: consume q0 (chunks 0, 1) before loading raw[P ^ 1] so peak live raw registers stay low
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 0), ar, 0);
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 1), ar, 1);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                        if (j + 2 < n_steps) {
+                            raw_prefetch<F>(wb, o, j + 2);
+                        }
+                    }
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 2), ar, 2);
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 3), ar, 3);
+                    if constexpr ((T & 1) != 0) {
+                        __syncthreads();
+                    }
+                } else if constexpr (is_kq(F)) {
                     // ME1: the next sub-block is loaded once chunks 0 and 2 have consumed words x, y of this one (both
                     // slots whole spill at 96 registers); chunks in the order 0, 2, 1, 3
                     if (j + 2 < n_steps) {
@@ -664,8 +684,9 @@ bool ep_prompt_attributes() {
     return gate_up_attr<false, fmt::iq2_xxs>() && gate_up_attr<false, fmt::iq2_xs>() &&
            gate_up_attr<false, fmt::iq2_s>() && gate_up_attr<false, fmt::iq3_xxs>() &&
            gate_up_attr<false, fmt::iq3_s>() && gate_up_attr<false, fmt::q4_k>() && gate_up_attr<false, fmt::q5_k>() &&
-           down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() && down_attr<false, fmt::q5_1>() &&
-           down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() && down_attr<false, fmt::q8_0>();
+           gate_up_attr<false, fmt::q8_0>() && down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() &&
+           down_attr<false, fmt::q5_1>() && down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() &&
+           down_attr<false, fmt::q8_0>();
 }
 
 size_t ep_workspace_bytes(int32_t rows) {
@@ -757,6 +778,8 @@ bool ep_gate_up(fmt f, int32_t rows, const ep_gate_up_args & a, void * stream) {
             return launch_gate_up<fmt::q4_k>(a, st);
         case fmt::q5_k:
             return launch_gate_up<fmt::q5_k>(a, st);
+        case fmt::q8_0:
+            return launch_gate_up<fmt::q8_0>(a, st);
         default:
             return false;
     }

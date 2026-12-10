@@ -324,12 +324,32 @@ fn::hc::up2_q8_args head_q8_up_args(const pass_card & p, const fn::hc::sub_args 
     return a;
 }
 
+fn::hc::down2_args head_f16_down_args(const pass_card & p, const fn::hc::sub_args & h) {
+    fn::hc::down2_args a;
+    a.d          = { p.head.w_down, h.hres, h.hx, h.hpost, h.gamma, p.carry, p.head_mom };
+    a.hc_peer    = h.hc_peer;
+    a.hc_reset   = h.hc_reset;
+    a.hmix_reset = h.hmix_reset;
+    return a;
+}
+
+fn::hc::up2_args head_f16_up_args(const pass_card & p, const fn::hc::sub_args & h) {
+    return { p.head.w_up, p.head_mom,  h.hc_ring,      p.carry, h.gamma, nullptr,
+             h.hmix_own,  h.hmix_peer, p.c.ws.hc_runs, h.err,   h.card };
+}
+
 }  // namespace
 
 bool head_q8_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream) {
     const auto st = static_cast<cudaStream_t>(stream);
     return part == 0 ? fn::hc::head_down2_q8(rows, head_q8_down_args(p, h), st) :
                        fn::hc::head_up2_q8(rows, head_q8_up_args(p, h), st);
+}
+
+bool head_f16_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    return part == 0 ? fn::hc::head_down2_f16(rows, head_f16_down_args(p, h), st) :
+                       fn::hc::head_up2_f16(rows, head_f16_up_args(p, h), st);
 }
 
 namespace {
@@ -347,7 +367,9 @@ bool head_part(pass_card & p, int32_t rows, int32_t part, const use_counters & u
     const int32_t s = hc_slot_of(u, u.sub);
     const std::vector<decision_part> dp = decision_parts(o);
     bool ok = false;
-    if ((part == 0 || part == 1) && p.head.q8_down != nullptr) {
+    if ((part == 0 || part == 1) && p.head.f16) {
+        ok = head_f16_sub(p, head_sub_args(p, u), rows, part, p.c.stream);
+    } else if ((part == 0 || part == 1) && p.head.q8_down != nullptr) {
         ok = head_q8_part(p, rows, part, u);
     } else if (part == 0 || part == 1) {
         if (fused && part == 1) {
@@ -464,8 +486,9 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
             p.head.q8_down = hdw;
             p.head.q8_up   = huw;
         } else {
-            p.head.w_down = reinterpret_cast<const uint16_t *>(hdw);  // BF16
+            p.head.w_down = reinterpret_cast<const uint16_t *>(hdw);  // BF16 or F16
             p.head.w_up   = reinterpret_cast<const uint16_t *>(huw);
+            p.head.f16    = hd >= 0 && std::strcmp(m.tp(hd).format, "F16") == 0;
         }
         p.head.gamma  = reinterpret_cast<const float *>(tensor_ptr(m, "output_hc_norm.weight", card, err));
         p.out_w       = tensor_ptr(m, "output.weight", card, err);
@@ -702,7 +725,7 @@ step_status pass_pair_enqueue(pass_card * const p[2], int32_t rows, const pass_o
     // ME12: on one device and stream the head HC's four phase launches are one (hc::head_pair) at part 0; the scratch
     // is card 0's ws.mom[1], which the target's BF16 layers leave unused (layer.cpp hc_pair_phase)
     const bool hc_pair = p[0]->c.device == p[1]->c.device && p[0]->c.stream != nullptr &&
-                         p[0]->c.stream == p[1]->c.stream && p[0]->head.q8_down == nullptr;
+                         p[0]->c.stream == p[1]->c.stream && p[0]->head.q8_down == nullptr && !p[0]->head.f16;
     for (int32_t part = 0; part < n_head_parts(o); ++part) {
         if (hc_pair && part < 2) {
             if (part == 0 && !head_pair_part(p, rows, u, err)) {
@@ -876,6 +899,21 @@ bool joint_head_hc(joint_pass & jp, int32_t mode, const use_counters & u, std::s
         return false;
     }
     const auto st = jp.lane[0]->c.stream;
+    if (jp.lane[0]->head.f16) {
+        fn::hc::down2_args d[fn::xchg::max_lanes];
+        fn::hc::up2_args   up[fn::xchg::max_lanes];
+        for (int32_t k = 0; k < jp.lanes; ++k) {
+            d[k]  = head_f16_down_args(*jp.lane[k], ha[k]);
+            up[k] = head_f16_up_args(*jp.lane[k], ha[k]);
+        }
+        if ((mode & 1) != 0 && !fn::hc::head_down2_f16_lanes(jp.lanes, jp.j.rows, d, st)) {
+            return fail(err, "head hc f16 down lanes");
+        }
+        if ((mode & 2) != 0 && !fn::hc::head_up2_f16_lanes(jp.lanes, jp.j.rows, up, st)) {
+            return fail(err, "head hc f16 up lanes");
+        }
+        return true;
+    }
     if (jp.lane[0]->head.q8_down != nullptr) {
         fn::hc::down2_q8_args d[fn::xchg::max_lanes];
         fn::hc::up2_q8_args   up[fn::xchg::max_lanes];

@@ -1315,8 +1315,8 @@ void ladder_case(ctx & x, fmt gu, fmt dn, const case_in & c, const std::string &
     }
 }
 
-// APF1 Part 4: a skewed route: four hot experts (0..3) in every row, the other six slots spread over experts 4..403
-// (experts 404..511 empty); random FP16 activations
+// APF1 Part 4: a skewed route: four hot experts (0..3) in every row, the other slots spread over experts 4..NE-37
+// (last 36 experts empty); random FP16 activations
 case_in skewed_inputs(int32_t rows) {
     case_in c;
     c.cfg = case_cfg{ rows, 0, 0, rows, 0 };
@@ -1324,14 +1324,114 @@ case_in skewed_inputs(int32_t rows) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (int32_t r = 0; r < rows; ++r) {
         for (int32_t k = 0; k < NU; ++k) {
-            c.ids.push_back(k < 4 ? k : 4 + (r * 37 + k * 61) % 400);
+            c.ids.push_back(k < 4 ? k : 4 + (r * 37 + k * 61) % (NE - 40));
         }
     }
     c.xh.resize(size_t(rows) * D);
-    for (uint16_t & v : c.xh) {
-        v = fn::quant::f32_to_f16(nd(rng));
+    c.xd.resize(size_t(rows) * D);
+    for (size_t i = 0; i < c.xh.size(); ++i) {
+        c.xh[i] = fn::quant::f32_to_f16(nd(rng));
+        c.xd[i] = f16_to_double(c.xh[i]);
     }
     return c;
+}
+
+// QFFL6 6B: standalone Q8_0 prompt gate/up + ladder verification against exact CPU FP64 decode_q8_0 + GLU
+void q8_gu_ladder_case(ctx & x, const synth & q8_gu, const synth & q8_dn, const case_in & c, const std::string & what) {
+    const int32_t     R = c.cfg.rows, pairs = R * NU;
+    const std::string t = what + " Q8_0/Q8_0";
+    dev_mem ids(c.ids.size() * 4), xh(c.xh.size() * 2), glu(size_t(pairs) * n_ff_card * 2),
+        glu_f32(size_t(pairs) * n_ff_card * 4), part(size_t(pairs) * D * 4), lt(size_t(ep_max_ltasks) * 16);
+    route_dev            rd;
+    std::vector<uint8_t> wh, dh;
+    if (!ids.put(c.ids.data(), ids.n, x.st) || !xh.put(c.xh.data(), xh.n, x.st) ||
+        !packed(q8_gu, c.cfg.card, wh) || !packed(q8_dn, c.cfg.card, dh)) {
+        x.ok = false;
+        return;
+    }
+    dev_mem w(wh.size()), wd(dh.size());
+    if (!w.put(wh.data(), wh.size(), x.st) || !wd.put(dh.data(), dh.size(), x.st)) {
+        x.ok = false;
+        return;
+    }
+    std::vector<uint16_t> r16(size_t(pairs) * n_ff_card, 0);
+    std::vector<float>    r32(size_t(pairs) * n_ff_card, 0.0f), rp(size_t(pairs) * D, 0.0f);
+    {
+        const ep_gate_up_args a  = { w.p, x.grids->p, xh.as<uint16_t>(), rd.view(), glu.as<uint16_t>(), glu_f32.as<float>() };
+        const ep_down_args    da = { wd.p, x.grids->p, glu.as<uint16_t>(), rd.view(), part.as<float>() };
+        if (!x.check(ep_group(R, ep_task_rows(fmt::q8_0), ids.as<int32_t>(), rd.view(), nullptr, x.st) &&
+                         ep_gate_up(fmt::q8_0, R, a, x.st) && ep_down(fmt::q8_0, R, da, x.st) && x.sync("q8 per-task"),
+                     t + ": per-task enqueued") ||
+            !glu.get(r16.data(), glu.n, x.st) || !glu_f32.get(r32.data(), glu_f32.n, x.st) ||
+            !part.get(rp.data(), part.n, x.st)) {
+            x.ok = false;
+            return;
+        }
+    }
+    // Exact CPU FP64 check on sampled rows (every 8th row, all NU experts, all n_ff_card channels)
+    const ep_sort hs = ep_sort_pairs(c.ids);
+    std::vector<float> wd_row(D);
+    err_acc            efp64;
+    for (int32_t sp = 0; sp < pairs; ++sp) {
+        const int32_t orig_p = hs.sorted[size_t(sp)];
+        const int32_t row    = orig_p / NU;
+        if (row % 8 != 0) {
+            continue;
+        }
+        const int32_t e   = c.ids[size_t(orig_p)];
+        const int32_t syn = e % n_synth;
+        const uint8_t * eb = q8_gu.expert(syn);
+        const double *  xr = c.xd.data() + size_t(row) * D;
+        for (int32_t ch = 0; ch < n_ff_card; ++ch) {
+            const uint8_t * gr = eb + size_t(c.cfg.card * n_ff_card + ch) * q8_gu.row_bytes;
+            const uint8_t * ur = eb + size_t(NFF + c.cfg.card * n_ff_card + ch) * q8_gu.row_bytes;
+            double gs = 0.0, us = 0.0;
+            fn::quant::decode_row(fn::quant::wfmt::q8_0, gr, wd_row.data(), D);
+            for (int32_t k = 0; k < D; ++k) {
+                gs += static_cast<double>(wd_row[size_t(k)]) * xr[size_t(k)];
+            }
+            fn::quant::decode_row(fn::quant::wfmt::q8_0, ur, wd_row.data(), D);
+            for (int32_t k = 0; k < D; ++k) {
+                us += static_cast<double>(wd_row[size_t(k)]) * xr[size_t(k)];
+            }
+            const double ref = gs / (1.0 + std::exp(-gs)) * us;
+            efp64.add(r32[size_t(sp) * n_ff_card + size_t(ch)], ref);
+        }
+    }
+    report("GLU against exact CPU FP64", t, efp64, x);
+
+    // All 5 ladder tiles against per-task Q8_0 gate_up and down, with 2-run bitwise determinism
+    dev_mem gin(size_t(pairs) * n_ff_card * 2);
+    if (!gin.put(r16.data(), gin.n, x.st)) {
+        x.ok = false;
+        return;
+    }
+    for (int32_t tile = 0; tile < el_n_tiles; ++tile) {
+        const std::string     tl = t + " " + tile_name(tile);
+        std::vector<uint16_t> l16[2];
+        std::vector<float>    l32[2], lp[2];
+        bool                  gok = false, dok = false;
+        for (int32_t run = 0; run < 2; ++run) {
+            if (!x.check(ladder_gate_up(x, R, fmt::q8_0, tile, ids, rd, lt, w, xh, glu, glu_f32, l16[run], l32[run], gok) &&
+                             ladder_down(x, R, fmt::q8_0, fmt::q8_0, tile, ids, rd, lt, wd, gin, part, lp[run], dok),
+                         tl + ": enqueued and read")) {
+                return;
+            }
+        }
+        err_acc eg, ed;
+        for (size_t i = 0; i < r32.size(); ++i) {
+            eg.add(l32[0][i], r32[i]);
+        }
+        for (size_t i = 0; i < rp.size(); ++i) {
+            ed.add(lp[0][i], rp[i]);
+        }
+        x.check(gok && dok, tl + ": grouped lists cover every pair");
+        x.check(l16[0] == l16[1] && std::memcmp(l32[0].data(), l32[1].data(), l32[0].size() * 4) == 0 &&
+                    std::memcmp(lp[0].data(), lp[1].data(), lp[0].size() * 4) == 0,
+                tl + ": second run bitwise identical");
+        report("GLU against per-task Q8_0", tl, eg, x);
+        report("down partials against per-task Q8_0", tl, ed, x);
+    }
 }
 
 bool parse_formats(const char * s, std::vector<fmt> & gus, std::vector<fmt> & dns) {
@@ -1361,6 +1461,38 @@ int fnfl_ep_test(int device, const char * rows, const char * formats, const char
     ctx x;
     x.full = strcmp(mode, "san") != 0;
     x.dir = dir;
+    if (strcmp(formats, "q8_skew") == 0) {
+        if ((strcmp(mode, "full") != 0 && strcmp(mode, "san") != 0) ||
+            !cuda_ok(cudaSetDevice(device), "cudaSetDevice") ||
+            !cuda_ok(cudaStreamCreateWithFlags(&x.st, cudaStreamNonBlocking), "stream")) {
+            return 1;
+        }
+        std::vector<uint8_t> g;
+        x.grids = std::make_unique<dev_mem>(grid_bytes);
+        synth q8_gu, q8_dn;
+        if (!grid_buffer(g) || !x.grids->put(g.data(), g.size(), x.st) ||
+            !load_synth(fmt::q8_0, syn_dir, q8_gu, true, false) ||
+            !load_synth(fmt::q8_0, syn_dir, q8_dn, true, true)) {
+            cudaStreamDestroy(x.st);
+            return 1;
+        }
+        x.check(ep_prompt_attributes(), "ep_prompt_attributes (incl. Q8_0)");
+        for (int32_t t = 0; t < el_n_tiles; ++t) {
+            fn::tc::lad_resources lr{};
+            x.check(el_resources(0, fmt::q8_0, t, lr) && lr.ctas_per_sm > 0 && lr.local_bytes == 0,
+                    "el_resources Q8_0 gate_up tile " + std::to_string(t));
+        }
+        for (const int32_t r : x.full ? std::vector<int32_t>{ 64, 512, 1536 } : std::vector<int32_t>{ 64 }) {
+            q8_gu_ladder_case(x, q8_gu, q8_dn, skewed_inputs(r), "q8 skewed R " + std::to_string(r));
+        }
+        cudaStreamDestroy(x.st);
+        if (x.ok) {
+            printf("ep-test: PASS (%d checks)\n", x.n_checks);
+            return 0;
+        }
+        printf("ep-test: FAIL\n");
+        return 1;
+    }
     std::vector<fmt> gus, dns;
     if (!parse_formats(formats, gus, dns) || (strcmp(mode, "full") != 0 && strcmp(mode, "san") != 0)) {
         fprintf(stderr, "ep-test: FORMATS must list a gate/up and a down format; MODE is full or san\n");

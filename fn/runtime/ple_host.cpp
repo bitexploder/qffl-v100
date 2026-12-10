@@ -93,10 +93,19 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
-                if (t.type_name != "iq4_nl" || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
-                    t.bytes != uint64_t(t.ne[1]) * ple_row_bytes) {
-                    err = "per_layer_token_embd.weight is not IQ4_NL with " + std::to_string(ple_head_dim) +
-                          " values a row";
+                if (t.type_name == "iq4_nl") {
+                    p.table_fmt = fn::quant::wfmt::iq4_nl;
+                    p.row_bytes = ple_row_bytes;
+                } else if (t.type_name == "q8_0") {
+                    p.table_fmt = fn::quant::wfmt::q8_0;
+                    p.row_bytes = ple_q8_row_bytes;
+                } else {
+                    err = "per_layer_token_embd.weight format '" + t.type_name + "' is neither IQ4_NL nor Q8_0";
+                    return false;
+                }
+                if (t.ne[0] != ple_head_dim || t.ne[2] != 1 || t.bytes != uint64_t(t.ne[1]) * uint64_t(p.row_bytes)) {
+                    err = "per_layer_token_embd.weight (" + t.type_name + ") does not match " +
+                          std::to_string(ple_head_dim) + " values (" + std::to_string(p.row_bytes) + " B) a row";
                     return false;
                 }
                 p.table_rows = t.ne[1];
@@ -424,14 +433,15 @@ bool ple_indices(const ple_params & p, const int32_t * ledger, int64_t n_before,
 }
 
 bool ple_gather(const ple_params & p, const uint8_t * table, const int32_t * idx, int32_t rows, float * e) {
-    if (table == nullptr || idx == nullptr || e == nullptr || rows < 1 || rows > ple_max_rows) {
+    if (table == nullptr || idx == nullptr || e == nullptr || rows < 1 || rows > ple_max_rows || p.row_bytes <= 0 ||
+        (p.table_fmt != fn::quant::wfmt::iq4_nl && p.table_fmt != fn::quant::wfmt::q8_0)) {
         return false;
     }
     for (int32_t t = 0; t < rows; ++t) {
         for (int32_t h = 0; h < ple_heads; ++h) {
             const int32_t r = idx[t * ple_heads + h];
             if (r < 0 || r >= p.table_rows ||
-                !fn::quant::decode_row(fn::quant::wfmt::iq4_nl, table + int64_t(r) * ple_row_bytes,
+                !fn::quant::decode_row(p.table_fmt, table + int64_t(r) * p.row_bytes,
                                        e + int64_t(t) * ple_input + int64_t(h) * ple_head_dim, ple_head_dim)) {
                 return false;
             }
@@ -443,8 +453,8 @@ bool ple_gather(const ple_params & p, const uint8_t * table, const int32_t * idx
 bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * idx, int32_t rows, int32_t & n_ranges,
                   std::string & err) {
     n_ranges = 0;
-    if (table == nullptr || idx == nullptr || rows < 1 || rows > ple_max_rows) {
-        err = "PLE prefetch: null pointer or rows outside 1..5";
+    if (table == nullptr || idx == nullptr || rows < 1 || rows > ple_max_rows || p.row_bytes <= 0) {
+        err = "PLE prefetch: null pointer, invalid row_bytes or rows outside 1..5";
         return false;
     }
     // reason: the table's address against the pinned range (PN1: pinned pages need no hint)
@@ -453,7 +463,7 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
         return true;
     }
     static const long page_l = sysconf(_SC_PAGESIZE);
-    if (page_l <= 0 || (page_l & (page_l - 1)) != 0 || page_l < ple_row_bytes) {
+    if (page_l <= 0 || (page_l & (page_l - 1)) != 0 || page_l < p.row_bytes) {
         err = "PLE prefetch: page size " + std::to_string(page_l);
         return false;
     }
@@ -468,8 +478,8 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
             err = "PLE prefetch: row " + std::to_string(r) + " outside the table";
             return false;
         }
-        const uintptr_t first = base + uintptr_t(r) * uintptr_t(ple_row_bytes);
-        const uintptr_t last = first + uintptr_t(ple_row_bytes) - 1;
+        const uintptr_t first = base + uintptr_t(r) * uintptr_t(p.row_bytes);
+        const uintptr_t last = first + uintptr_t(p.row_bytes) - 1;
         for (uintptr_t pg = first / page; pg <= last / page; ++pg) {
             pages[n++] = pg;
         }

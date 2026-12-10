@@ -1052,9 +1052,9 @@ private:
         if (s.samplers != params_base.sampling.samplers) {
             v.push_back("samplers (a non-default sampler order)");
         }
-        if (s.reasoning_control) {
-            v.push_back("reasoning_control (ending reasoning at runtime)");
-        }
+        // QFFL8: accept and ignore reasoning_control (the bundled web UI sends reasoning_control: true on every chat
+        // request; restoring pre-ffcc43e behavior so the UI works without a custom-parameters override).
+        (void) s.reasoning_control;
         if (!s.reasoning_budget_start.empty() || !s.reasoning_budget_end.empty() ||
             !s.reasoning_budget_forced.empty()) {
             v.push_back("reasoning_budget_start_tag / reasoning_budget_end_tags (the engine uses the model's own "

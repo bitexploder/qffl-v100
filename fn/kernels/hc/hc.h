@@ -363,4 +363,17 @@ bool sub_joint_q8(int32_t          lanes,
                   const uint8_t *  w_up,
                   void *           stream);
 
+// ---- QFFL7 7A: Native Volta IEEE FP16 Tensor-Core HC (mma.sync.m8n8k4, F32 accumulators) ----
+// Weights w_down [4][260][1024] (or [4][256][1024] in head mode) and w_up [1024][4][256] are IEEE FP16 bits as
+// uint16_t (converted once at load time from Q8_0/BF16/F32). Each launch runs in a single wave across all U = 1..4
+// active lanes (68/64 CTAs down, 64 CTAs up), reading weights once and using the standard X-HC and X-HMIX slots.
+bool down2_f16(int32_t rows, const down2_args & a, void * stream);
+bool up2_f16(int32_t rows, const up2_args & a, void * stream);
+bool head_down2_f16(int32_t rows, const down2_args & a, void * stream);
+bool head_up2_f16(int32_t rows, const up2_args & a, void * stream);
+bool down2_f16_lanes(int32_t lanes, int32_t rows, const down2_args * a, void * stream);
+bool up2_f16_lanes(int32_t lanes, int32_t rows, const up2_args * a, void * stream);
+bool head_down2_f16_lanes(int32_t lanes, int32_t rows, const down2_args * a, void * stream);
+bool head_up2_f16_lanes(int32_t lanes, int32_t rows, const up2_args * a, void * stream);
+
 } // namespace fn::hc

@@ -210,6 +210,60 @@ template <> struct dn_codec<fmt::q8_0> {
         return v;
     }
 
+    // QFFL6 6C: cross-user grouped routed Q8_0 down (bitwise identical to dn_codec<fmt::q8_0>::item)
+    template <int U, int LR, typename S, typename KArgs>
+    static __device__ __forceinline__ void item_group(S &            s,
+                                                      const KArgs &  p,
+                                                      const slot_t & v,
+                                                      int32_t        j5,
+                                                      int32_t        n,
+                                                      uint32_t       mask,
+                                                      const uint8_t (&sb)[U],
+                                                      int32_t        slots_per_lane) {
+        const int32_t kb = 2 * j5;
+        uint32_t      lo[8], hi[8];
+#pragma unroll
+        for (int32_t c = 0; c < 2; ++c) {
+#pragma unroll
+            for (int32_t wi = 0; wi < 4; ++wi) {
+                lo[4 * c + wi] = word_of(v.c[2 * c], wi);
+                hi[4 * c + wi] = word_of(v.c[2 * c + 1], wi);
+            }
+        }
+        const float d0 = half_lo(v.d), d1 = half_hi(v.d);
+#pragma unroll
+        for (int32_t ln = 0; ln < U; ++ln) {
+            const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            if (m_ln == 0u) {
+                continue;
+            }
+            const int32_t        nr   = __popc(m_ln);
+            const int32_t        l0   = static_cast<int32_t>(sb[ln]);
+            const int32_t        g0   = ln * slots_per_lane + l0;
+            const int8_t * const base = p.s[ln].a.glu.codes;
+#pragma unroll
+            for (int32_t k = 0; k < LR; ++k) {
+                if (k > 0 && k >= nr) {
+                    break;
+                }
+                const int32_t sl    = g0 + k;
+                const uint4 * ap    = reinterpret_cast<const uint4 *>(base + (l0 + k) * n_ff_card + j5 * 64);
+                int32_t       is[2] = { 0, 0 };
+#pragma unroll
+                for (int32_t c = 0; c < 2; ++c) {
+                    const uint4 a0 = __ldg(ap + 2 * c), a1 = __ldg(ap + 2 * c + 1);
+#pragma unroll
+                    for (int32_t wi = 0; wi < 4; ++wi) {
+                        is[c] = __dp4a(static_cast<int32_t>(lo[4 * c + wi]), static_cast<int32_t>(word_of(a0, wi)), is[c]);
+                        is[c] = __dp4a(static_cast<int32_t>(hi[4 * c + wi]), static_cast<int32_t>(word_of(a1, wi)), is[c]);
+                    }
+                }
+                s.part[sl][j5][n] =
+                    d0 * s.da[sl][kb] * static_cast<float>(is[0]) + d1 * s.da[sl][kb + 1] * static_cast<float>(is[1]);
+            }
+        }
+    }
+
     template <int LR, typename S>
     static __device__ __forceinline__ void item_group_sh(S &             s,
                                                          const slot_t &  v,

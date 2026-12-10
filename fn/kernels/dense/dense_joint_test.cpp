@@ -1631,7 +1631,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
     std::vector<jcase> cases;
     const auto conv_case = [](const char * name, fmt qkv, fmt gate, bool hmix) {
         jcase c{name,
-                2560,
+                fn::n_embd,
                 {conv("attn_qkv", qkv), plain("attn_gate", gate, 3072), plain("alpha", fmt::bf16, 24),
                  plain("beta", fmt::bf16, 24)}};
         c.conv = true;
@@ -1663,7 +1663,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
     const std::vector<mspec> shx0 = {glu("gate", fmt::iq4_xs, epi::glu_gate, 1), glu("up", fmt::iq3_s, epi::glu_up, 0)};
     // FMS2 item 6: an X-A producer's send (split: 0 chosen; the send needs a split product, an unsplit one sends after)
     const auto xa_case = [](const char * name, const char * mat, fmt f, int32_t split = 0) {
-        jcase c{name, 3072, {plain(mat, f, 2560, split)}};
+        jcase c{name, 3072, {plain(mat, f, fn::n_embd, split)}};
         c.peer = true;
         return c;
     };
@@ -1770,7 +1770,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         cases.push_back({"small Q4_K", 512, {plain("w", fmt::q4_k, 64)}});
         cases.push_back(conv_case("GDN input + conv (layer 10)", fmt::q6_k, fmt::q6_k, true));
         cases.push_back({"QSA input owner (layer 11)", 2560, owner});
-        jcase xa{"ssm_out Q5_K split (X-A from the producer)", 3072, {plain("ssm_out", fmt::q5_k, 2560)}};
+        jcase xa{"ssm_out Q5_K split (X-A from the producer)", 3072, {plain("ssm_out", fmt::q5_k, fn::n_embd)}};
         xa.peer = true;
         cases.push_back(xa);
         cases.push_back(xa16_case("ssm_out Q5_K split (X-A from the producer, 16-bit)", "ssm_out", fmt::q5_k));
@@ -1778,7 +1778,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         cases.push_back({"shexp down Q2_0 (layer 3)", 320, {scaled("down", fmt::q2_0, 2560)}});
         cases.push_back(route_case("router + shared gate split", router, 0.02, -1, false));
         cases.push_back(route_case("router + shared gate (X-HMIX)", router, 0.02, -1, true));
-        jcase vh{"vocabulary Q5_K (8,192 rows, X-HMIX)", 2560, {plain("vocab", fmt::q5_k, 8192)}};
+        jcase vh{"vocabulary Q5_K (8,192 rows, X-HMIX)", fn::n_embd, {plain("vocab", fmt::q5_k, 8192)}};
         vh.hmix = vh.lane_out = true;
         cases.push_back(vh);
         cases.push_back(ple);
@@ -1819,7 +1819,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
                          {plain("attn_qkv", fmt::iq4_xs, 5120), plain("attn_gate", fmt::iq3_s, 3072),
                           plain("alpha", fmt::bf16, 24), plain("beta", fmt::bf16, 24)}});
         cases.push_back({"QSA input owner (layer 11)", 2560, owner});
-        jcase oh{"QSA input owner (layer 11, X-HMIX)", 2560, owner};
+        jcase oh{"QSA input owner (layer 11, X-HMIX)", fn::n_embd, owner};
         oh.hmix = true;
         cases.push_back(oh);
         cases.push_back(
@@ -1867,7 +1867,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         cases.push_back({"shexp gate/up GLU (Q5_K / Q6_K)",
                          2560,
                          {glu("gate", fmt::q5_k, epi::glu_gate, 1), glu("up", fmt::q6_k, epi::glu_up, 0)}});
-        jcase gh{"shexp gate/up GLU (layer 0, X-HMIX)", 2560, shx0};
+        jcase gh{"shexp gate/up GLU (layer 0, X-HMIX)", fn::n_embd, shx0};
         gh.hmix = true;
         cases.push_back(gh);
         jcase gz{"shexp gate/up GLU (layer 0)", 2560, shx0};
@@ -1879,7 +1879,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         cases.push_back({"shexp down Q2_0 unscaled", 320, {plain("down", fmt::q2_0, 2560)}});
         cases.push_back({"vocabulary Q5_K (8,192 rows)", 2560, {plain("vocab", fmt::q5_k, 8192)}});
         // the head's joint logits (fn::head::logits_joint): each lane's own buffer, X-HMIX lanes, a card's vocabulary
-        jcase vh{"vocabulary Q5_K (124,160 rows, X-HMIX)", 2560, {plain("vocab", fmt::q5_k, 124160)}};
+        jcase vh{"vocabulary Q5_K (124,160 rows, X-HMIX)", fn::n_embd, {plain("vocab", fmt::q5_k, 124160)}};
         vh.hmix = vh.lane_out = true;
         cases.push_back(vh);
         cases.push_back(route_case("router + shared gate split", router, 0.02, -1, false));
@@ -1899,7 +1899,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         cases = f16_cases(cases);
     }
     const std::vector<int32_t> lane_set = san  ? std::vector<int32_t>{ 2, 4 } :
-                                          f16m ? std::vector<int32_t>{ 3, 4 } :
+                                          f16m ? std::vector<int32_t>{ 2, 3, 4 } :
                                           q4p  ? std::vector<int32_t>{ max_lanes } :
                                                  std::vector<int32_t>{ 2, 3, 4 };
     // FMS13: every case at R = 2 .. 5 (san: R = 2, the ticket's sanitizer run)

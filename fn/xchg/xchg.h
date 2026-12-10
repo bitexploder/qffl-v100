@@ -500,6 +500,11 @@ bool send_half_joint16(int32_t rows, int32_t peer_card, const float * partial, f
                        void * stream);
 bool recv_add_joint16(int32_t rows, int32_t card, const float * partial, float * slot, float * out, uint32_t * err,
                       uint32_t code, void * stream);
+// QFFL7 7E: lane-strided 16-bit X-A / X-F for R in 1..max_rows (rows max_rows*k + i, i < lane_rows)
+bool send_half_joint16_lanes(int32_t lanes, int32_t lane_rows, int32_t peer_card, const float * partial,
+                             float * peer_slot, uint32_t * err, void * stream);
+bool recv_add_joint16_lanes(int32_t lanes, int32_t lane_rows, int32_t card, const float * partial, float * slot,
+                            float * out, uint32_t * err, uint32_t code, void * stream);
 // X-ROUTE send (router owner): ids_full [B][ids_stride] (the first 10 of each row), wts [B][10], sg [B]; also writes
 // the compact ids_local [B][10] the experts read on this card
 bool send_route(int32_t rows, const int32_t * ids_full, int32_t ids_stride, const float * wts, const float * sg,

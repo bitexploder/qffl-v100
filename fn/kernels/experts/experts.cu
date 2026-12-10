@@ -729,7 +729,7 @@ template <fmt F, int U, int LR> struct dn_group_smem {
 template <fmt F, fmt FS, int U, int LR, int DEPTH>
 __global__ void __launch_bounds__(512, 1)
     down_group_kernel(const __grid_constant__ down_lanes_kargs p, const uint8_t * group_meta_ptr) {
-    static_assert(F == fmt::q5_k || F == fmt::q6_k, "QFFL2 grouped down supports Q5_K and Q6_K");
+    static_assert(F == fmt::q5_k || F == fmt::q6_k || F == fmt::q8_0, "QFFL2/QFFL6 grouped down supports Q5_K, Q6_K and Q8_0");
     static_assert(FS == fmt::q8_0, "QFFL2 grouped down supports Q8_0 shared expert");
     static_assert(DEPTH == 2 && n_item_k == 4, "2-deep ping-pong ring over 4 j5 chunks");
     constexpr int32_t NT = 512;
@@ -1578,6 +1578,8 @@ bool gate_up_lanes(fmt                        f,
             return detail::gate_up_lanes_q4_k(f, fg, fu, lanes, rows, a, st);
         case fmt::q5_k:
             return detail::gate_up_lanes_q5_k(f, fg, fu, lanes, rows, a, st);
+        case fmt::q8_0:
+            return detail::gate_up_lanes_q8_0(f, fg, fu, lanes, rows, a, st);
         default:
             return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
     }
@@ -1860,7 +1862,7 @@ bool down_lanes_send(fmt                     f,
     k.peer_half = peer_half;
     k.x16_err = peer != nullptr ? x16_err : nullptr;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (a.group_meta != nullptr && fs == fmt::q8_0 && (f == fmt::q5_k || f == fmt::q6_k)) {
+    if (a.group_meta != nullptr && fs == fmt::q8_0 && (f == fmt::q5_k || f == fmt::q6_k || f == fmt::q8_0)) {
         bool same_w = true;
         for (int32_t i = 1; i < lanes; ++i) {
             same_w = same_w && a.s[i].w == a.s[0].w && a.s[i].sh_w == a.s[0].sh_w;
@@ -1869,7 +1871,10 @@ bool down_lanes_send(fmt                     f,
             if (f == fmt::q5_k) {
                 return down_group_of<fmt::q5_k, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
             }
-            return down_group_of<fmt::q6_k, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            if (f == fmt::q6_k) {
+                return down_group_of<fmt::q6_k, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            return down_group_of<fmt::q8_0, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
         }
     }
 #define FN_EXPERTS_DN_CASE(rf, sf, layer)                               \

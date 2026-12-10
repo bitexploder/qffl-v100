@@ -361,6 +361,68 @@ __global__ void __launch_bounds__(128) recv_add_lanes_kernel(const float * __res
     *reinterpret_cast<float4 *>(out + b * half_words + 4 * q) = o;
 }
 
+template <int LR>
+__global__ void __launch_bounds__(128) send_half16_lanes_kernel(const float * __restrict__ partial,
+                                                                int32_t    peer_card,
+                                                                uint32_t * peer,
+                                                                uint32_t * err,
+                                                                int32_t    n8) {
+    const int32_t u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= n8) {
+        return;
+    }
+    const int32_t b = lane_row<LR>(u / (half_words / 8));
+    const int32_t q = u % (half_words / 8);
+    const float * src = partial + b * row_words + peer_card * half_words + 8 * q;
+    const float4 v0 = *reinterpret_cast<const float4 *>(src);
+    const float4 v1 = *reinterpret_cast<const float4 *>(src + 4);
+    const float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    bool over = false;
+    uint32_t w[4];
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+        w[i] = uint32_t(x16_bits(v[2 * i], over)) | (uint32_t(x16_bits(v[2 * i + 1], over)) << 16);
+    }
+    *reinterpret_cast<uint4 *>(peer + (b * x16_row_halves + 8 * q) / 2) = make_uint4(w[0], w[1], w[2], w[3]);
+    if (over) {
+        atomicOr(err, err_x16_range);
+    }
+}
+
+template <int LR>
+__global__ void __launch_bounds__(128) recv_add16_lanes_kernel(const float * __restrict__ partial,
+                                                               int32_t    card,
+                                                               uint32_t * slot,
+                                                               float * __restrict__ out,
+                                                               uint32_t * err,
+                                                               uint32_t   code,
+                                                               int32_t    n8) {
+    const int32_t u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= n8) {
+        return;
+    }
+    const int32_t b = lane_row<LR>(u / (half_words / 8));
+    const int32_t q = u % (half_words / 8);
+    uint4 * g = reinterpret_cast<uint4 *>(slot + (b * x16_row_halves + 8 * q) / 2);
+    uint4 v;
+    poll16(g, v, err, code);
+    reset4(g);
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    const float * own = partial + b * row_words + card * half_words + 8 * q;
+    const float4 o0 = *reinterpret_cast<const float4 *>(own);
+    const float4 o1 = *reinterpret_cast<const float4 *>(own + 4);
+    const float a[8] = {o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w};
+    float r[8];
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+        r[2 * i] = a[2 * i] + __half2float(__ushort_as_half(static_cast<unsigned short>(w[i] & 0xffffu)));
+        r[2 * i + 1] = a[2 * i + 1] + __half2float(__ushort_as_half(static_cast<unsigned short>(w[i] >> 16)));
+    }
+    float * dst = out + b * half_words + 8 * q;
+    *reinterpret_cast<float4 *>(dst) = make_float4(r[0], r[1], r[2], r[3]);
+    *reinterpret_cast<float4 *>(dst + 4) = make_float4(r[4], r[5], r[6], r[7]);
+}
+
 bool rows_ok(int32_t rows) {
     return rows >= 1 && rows <= max_rows;
 }
@@ -427,6 +489,70 @@ bool recv_add_joint16(int32_t rows, int32_t card, const float * partial, float *
     const int32_t n8 = rows * half_words / 8;
     recv_add16_kernel<<<(n8 + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         partial, card, reinterpret_cast<uint32_t *>(slot), out, err, code, n8); // FP16 halves handled as bits
+    return launched();
+}
+
+bool send_half_joint16_lanes(int32_t lanes, int32_t lane_rows, int32_t peer_card, const float * partial,
+                             float * peer_slot, uint32_t * err, void * stream) {
+    if (!lanes_ok(lanes, lane_rows)) {
+        return false;
+    }
+    if (lane_rows == max_rows) {
+        return send_half_joint16(lanes * max_rows, peer_card, partial, peer_slot, err, stream);
+    }
+    if (peer_card < 0 || peer_card > 1 || !al16(partial) || !al16(peer_slot) || err == nullptr || stream == nullptr) {
+        return false;
+    }
+    const int32_t n8 = lanes * lane_rows * half_words / 8;
+    const dim3 grid((n8 + 127) / 128);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    uint32_t * peer = reinterpret_cast<uint32_t *>(peer_slot);
+    switch (lane_rows) {
+        case 1:
+            send_half16_lanes_kernel<1><<<grid, 128, 0, st>>>(partial, peer_card, peer, err, n8);
+            break;
+        case 2:
+            send_half16_lanes_kernel<2><<<grid, 128, 0, st>>>(partial, peer_card, peer, err, n8);
+            break;
+        case 3:
+            send_half16_lanes_kernel<3><<<grid, 128, 0, st>>>(partial, peer_card, peer, err, n8);
+            break;
+        default:
+            send_half16_lanes_kernel<4><<<grid, 128, 0, st>>>(partial, peer_card, peer, err, n8);
+            break;
+    }
+    return launched();
+}
+
+bool recv_add_joint16_lanes(int32_t lanes, int32_t lane_rows, int32_t card, const float * partial, float * slot,
+                            float * out, uint32_t * err, uint32_t code, void * stream) {
+    if (!lanes_ok(lanes, lane_rows)) {
+        return false;
+    }
+    if (lane_rows == max_rows) {
+        return recv_add_joint16(lanes * max_rows, card, partial, slot, out, err, code, stream);
+    }
+    if (card < 0 || card > 1 || !al16(partial) || !al16(slot) || !al16(out) || err == nullptr || stream == nullptr) {
+        return false;
+    }
+    const int32_t n8 = lanes * lane_rows * half_words / 8;
+    const dim3 grid((n8 + 127) / 128);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    uint32_t * s = reinterpret_cast<uint32_t *>(slot);
+    switch (lane_rows) {
+        case 1:
+            recv_add16_lanes_kernel<1><<<grid, 128, 0, st>>>(partial, card, s, out, err, code, n8);
+            break;
+        case 2:
+            recv_add16_lanes_kernel<2><<<grid, 128, 0, st>>>(partial, card, s, out, err, code, n8);
+            break;
+        case 3:
+            recv_add16_lanes_kernel<3><<<grid, 128, 0, st>>>(partial, card, s, out, err, code, n8);
+            break;
+        default:
+            recv_add16_lanes_kernel<4><<<grid, 128, 0, st>>>(partial, card, s, out, err, code, n8);
+            break;
+    }
     return launched();
 }
 

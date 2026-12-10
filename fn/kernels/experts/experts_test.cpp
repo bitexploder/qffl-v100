@@ -1089,11 +1089,10 @@ bool check_gate_up(test_ctx & c, fmt f, fn::dense::fmt fg, fn::dense::fmt fu, co
                    const char * label, gu_out & go, int32_t map = 0) {
     const std::string name = gu_name(f, fg, fu) + (map != 0 ? std::string(" ") + map_tag(map) : "");
     bool ran = true;
-    if ((f == fmt::q8_0 || f == fmt::q2_0) && rc.rows == 5) { // SP2: the draft's layer runs B <= 4 (experts.h); ME7:
-                                                              // its Q2_0 too; B = 5 is rejected
+    if (f == fmt::q2_0 && rc.rows == 5) { // ME7: Q2_0 draft runs B <= 4; B = 5 is rejected (QFFL6: Q8_0 runs B = 1..5)
         uint32_t status = 0;
         check(c, !run_gate_up(c, f, fg, fu, 0, rc, go.glu[0], go.glu_f32[0], status),
-              std::string(label) + " " + name + " B 5: rejected (the draft's FFN runs B <= 4)");
+              std::string(label) + " " + name + " B 5: rejected (the Q2_0 draft's FFN runs B <= 4)");
         return false;
     }
     for (int32_t card = 0; card < 2 && ran; ++card) {
@@ -3853,7 +3852,7 @@ void fmu2_lanes(test_ctx &                     c,
         for (row_case & rc : sp4_route_cases(c, master, rr, rng)) {
             cases.push_back(std::move(rc));
         }
-        for (const fmt f : { fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k }) {
+        for (const fmt f : { fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k, fmt::q8_0 }) {
             const auto gi = std::find_if(gus.begin(), gus.end(), [&](const gu_inst_t & g) { return g.f == f; });
             if (gi == gus.end()) {
                 continue;
@@ -3870,7 +3869,7 @@ void fmu2_lanes(test_ctx &                     c,
                     const dev_mem * w    = dev_packed(c, f, false, card);
                     for (const int32_t hm : { 0, 1 }) {
                         const int32_t max_grp =
-                            ((g.f == fmt::q4_k || g.f == fmt::q5_k) && g.fg == fn::dense::fmt::q8_0 &&
+                            ((g.f == fmt::q4_k || g.f == fmt::q5_k || g.f == fmt::q8_0) && g.fg == fn::dense::fmt::q8_0 &&
                              g.fu == fn::dense::fmt::q8_0) ? 2 : 1;
                         for (int32_t grp = 0; grp < max_grp; ++grp) {
                         const int32_t                         first = (lanes + hm + map) % int32_t(cases.size());
@@ -4050,7 +4049,7 @@ void fmu2_lanes(test_ctx &                     c,
                             const dev_mem * wd  = dev_packed(c, d.f, true, card);
                             bool            dok = ok && wd != nullptr;
                             down_lanes_args da{};
-                            if (grp == 1 && (d.f == fmt::q5_k || d.f == fmt::q6_k) && d.fs == fmt::q8_0) {
+                            if (grp == 1 && (d.f == fmt::q5_k || d.f == fmt::q6_k || d.f == fmt::q8_0) && d.fs == fmt::q8_0) {
                                 da.group_meta = gmeta.p;
                             }
                             const auto      dargs = [&](int32_t form, int32_t k) {
@@ -4775,8 +4774,7 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
             }
             sp4_cases[B] = sp4_route_cases(c, master, B, sr);
             sp4_cases[B].push_back(spot_case(master, B,
-                                             B == 5 ? std::vector<int32_t>{319, 320, 399}
-                                                    : std::vector<int32_t>{79, 80, 319},
+                                             std::vector<int32_t>{D / 32 - 1, D / 32, B * (D / 32) - 1},
                                              sr));
             std::set<int32_t> masks; // the row masks the cases' experts hold, all nonempty ones expected
             printf("ex-test: sp4 cases B %d: %zu (U:", B, sp4_cases[B].size());
@@ -4832,7 +4830,7 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
     // B = 1, the serving drafter's, and the mask's largest B <= 4; its B = 5 refusal stays check_gate_up's. A target
     // format at the mask's largest B, as before
     const int32_t lb = Bs.back();
-    const bool draft_first = gus[0].f == fmt::q8_0 || gus[0].f == fmt::q2_0;
+    const bool draft_first = gus[0].f == fmt::q2_0;
     std::vector<int32_t> widths;
     if (draft_first) {
         widths.push_back(1);

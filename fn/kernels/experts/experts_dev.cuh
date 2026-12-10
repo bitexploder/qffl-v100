@@ -269,5 +269,12 @@ bool gate_up_lanes_q5_k(fmt                        f,
                         int32_t                    rows,
                         const gate_up_lanes_args & a,
                         cudaStream_t               st);
+bool gate_up_lanes_q8_0(fmt                        f,
+                        fn::dense::fmt             fg,
+                        fn::dense::fmt             fu,
+                        int32_t                    lanes,
+                        int32_t                    rows,
+                        const gate_up_lanes_args & a,
+                        cudaStream_t               st);
 
 } // namespace fn::experts::detail

@@ -537,8 +537,8 @@ template <> struct gu_codec<fmt::q8_0> {
     static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
                              sc8_off = aux8_off, d_off = sc8_off;
     static constexpr bool    split = false, sgn = false, int_rows = true, code_sums = false, b4_two_copies = false;
-    static constexpr int32_t max_b  = 4;        // the draft's FFN runs B <= 4 (catch-up has none)
-    static constexpr int32_t body_b = 0;        // no family body (0): no lanes
+    static constexpr int32_t max_b  = 5;        // QFFL6 6C: target Q8_0 layers run B = 1..5
+    static constexpr int32_t body_b = 1;        // QFFL6 6C: Q8_0 family body & lanes (B = 1..5)
     using row                       = row_dec;  // unused: int_rows
 
     static __device__ __forceinline__ int64_t chunk_off(int32_t q, int32_t rec, int32_t, int32_t, int32_t) {
@@ -548,6 +548,11 @@ template <> struct gu_codec<fmt::q8_0> {
     static __device__ __forceinline__ uint4
     load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
     // int_rows: a chunk taken against every routed row's codes, the row's integer sums finished by row_out_q8 (the
