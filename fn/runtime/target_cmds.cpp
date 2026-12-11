@@ -166,13 +166,17 @@ bool load(const fnfl_target_args & a, int32_t n_cells, md::model & m, const char
     lp.model_path = a.model_path;
     lp.draft_path = a.draft_path;
     lp.ple_table = a.ple_table;
-    if (a.single_card >= 0) { // ME1: both logical cards on one device, the routed experts left to the expert cache
-        lp.device[0] = lp.device[1] = a.single_card;
+    if (a.single_resident >= 0 || a.single_card >= 0) { // ME1/QFFL-1C: both logical cards on one device
+        lp.device[0] = lp.device[1] = a.single_resident >= 0 ? a.single_resident : a.single_card;
     }
     lp.expert_cache = a.cached(); // ME1: one device or cached TP
     lp.kv_host = a.kv_host;       // ME1: the host-backed KV tier (one device)
     lp.kv_window = a.cache.kv_window; // ME3
     lp.kv_q8 = a.kv_q8;               // KV8
+    lp.draft_sparse = a.resolved_draft_sparse();
+    lp.draft_kv_q8 = a.resolved_draft_kv_q8();
+    lp.idx_f16 = a.resolved_idx_f16();
+    lp.prompt_chunk = a.prompt_chunk;
     lp.pool_cells = a.pool_cells;
     lp.n_slots      = a.n_slots;
     if (a.split_role != 0) {
@@ -209,12 +213,17 @@ bool load_dry(const fnfl_target_args & a, int32_t n_cells, md::model & m) {
     fn::loader::load_params lp;
     lp.model_path = a.model_path;
     lp.draft_path = a.draft_path;
-    if (a.single_card >= 0) { // ME1, as load
-        lp.device[0] = lp.device[1] = a.single_card;
+    if (a.single_resident >= 0 || a.single_card >= 0) { // ME1/QFFL-1C, as load
+        lp.device[0] = lp.device[1] = a.single_resident >= 0 ? a.single_resident : a.single_card;
     }
     lp.expert_cache = a.cached();
     lp.kv_host = a.kv_host;
     lp.kv_window = a.cache.kv_window;
+    lp.kv_q8 = a.kv_q8;
+    lp.draft_sparse = a.resolved_draft_sparse();
+    lp.draft_kv_q8 = a.resolved_draft_kv_q8();
+    lp.idx_f16 = a.resolved_idx_f16();
+    lp.prompt_chunk = a.prompt_chunk;
     lp.n_slots      = a.n_slots;
     if (a.split_role != 0) {
         // TTTS1: the stage's window, as load's
@@ -246,7 +255,12 @@ bool load_dry(const fnfl_target_args & a, int32_t n_cells, md::model & m) {
     sp.ple_ngram = m.ple_ngram;
     sp.kv_window = m.kv_host ? m.kv_window : 0;
     sp.single = m.single;
+    sp.single_resident = m.single && !m.expert_cache && !m.kv_host;
     sp.kv_q8 = a.kv_q8; // KV8
+    sp.draft_sparse = a.resolved_draft_sparse();
+    sp.draft_kv_q8 = a.resolved_draft_kv_q8();
+    sp.idx_f16 = a.resolved_idx_f16();
+    sp.chunk_rows = a.prompt_chunk;
     sp.win             = m.win;   // TTTS1
     fn::loader::file_state_params(m, sp);  // TTTS3: the Q4 file's head and PLE state, as the run load's
     int64_t host_bytes = 0;
@@ -501,7 +515,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
             return false;
         }
         for (const char * cls : {"target KV (K0)", "target index keys and summaries", "target index keys (ME6)",
-                                 "GDN state", "convolution histories", "draft KV (F16)"}) {
+                                 "index key rings", "GDN state", "convolution histories", "draft KV (F16)"}) {
             const md::reserved_class * rc = m.state_class(cls);
             for (int32_t p = 0; rc != nullptr && p < (int32_t)rc->plan.parts.size(); ++p) {
                 const std::string & name = rc->plan.parts[p].name;
@@ -509,10 +523,11 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
                 if (n <= 0 || name.find("summaries") != std::string::npos) {
                     continue;
                 }
-                if (std::string(cls) == "target KV (K0)" && m.kv_q8) {
+                if ((std::string(cls) == "target KV (K0)" && m.kv_q8) ||
+                    (std::string(cls) == "draft KV (F16)" && m.draft_kv_q8)) {
                     // KV8: the 8-bit format: codes in [-127, 127] (random bytes, -128 moved to -127) and every
                     // group's scale 1 / 127, so the values stay in [-1, 1]
-                    const bool scales = name == "K scales" || name == "V scales";
+                    const bool scales = name.find("scales") != std::string::npos;
                     std::vector<uint8_t> b(static_cast<size_t>(n));
                     const uint16_t s127 = fn::quant::f16_bits_rn(1.0f / 127.0f);
                     for (size_t i = 0; i < b.size(); ++i) {
@@ -548,6 +563,8 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
             ua.first = 0;
             ua.count = fn::qsa::blocks_complete(depth + 4);
             ua.rope = fn::qsa::model_rope();
+            ua.ring_mask = pc.s[l].idx_ring_mask;
+            ua.f16_summaries = pc.s[l].idx_f16;
             if (!fn::qsa::summary_update(ua, t.stream(c))) {
                 fprintf(stderr, "model-bench: summary_update\n");
                 return false;
@@ -716,6 +733,10 @@ bool bf16_then_q8(const fnfl_target_args & a, md::model & m, const std::vector<i
     sp.ple_conv_kernel = m.ple_conv_kernel;
     sp.ple_ngram = m.ple_ngram;
     sp.kv_q8 = true;
+    sp.draft_sparse = a.resolved_draft_sparse();
+    sp.draft_kv_q8  = a.draft_kv_format != "f16";
+    sp.idx_f16      = a.resolved_idx_f16();
+    sp.chunk_rows   = a.prompt_chunk;
     sp.win             = m.win;  // TTTS1
     fn::loader::file_state_params(m, sp);  // TTTS3: the Q4 file's head and PLE state, as the run load's
     int64_t host_bytes = 0;

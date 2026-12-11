@@ -169,6 +169,10 @@ struct prepare_args {
     uint32_t * err;       // this card's error word: err_draft_depth
     float * release_hc;   // optional: an X-HC slot of this card reset to the sentinel (the catch-up's own slot)
     float * release_hmix; // optional: an X-HMIX slot of this card reset to the sentinels
+    // QFFL-KVM1 K4: Q8 draft KV: both set -> k_cache/v_cache hold int8 codes [cells][256] and these hold FP16 scales
+    uint16_t * k_scale = nullptr;
+    uint16_t * v_scale = nullptr;
+    int32_t scale_stride = 64;
 };
 
 struct attend_args {
@@ -189,6 +193,10 @@ struct attend_args {
     // cells, then cells 4 (N / 4) .. N + row0 in order (the prefix's tail and the chain), each once; row0 < 4. A K
     // that is not min(N / 4, 512) sets err_draft_depth and writes nothing. Null: every cell 0 .. N + row0 (dense).
     const uint32_t * body = nullptr;
+    // QFFL-KVM1 K4: Q8 draft KV: both set -> k_cache/v_cache hold int8 codes [cells][256] and these hold FP16 scales
+    const uint16_t * k_scale = nullptr;
+    const uint16_t * v_scale = nullptr;
+    int32_t scale_stride = 64;
 };
 
 size_t part_bytes();
@@ -240,7 +248,7 @@ struct resources {
     int32_t shared_bytes;
     int32_t ctas_per_sm;
 };
-// 0: send, 1: recv, 2: prepare, 3: attend, 4: the sparse attend (SP2)
+// 0: send, 1: recv, 2: prepare, 3: attend, 4: sparse attend (SP2), 5: prepare<q8>, 6: attend<q8>, 7: sparse attend<q8>
 bool kernel_resources(int32_t which, resources & r);
 
 } // namespace fn::draft

@@ -2,7 +2,9 @@
 
 #include "fn/kernels/draft/draft_prompt.h"
 #include "fn/kernels/qsa/attend.h"
+#include "fn/model/shapes.h"
 #include "fn/quant/formats.h"
+#include "fn/quant/kv_q8_ref.h"
 #include "fn/tools/prompt_test_util.h"
 
 #include <cmath>
@@ -13,7 +15,7 @@
 namespace {
 
 using namespace fn::ptest;
-constexpr int32_t D = 2560, F = 1280, HD = 256;
+constexpr int32_t D = fn::n_embd, F = fn::n_embd / 2, HD = 256;
 
 // within one FP16 step of the FP64 value plus the F32 rounding of the terms that formed it (the kernel computes in F32
 // and rounds once; a rope pair y c - o s near zero cancels, so its F32 error scales with |y c| + |o s|, not the result)
@@ -91,8 +93,9 @@ int32_t imrope_plane_ref(int32_t i) {
     return i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : i % 3 == 0 && i < 33 ? 0 : 3;
 }
 
-bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes = false) {
-    rng                r(0xd7 + uint64_t(rows));
+bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes = false, bool q8 = false,
+                        int32_t scale_stride = 64) {
+    rng                r(0xd7 + uint64_t(rows) + (q8 ? 9001ull : 0ull));
     std::vector<float> half[2], kk(size_t(rows) * HD), vv(size_t(rows) * HD), kn(HD);
     for (int32_t h = 0; h < 2; ++h) {
         half[h].resize(size_t(rows) * F);
@@ -110,9 +113,11 @@ bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes 
         f = static_cast<float>(r.uniform(0.5, 1.5));
     }
     const int32_t cells = 8192, pos0 = 3000; // PB3: room for a 4,096-row half after pos0
+    const size_t  kv_bytes = size_t(cells) * HD * (q8 ? 1u : 2u);
     dbuf          h0(half[0].size() * 4), h1(half[1].size() * 4), m16(size_t(rows) * D * 2), dk(kk.size() * 4),
-        dv(vv.size() * 4), dkn(size_t(HD) * 4), kc(size_t(cells) * HD * 2), vc(size_t(cells) * HD * 2), err(256),
-        dpl(size_t(rows) * 4 * 4);
+        dv(vv.size() * 4), dkn(size_t(HD) * 4), kc(kv_bytes), vc(kv_bytes),
+        ks(q8 ? size_t(cells) * size_t(scale_stride) * 2 : 16u),
+        vs(q8 ? size_t(cells) * size_t(scale_stride) * 2 : 16u), err(256), dpl(size_t(rows) * 4 * 4);
     std::vector<int32_t> pl(size_t(rows) * 4);
     for (int32_t t = 0; t < rows; ++t) {
         const int32_t p       = 700 + t / 9;  // a 9-wide grid's rows: t, h, w, e
@@ -122,7 +127,7 @@ bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes 
         pl[size_t(t) * 4 + 3] = p;
     }
     if (!h0.put(half[0]) || !h1.put(half[1]) || !dk.put(kk) || !dv.put(vv) || !dkn.put(kn) || !kc.zero() ||
-        !vc.zero() || !err.zero() || !dpl.put(pl)) {
+        !vc.zero() || !ks.zero() || !vs.zero() || !err.zero() || !dpl.put(pl)) {
         return false;
     }
     std::vector<uint16_t> g16[2];
@@ -141,21 +146,30 @@ bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes 
         }
     }
     fn::draft::kvp_args ka;
-    ka.rows        = rows;
-    ka.pos0        = pos0;
-    ka.rope_off    = off;
-    ka.planes      = planes ? dpl.as<int32_t>() : nullptr;
-    ka.max_cells   = cells;
-    ka.kv_k        = dk.as<float>();
-    ka.kv_v        = dv.as<float>();
-    ka.k_norm      = dkn.as<float>();
-    ka.k_cache     = kc.as<uint16_t>();
-    ka.v_cache     = vc.as<uint16_t>();
-    ka.theta_scale = fn::qsa::attn::rope_theta_scale();
-    std::vector<uint16_t> gk, gv;
-    ok           = ok && fn::draft::dcp_prepare(ka, fn::ptest::test_stream()) &&
-                   cuda_ok(cudaDeviceSynchronize(), "dcp_prepare") && kc.get(gk, size_t(cells) * HD) &&
-                   vc.get(gv, size_t(cells) * HD);
+    ka.rows         = rows;
+    ka.pos0         = pos0;
+    ka.rope_off     = off;
+    ka.planes       = planes ? dpl.as<int32_t>() : nullptr;
+    ka.max_cells    = cells;
+    ka.kv_k         = dk.as<float>();
+    ka.kv_v         = dv.as<float>();
+    ka.k_norm       = dkn.as<float>();
+    ka.k_cache      = kc.as<uint16_t>();
+    ka.v_cache      = vc.as<uint16_t>();
+    ka.k_scale      = q8 ? ks.as<uint16_t>() : nullptr;
+    ka.v_scale      = q8 ? vs.as<uint16_t>() : nullptr;
+    ka.scale_stride = scale_stride;
+    ka.theta_scale  = fn::qsa::attn::rope_theta_scale();
+    std::vector<uint16_t> gk, gv, gks, gvs;
+    std::vector<int8_t>   gk8, gv8;
+    ok = ok && fn::draft::dcp_prepare(ka, fn::ptest::test_stream()) &&
+         cuda_ok(cudaDeviceSynchronize(), "dcp_prepare");
+    if (q8) {
+        ok = ok && kc.get(gk8, size_t(cells) * HD) && vc.get(gv8, size_t(cells) * HD) &&
+             ks.get(gks, size_t(cells) * size_t(scale_stride)) && vs.get(gvs, size_t(cells) * size_t(scale_stride));
+    } else {
+        ok = ok && kc.get(gk, size_t(cells) * HD) && vc.get(gv, size_t(cells) * HD);
+    }
     int64_t kbad = 0, vbad = 0;
     for (int32_t t = 0; ok && t < rows; ++t) {
         double ss = 0.0;
@@ -179,18 +193,55 @@ bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes 
             terms[i]      = std::fabs(a * c) + std::fabs(b * s);
             terms[i + 32] = std::fabs(a * s) + std::fabs(b * c);
         }
-        for (int32_t e = 0; e < HD; ++e) {
-            const size_t at = (size_t(pos0) + t) * HD + e;
-            kbad += f16_near(gk[at], y[e], terms[e]) ? 0 : 1;
-            vbad += gv[at] == fn::quant::f32_to_f16(vv[size_t(t) * HD + e]) ? 0 : 1;
+        if (q8) {
+            float    kf[HD];
+            int8_t   rk[HD], rv[HD];
+            uint16_t sk[4], sv[4];
+            for (int32_t e = 0; e < HD; ++e) {
+                kf[e] = static_cast<float>(y[e]);
+            }
+            fn::quant::kv_q8_quantize(kf, HD, rk, sk);
+            fn::quant::kv_q8_quantize(&vv[size_t(t) * HD], HD, rv, sv);
+            const size_t cell = size_t(pos0) + size_t(t);
+            for (int32_t g = 0; g < 4; ++g) {
+                const float gsc_k = fn::quant::f16_to_f32(gks[cell * size_t(scale_stride) + size_t(g)]);
+                const float rsc_k = fn::quant::f16_to_f32(sk[g]);
+                const float gsc_v = fn::quant::f16_to_f32(gvs[cell * size_t(scale_stride) + size_t(g)]);
+                const float rsc_v = fn::quant::f16_to_f32(sv[g]);
+                if (std::fabs(gsc_k - rsc_k) > std::max(1e-5f, 2e-3f * std::fabs(rsc_k))) {
+                    ++kbad;
+                }
+                if (gvs[cell * size_t(scale_stride) + size_t(g)] != sv[g]) {
+                    ++vbad;
+                }
+                for (int32_t e = g * 64; e < (g + 1) * 64; ++e) {
+                    const double dk_v = double(gk8[cell * HD + size_t(e)]) * double(gsc_k);
+                    const double rk_v = double(rk[e]) * double(rsc_k);
+                    const double tol  = std::max(1e-4, 2.0 * double(rsc_k) + 1e-4 * terms[e]);
+                    if (std::fabs(dk_v - rk_v) > tol) {
+                        ++kbad;
+                    }
+                    if (gv8[cell * HD + size_t(e)] != rv[e]) {
+                        ++vbad;
+                    }
+                }
+                (void)gsc_v;
+                (void)rsc_v;
+            }
+        } else {
+            for (int32_t e = 0; e < HD; ++e) {
+                const size_t at = (size_t(pos0) + t) * HD + e;
+                kbad += f16_near(gk[at], y[e], terms[e]) ? 0 : 1;
+                vbad += gv[at] == fn::quant::f32_to_f16(vv[size_t(t) * HD + e]) ? 0 : 1;
+            }
         }
     }
     const bool pass = ok && mbad == 0 && kbad == 0 && vbad == 0;
-    v.put("mixed and K/V " + std::to_string(rows) + " positions" + (off != 0 ? " offset " + std::to_string(off) : "") +
-              (planes ? " supplied planes" : ""),
+    v.put("mixed and K/V " + std::string(q8 ? "q8 " : "f16 ") + std::to_string(rows) + " positions" +
+              (off != 0 ? " offset " + std::to_string(off) : "") + (planes ? " supplied planes" : "") +
+              (q8 ? " stride " + std::to_string(scale_stride) : ""),
           pass,
-          std::to_string(mbad) + " mixed values not f16 of their card's half; " + std::to_string(kbad) +
-              " K beyond one F16 step of FP64 plus F32 term rounding; " + std::to_string(vbad) + " V not f16(v)");
+          std::to_string(mbad) + " mixed bad; " + std::to_string(kbad) + " K bad; " + std::to_string(vbad) + " V bad");
     return pass;
 }
 
@@ -205,11 +256,15 @@ int fnfl_dcp_test(int device, const char * mode) {
     for (const int32_t rows : san ? std::vector<int32_t>{2} : std::vector<int32_t>{1, 2, 300, 4096}) {
         norm_case(rows, v);
         mixed_prepare_case(rows, v);
+        mixed_prepare_case(rows, v, 0, false, true, 44);
+        mixed_prepare_case(rows, v, 0, false, true, 64);
     }
     const int32_t rows = san ? 2 : 300;  // MUP1 piece 5: the rotary offset and supplied planes
     mixed_prepare_case(rows, v, 99991);
     mixed_prepare_case(rows, v, -1000);
     mixed_prepare_case(rows, v, -3200);  // rows crossing position zero (-200 .. 99)
     mixed_prepare_case(rows, v, 0, true);
+    mixed_prepare_case(rows, v, 99991, false, true, 44);
+    mixed_prepare_case(rows, v, 0, true, true, 64);
     return v.finish();
 }

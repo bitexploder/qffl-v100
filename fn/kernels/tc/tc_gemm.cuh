@@ -133,25 +133,36 @@ struct b_plain {
     }
 };
 
-// The C element i (0..7) of a lane in its quadpair's 8 x 8 tile: row (i & 2) | (lane & 16 ? 4 : 0) | (lane & 1),
-// column (i & 1) | ((lane >> 1) & 1) << 1 | (i >> 2) << 2. The epilogue receives, per row, the four columns
-// c0, c0 + 1, c0 + 4, c0 + 5 that the lane holds.
-//
-// Epi: __device__ void operator()(int32_t row, int32_t col0, const float (&v)[4]) const, called only for row < rows;
-// it masks the columns itself (col0 + {0, 1, 4, 5} against n).
-template <int32_t BN, int32_t MI, int32_t NI = 2, typename Epi, typename BL>
-__device__ __forceinline__ void gemm_cta_b(const problem & p,
-                                           int32_t         row0,
-                                           int32_t         col0,
-                                           uint8_t *       smem,
-                                           const Epi &     epi,
-                                           const BL &      bl) {
-    static_assert(BN == 64 || BN == 128, "BN 64 or 128");
+// QFFL-PF1 (P2/P3): CUTLASS-style ThreadblockSwizzle<8> mapping over (tiles_m, tiles_n).
+// Groups up to 8 consecutive row tiles sweeping across column tiles so both A row-strips and B col-tiles
+// stay hot in V100's 6 MiB L2 cache. Bijective over tm in [0, tiles_m), tn in [0, tiles_n).
+__device__ __forceinline__ void swizzle_mn(int32_t tiles_m, int32_t tiles_n, int32_t & tm, int32_t & tn) {
+    constexpr int32_t group_m = 8;
+    const int32_t     idx     = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) +
+                                static_cast<int32_t>(blockIdx.x);
+    const int32_t     tiles_per_group = group_m * tiles_n;
+    const int32_t     group_id        = idx / tiles_per_group;
+    const int32_t     first_m         = group_id * group_m;
+    const int32_t     rem_m           = min(tiles_m - first_m, group_m);
+    const int32_t     in_group        = idx - group_id * tiles_per_group;
+    tm                                = first_m + (in_group % rem_m);
+    tn                                = in_group / rem_m;
+}
+
+// Mainloop-only helper computing acc[MI * NI][8] (ends with __syncthreads(), leaving smem free for an epilogue).
+template <int32_t BN, int32_t MI, int32_t NI = 2, typename BL>
+__device__ __forceinline__ void gemm_cta_b_acc(const problem & p,
+                                               int32_t         row0,
+                                               int32_t         col0,
+                                               uint8_t *       smem,
+                                               const BL &      bl,
+                                               float (&acc)[MI * NI][8]) {
+    static_assert(BN == 64 || BN == 128 || BN == 256, "BN 64, 128 or 256");
     static_assert(MI == 2 || MI == 4, "2 or 4 m-tiles a warp");
-    static_assert(NI == 2 || (NI == 4 && BN == 128), "2 n-tiles a warp, or 4 at BN 128");
+    static_assert(NI == 2 || (NI == 4 && (BN == 128 || BN == 256)), "2 n-tiles a warp, or 4 at BN 128/256");
     using sh = shape<BN, MI, NI>;
     constexpr int32_t bm     = sh::rows;
-    constexpr int32_t NT = NI * MI; // quadpair tiles a lane
+    constexpr int32_t NT     = NI * MI;  // quadpair tiles a lane
     constexpr int32_t T      = sh::threads;
     constexpr int32_t A_ITER = bm * 4 / T;  // 16-byte chunks a thread stages
     constexpr int32_t B_ITER = BN * 4 / T;
@@ -165,23 +176,15 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
     const int32_t  ra = (lane & 3) | ((lane >> 2) & 4);  // the lane's A row / B column in its quadpair's 8
     const uint32_t s0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
 
-    // shared offsets of the lane's fragments (stage 0; the chunk index is XORed in per read)
-    uint32_t a_off[MI], b_off[NI];
-    int32_t a_swz[MI], b_swz[NI];
-#pragma unroll
-    for (int32_t mi = 0; mi < MI; ++mi) {
-        const int32_t row = 16 * MI * wm + 16 * mi + 8 * (q & 1) + ra;
-        a_off[mi]         = static_cast<uint32_t>(row * 64);
-        a_swz[mi]         = detail::swz(row);
-    }
-#pragma unroll
-    for (int32_t ni = 0; ni < NI; ++ni) {
-        const int32_t col = 16 * NI * wn + 16 * ni + 8 * (q >> 1) + ra;
-        b_off[ni]         = static_cast<uint32_t>(bm * 64 + col * 64);
-        b_swz[ni]         = detail::swz(col);
-    }
+    // swz(x) depends only on bits 1 and 3 of x, so it is invariant across +16*mi / +16*ni steps.
+    // Storing one base offset + constant +1024*mi / +1024*ni saves 14 registers at MI=4, NI=4.
+    const int32_t  arow0  = 16 * MI * wm + 8 * (q & 1) + ra;
+    const int32_t  bcol0  = 16 * NI * wn + 8 * (q >> 1) + ra;
+    const uint32_t a_off0 = static_cast<uint32_t>(arow0 * 64);
+    const uint32_t b_off0 = static_cast<uint32_t>(bm * 64 + bcol0 * 64);
+    const int32_t  a_swz  = detail::swz(arow0);
+    const int32_t  b_swz  = detail::swz(bcol0);
 
-    float acc[NT][8]; // tile mi * NI + ni
 #pragma unroll
     for (int32_t t = 0; t < NT; ++t) {
 #pragma unroll
@@ -234,29 +237,26 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
             fetch(s + 1);
         }
         const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
-#pragma unroll
+#pragma unroll 1
         for (int32_t c = 0; c < 4; ++c) {  // a 16-byte chunk: k4 steps 2c, 2c + 1
-            uint4 bf[NI], af[MI];
+            uint4          bf[NI];
+            const uint32_t b_c = base + b_off0 + static_cast<uint32_t>(16 * (c ^ b_swz));
+            const uint32_t a_c = base + a_off0 + static_cast<uint32_t>(16 * (c ^ a_swz));
 #pragma unroll
             for (int32_t ni = 0; ni < NI; ++ni) {
-                bf[ni] = detail::lds128(base + b_off[ni] + static_cast<uint32_t>(16 * (c ^ b_swz[ni])));
+                bf[ni] = detail::lds128(b_c + static_cast<uint32_t>(ni * 1024));
             }
+            // Stream A fragments one m-tile at a time to keep register usage low and spill-free.
 #pragma unroll
             for (int32_t mi = 0; mi < MI; ++mi) {
-                af[mi] = detail::lds128(base + a_off[mi] + static_cast<uint32_t>(16 * (c ^ a_swz[mi])));
-            }
-#pragma unroll
-            for (int32_t mi = 0; mi < MI; ++mi) {
+                const uint4 af = detail::lds128(a_c + static_cast<uint32_t>(mi * 1024));
 #pragma unroll
                 for (int32_t ni = 0; ni < NI; ++ni) {
-                    detail::mma884(acc[NI * mi + ni], af[mi].x, af[mi].y, bf[ni].x, bf[ni].y);
+                    detail::mma884(acc[NI * mi + ni], af.x, af.y, bf[ni].x, bf[ni].y);
                 }
-            }
-#pragma unroll
-            for (int32_t mi = 0; mi < MI; ++mi) {
 #pragma unroll
                 for (int32_t ni = 0; ni < NI; ++ni) {
-                    detail::mma884(acc[NI * mi + ni], af[mi].z, af[mi].w, bf[ni].z, bf[ni].w);
+                    detail::mma884(acc[NI * mi + ni], af.z, af.w, bf[ni].z, bf[ni].w);
                 }
             }
         }
@@ -265,7 +265,28 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
         }
         __syncthreads();
     }
+}
 
+// The C element i (0..7) of a lane in its quadpair's 8 x 8 tile: row (i & 2) | (lane & 16 ? 4 : 0) | (lane & 1),
+// column (i & 1) | ((lane >> 1) & 1) << 1 | (i >> 2) << 2. The epilogue receives, per row, the four columns
+// c0, c0 + 1, c0 + 4, c0 + 5 that the lane holds.
+//
+// Epi: __device__ void operator()(int32_t row, int32_t col0, const float (&v)[4]) const, called only for row < rows;
+// it masks the columns itself (col0 + {0, 1, 4, 5} against n).
+template <int32_t BN, int32_t MI, int32_t NI = 2, typename Epi, typename BL>
+__device__ __forceinline__ void gemm_cta_b(const problem & p,
+                                           int32_t         row0,
+                                           int32_t         col0,
+                                           uint8_t *       smem,
+                                           const Epi &     epi,
+                                           const BL &      bl) {
+    float acc[MI * NI][8];
+    gemm_cta_b_acc<BN, MI, NI>(p, row0, col0, smem, bl, acc);
+
+    const int32_t tid  = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = tid >> 5, lane = tid & 31;
+    const int32_t wm = warp & 1, wn = warp >> 1;
+    const int32_t q  = (lane >> 2) & 3;
     // the lane's rows in a quadpair tile: lr + {0, 2}; columns cc + {0, 1, 4, 5}
     const int32_t lr = ((lane & 16) ? 4 : 0) | (lane & 1);
     const int32_t cc = 2 * ((lane >> 1) & 1);

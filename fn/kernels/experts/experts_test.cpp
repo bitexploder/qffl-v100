@@ -3872,6 +3872,9 @@ void fmu2_lanes(test_ctx &                     c,
                             ((g.f == fmt::q4_k || g.f == fmt::q5_k || g.f == fmt::q8_0) && g.fg == fn::dense::fmt::q8_0 &&
                              g.fu == fn::dense::fmt::q8_0) ? 2 : 1;
                         for (int32_t grp = 0; grp < max_grp; ++grp) {
+                        if (lanes > 4 && grp == 0) {
+                            continue;
+                        }
                         const int32_t                         first = (lanes + hm + map) % int32_t(cases.size());
                         // per lane: its inputs; per form (0 separate, 1 lanes) and lane: its outputs
                         std::vector<std::unique_ptr<dev_mem>> x, ids, wts, sg, hs;
@@ -3879,10 +3882,10 @@ void fmu2_lanes(test_ctx &                     c,
                             er[2][max_lanes], out[2][max_lanes], st[2][max_lanes];
                         dev_mem    gmeta(group_meta_bytes);
                         bool       ok    = w != nullptr;
-                        // QFFL2: at grp == 1, lanes == 4, hm == 1, force heavy overlap (same case across all lanes ->
-                        // popc up to 20) to exercise K_CAP = 8 splitting alongside random cases (hm == 0).
+                        // QFFL2/QFFL11: at grp == 1, lanes == 4 or 8, hm == 1, force heavy overlap (same case across
+                        // all lanes -> popc up to 40) to exercise K_CAP = 8 splitting alongside random cases (hm == 0).
                         const auto rc_of = [&](int32_t k) -> const row_case & {
-                            const int32_t idx = (grp == 1 && lanes == 4 && hm == 1) ? first : (first + k);
+                            const int32_t idx = (grp == 1 && (lanes == 4 || lanes == 8) && hm == 1) ? first : (first + k);
                             return cases[size_t(idx % int32_t(cases.size()))];
                         };
                         for (int32_t k = 0; k < lanes && ok; ++k) {
@@ -4051,6 +4054,9 @@ void fmu2_lanes(test_ctx &                     c,
                             down_lanes_args da{};
                             if (grp == 1 && (d.f == fmt::q5_k || d.f == fmt::q6_k || d.f == fmt::q8_0) && d.fs == fmt::q8_0) {
                                 da.group_meta = gmeta.p;
+                            }
+                            if (lanes > 4 && da.group_meta == nullptr) {
+                                continue;
                             }
                             const auto      dargs = [&](int32_t form, int32_t k) {
                                 down_args a = { wd->p,
@@ -4272,7 +4278,8 @@ void fmu2_lanes(test_ctx &                     c,
 
     const refusal rs[] = {
         { "one lane",                              1, 0 },
-        { "five lanes",                            5, 0 },
+        { "five lanes (ungrouped)",                5, 0 },
+        { "nine lanes",                            max_lanes + 1, 0 },
         { "a shared GLU",                          2, 1 },
         { "a shared meta",                         2, 2 },
         { "a table (wt)",                          2, 3 },

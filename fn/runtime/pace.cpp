@@ -92,7 +92,7 @@ uint64_t pacer::key_of(const int32_t * slots, int32_t n) const {
             mix = mix * 1000003ull + uint64_t(epoch_[s]) * 131ull + uint64_t(s) + 1ull;
         }
     }
-    return (mix << 8) ^ mask ^ (mask != 0 ? 0x5bd1e995ull : 0);
+    return (mix << 16) ^ mask ^ (mask != 0 ? 0x5bd1e995ull : 0);
 }
 
 void pacer::admit(group & x, uint64_t key, double now) {

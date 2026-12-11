@@ -243,8 +243,9 @@ struct server_chat_params {
 // VIS1 Stage B: the marker an image part leaves in the rendered prompt (the reference server's form)
 const char * get_media_marker();
 
-// VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
-constexpr int32_t max_request_images   = 8;
+// VIS1 Stage B / Issue #4: images a request at most (honors the engine's 16-image projector limit; more is a 400).
+// The request body limit below scales with this constant.
+constexpr int32_t max_request_images   = 16;
 // VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
 // 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
 constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
@@ -470,6 +471,14 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+    // QFFL13 (s7/s8): adaptive depth & host-built draft chain telemetry
+    uint64_t fnfl_adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t fnfl_adaptive_changes   = 0;
+    uint64_t fnfl_chain_steps        = 0;
+    uint64_t fnfl_chain_len_hist[5]  = {0, 0, 0, 0, 0};
+    uint64_t fnfl_chain_hits         = 0;
+    uint64_t fnfl_chain_gated        = 0;
+    uint64_t fnfl_chain_gate_min_gen = 0;
 
     void init() {
         t_start = ggml_time_us();

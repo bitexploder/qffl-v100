@@ -111,26 +111,10 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
     }
 
     // the service on its classes alone (two lanes)
-    model::model m;
-    m.device[0] = dev0;
-    m.device[1] = dev1;
-    m.single    = dev0 == dev1;
-    model::vision_params vp;
-    vp.weights[0]             = int64_t(vision::weight_bytes(0, vision::vision_split, true, false));
-    vp.weights[1]             = int64_t(vision::weight_bytes(vision::vision_split, vision::blocks, false, true));
-    vp.scratch                = int64_t(vision::plan_scratch(vision::max_patches).total);
-    vp.patch_stage            = int64_t(vision::patch_stage_bytes(vision::max_patches));
-    vp.lanes                  = 2;
-    int64_t        host_bytes = 0;
-    vision_service vs;
-    if (!loader::reserve_vision(m, vp, false, host_bytes, err) || !vs.init(m, mmproj, err)) {
-        std::printf("vis-test: the service: %s\n", err.c_str());
-        return 2;
-    }
     void * streams[2] = { nullptr, nullptr };
     for (int32_t k = 0; k < 2; ++k) {
         cudaStream_t s = nullptr;
-        if (cudaSetDevice(m.device[k]) != cudaSuccess ||
+        if (cudaSetDevice(k == 0 ? dev0 : dev1) != cudaSuccess ||
             cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
             std::printf("vis-test: streams\n");
             return 2;
@@ -140,11 +124,18 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
     const auto sync = [&] {
         bool ok = true;
         for (int32_t k = 0; k < 2; ++k) {
-            ok = cudaSetDevice(m.device[k]) == cudaSuccess &&
+            ok = cudaSetDevice(k == 0 ? dev0 : dev1) == cudaSuccess &&
                  cudaStreamSynchronize(static_cast<cudaStream_t>(streams[k])) == cudaSuccess && ok;
         }
         return ok && cudaGetLastError() == cudaSuccess;
     };
+
+    model::vision_params vp;
+    vp.weights[0]             = int64_t(vision::weight_bytes(0, vision::vision_split, true, false));
+    vp.weights[1]             = int64_t(vision::weight_bytes(vision::vision_split, vision::blocks, false, true));
+    vp.scratch                = int64_t(vision::plan_scratch(vision::max_patches).total);
+    vp.patch_stage            = int64_t(vision::patch_stage_bytes(vision::max_patches));
+    vp.lanes                  = 2;
 
     // the prompt: 5 text tokens, the image, 8 text tokens (the end rule); two chunks cutting the image in the middle
     const int64_t        c0 = 5, n = c0 + T + 8;
@@ -168,6 +159,18 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
     image_chunk   ha, hb;
     l.chunk(0, ra, ha);
     l.chunk(cut, rb, hb);
+
+    {
+    model::model m;
+    m.device[0] = dev0;
+    m.device[1] = dev1;
+    m.single    = dev0 == dev1;
+    int64_t        host_bytes = 0;
+    vision_service vs;
+    if (!loader::reserve_vision(m, vp, false, host_bytes, err) || !vs.init(m, mmproj, err)) {
+        std::printf("vis-test: the service: %s\n", err.c_str());
+        return 2;
+    }
 
     model::prompt_chunk a;
     a.start = 0;
@@ -251,9 +254,94 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
     ok               = order && vs.encode_step(1, vision::blocks, err) && !vs.pending(1) && sync();
     check(ok && vs.encodes() == 6 && supplied_ok(g0, 0, dev0, ref, 0, T / 2) && supplied_ok(g1, 1, dev1, ref, 0, T / 2),
           "two lanes in queue order, each its own rows" + (ok ? std::string() : ": " + err));
+    }  // RAII releases resident vision_service & vision buffers before host-mode tests
+
+    // ---- QFFL12 (s4 + s5) DAMP behavioral tests: host-pinned and host-streamed GPU vision ----
+
+    const auto gpu_free_bytes = [](int32_t dev) -> size_t {
+        size_t f = 0, t = 0;
+        if (cudaSetDevice(dev) == cudaSuccess) {
+            cudaMemGetInfo(&f, &t);
+        }
+        return f;
+    };
+
+    const auto run_host_mode = [&](bool stream_mode, const char * label) {
+        model::model hm;
+        hm.device[0] = dev0;
+        hm.device[1] = dev1;
+        hm.single    = dev0 == dev1;
+        model::vision_params hvp = vp;
+        hvp.host_weights         = true;
+        int64_t        hbytes    = 0;
+        vision_service hvs;
+        std::string    herr;
+        const bool     init_ok = loader::reserve_vision(hm, hvp, false, hbytes, herr) &&
+                                 hvs.init(hm, mmproj, herr, /*host_weights=*/true, /*chunk=*/1024, stream_mode);
+        const auto * wc = hm.state_class("vision weights (VIS1)");
+        const auto * dc = hm.state_class("vision work (VIS1)");
+        const bool   zero_idle = init_ok && wc != nullptr && dc != nullptr &&
+                                 wc->plan.parts[0].bytes[0] == 0 && wc->plan.parts[0].bytes[1] == 0 &&
+                                 dc->plan.parts[model::vp_scratch].bytes[0] == 0 &&
+                                 dc->plan.parts[model::vp_scratch].bytes[1] == 0;
+        check(zero_idle, std::string(label) + ": 0 MiB resident vision weight and scratch VRAM at boot" +
+                             (init_ok ? std::string() : ": " + herr));
+        if (!init_ok) {
+            return;
+        }
+        const size_t free0_before = gpu_free_bytes(dev0);
+        const size_t free1_before = gpu_free_bytes(dev1);
+
+        // Whole encode: matches resident reference bitwise and frees borrowed GPU arenas back to exact baseline
+        model::prompt_chunk ch;
+        ch.start = 0;
+        ch.rows  = ra;
+        bool enc_ok = hvs.fill_rows(0, l, px, streams, 0, ha, ch, false, herr) && sync();
+        const size_t free0_after = gpu_free_bytes(dev0);
+        const size_t free1_after = gpu_free_bytes(dev1);
+        const bool   no_leak     = free0_after == free0_before && free1_after == free1_before;
+        check(enc_ok && supplied_ok(ch, 0, dev0, ref, 0, T / 2) && supplied_ok(ch, 1, dev1, ref, 0, T / 2) && no_leak,
+              std::string(label) + ": encode matches resident reference bitwise and returns borrowed VRAM to baseline" +
+                  (enc_ok ? std::string() : ": " + herr));
+
+        // Sliced encode + mid-encode forget() error/abort cleanup (04d6cad leak-fix verification) + clean retry
+        model::prompt_chunk ch2;
+        ch2.start = 0;
+        ch2.rows  = ra;
+        bool slice_ok = hvs.fill_rows(1, l, px, streams, 0, ha, ch2, true, herr);
+        for (int32_t i = 0; i < 5 && slice_ok; ++i) {
+            slice_ok = hvs.encode_step(0, 1, herr);
+        }
+        hvs.forget(0);
+        const size_t free0_forget = gpu_free_bytes(dev0);
+        const size_t free1_forget = gpu_free_bytes(dev1);
+        const bool   forget_clean = !hvs.pending(0) && free0_forget == free0_before && free1_forget == free1_before;
+
+        // Re-run sliced encode to completion after forget
+        model::prompt_chunk ch3;
+        ch3.start = 0;
+        ch3.rows  = ra;
+        bool retry_ok = hvs.fill_rows(2, l, px, streams, 0, ha, ch3, true, herr);
+        int32_t steps = 0;
+        while (retry_ok && hvs.pending(0) && steps < 64) {
+            retry_ok = hvs.encode_step(0, 1, herr);
+            ++steps;
+        }
+        retry_ok = retry_ok && sync();
+        const size_t free0_end = gpu_free_bytes(dev0);
+        const size_t free1_end = gpu_free_bytes(dev1);
+        const bool   end_clean = free0_end == free0_before && free1_end == free1_before;
+        check(slice_ok && forget_clean && retry_ok && end_clean &&
+                  supplied_ok(ch3, 0, dev0, ref, 0, T / 2) && supplied_ok(ch3, 1, dev1, ref, 0, T / 2),
+              std::string(label) + ": mid-encode forget frees borrowed arenas cleanly (0 leaked) and sliced retry matches bitwise" +
+                  (retry_ok ? std::string() : ": " + herr));
+    };
+
+    run_host_mode(false, "VIS1B host-pinned (--fnfl-mmproj-host)");
+    run_host_mode(true, "VIS1B host-streamed (--fnfl-mmproj-host-stream)");
 
     for (int32_t k = 0; k < 2; ++k) {
-        cudaSetDevice(m.device[k]);
+        cudaSetDevice(k == 0 ? dev0 : dev1);
         cudaStreamDestroy(static_cast<cudaStream_t>(streams[k]));
     }
     std::printf("vis-test: %s\n", fails ? "FAIL" : "PASS");

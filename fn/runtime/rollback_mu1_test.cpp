@@ -451,7 +451,7 @@ bool fnfl_mu1_slot_hash(fn::runtime::engine & e, int32_t slot, std::vector<uint8
 }
 
 int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
-    const int32_t cells = 65536;
+    const int32_t cells = 4 * md::kv_page_cells_for(a_in.resolved_idx_f16());
     // MUP2: on the split, section 9's read (four pages) beside four writers (a page each) needs more than one slot's
     // pages in the shared q8 pool (0: a slot's cells, 4 pages): four whole slots (16 pages), as fnfl_lay_out lays the
     // follower's out on reconfigure; the follower's --pool-cells alike (X-HELLO)
@@ -491,6 +491,8 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
     if (a.mode == "mu1-dry") {
         fnfl_target_args aa = a;
         aa.n_slots          = a.split_role == 1 ? 8 : 4;  // MUP2: section 9's fifth slot on the split
+        aa.draft_attention  = "sparse";
+        aa.draft_attention_given = true;
         if (!fnfl_load_dry(aa, cells, *m)) {
             return 1;
         }
@@ -502,6 +504,10 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
         lp.ple_table = a.ple_table;
         lp.n_slots    = a.split_role == 1 ? 8 : 4;  // MUP2: section 9's fifth slot on the split
         lp.kv_q8      = a.kv_q8;
+        lp.draft_sparse = true;
+        lp.draft_kv_q8  = a.resolved_draft_kv_q8();
+        lp.idx_f16      = a.resolved_idx_f16();
+        lp.prompt_chunk = a.prompt_chunk;
         lp.pool_cells = a.pool_cells;
         if (a.split_role == 1) {
             // TTTS1: the split's front (layers 0 .. k - 1); the follower holds the back

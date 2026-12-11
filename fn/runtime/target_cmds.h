@@ -79,6 +79,21 @@ struct fnfl_target_args {
     // (state_params::kv_q8); pool_cells: a multi-slot load's KV pool cells (0: a slot's)
     bool kv_q8 = false;
     int32_t pool_cells = 0;
+    // QFFL-KVM1: --draft-kv-format auto|f16|q8, --index-format f32|f16, --prompt-chunk 2048|4096|8192
+    std::string draft_kv_format;
+    std::string index_format;
+    int32_t     prompt_chunk = 8192;
+    bool resolved_draft_sparse() const { return draft_attention == "sparse"; }
+    bool resolved_draft_kv_q8() const {
+        if (draft_kv_format == "q8") {
+            return true;
+        }
+        if (draft_kv_format == "f16") {
+            return false;
+        }
+        return kv_q8 && !kv_host && !cached();
+    }
+    bool resolved_idx_f16() const { return index_format == "f16"; }
     // KV8 (model-test full with kv_q8: KV8's load 4): spec's C4a..C4f checks on this prompt after the q8 passes, on the
     // same loaded model (--spec-ids IDS, with --draft-attention and --decode-s); empty: none
     std::string spec_ids;
@@ -131,6 +146,7 @@ struct fnfl_target_args {
     // (devices 0 and 1) with the routed experts through the cache. --ex-pool-mib (-1: the free memory less
     // --ex-reserve-mib), --ex-cpu (CPU product workers; -1: physical cores less one)
     int32_t single_card = -1;
+    int32_t single_resident = -1;
     bool cached_tp = false;
     int64_t ex_pool_mib = -1;
     int64_t ex_reserve_mib = 768;
@@ -339,3 +355,6 @@ int fnfl_draft_test(const fnfl_target_args & a);
 // and 58,581, 131,072 and 196,608 (synthetic), 3 warm-up and 20 timed graph replays each, untraced: each card's device
 // span (%globaltimer, start to finish), median and p90, with the SM clock read before each point.
 int fnfl_draft_bench(const fnfl_target_args & a);
+// QFFL-1C: resident single-card placement/reservation, poison prefill, and TP2 parity check
+int fnfl_resident_1c_test(int32_t dev0, int32_t dev1, const std::string & model_path,
+                          const std::string & draft_path);

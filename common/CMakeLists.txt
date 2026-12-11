@@ -168,3 +168,10 @@ if (LLAMA_LLGUIDANCE)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+
+# QFFL13 (s10): host-only flag-rename parity & validation test (no card, no model)
+add_executable(fnfl-flag-test EXCLUDE_FROM_ALL
+    fnfl_flag_test.cpp
+)
+target_include_directories(fnfl-flag-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(fnfl-flag-test PRIVATE llama-common)

@@ -179,6 +179,15 @@ template <> struct dn_codec<fmt::q2_0> {
     }
 };
 
+template <bool P1, typename SbT>
+__device__ __forceinline__ int32_t load_sb_lane(const SbT & sb, int32_t ln) {
+    if constexpr (P1) {
+        return static_cast<int32_t>(__ldg(sb + ln));
+    } else {
+        return static_cast<int32_t>(sb[ln]);
+    }
+}
+
 // Q8_0 (DR1, the draft's; ME1, the Q4 file's layers 2, 4, 30, 46, 47): four chunks, block 2 j5 + c / 2's int8
 // weights 16 (c & 1) ..; FP16 d of both blocks. 71b92a9's thread-strided walk at 512 threads: at 544 the cap is 96
 // registers (5 warps on one of the SM's four 16K-register partitions), and K5 spills 48 bytes there (XB4)
@@ -210,15 +219,15 @@ template <> struct dn_codec<fmt::q8_0> {
         return v;
     }
 
-    // QFFL6 6C: cross-user grouped routed Q8_0 down (bitwise identical to dn_codec<fmt::q8_0>::item)
-    template <int U, int LR, typename S, typename KArgs>
+    // QFFL6 6C / QFFL11 / QFFL11b: cross-user grouped routed Q8_0 down (32-bit mask + reg sb[U] for U <= 4)
+    template <int U, int LR, bool P1 = false, typename S, typename KArgs, typename MaskT, typename SbT>
     static __device__ __forceinline__ void item_group(S &            s,
                                                       const KArgs &  p,
                                                       const slot_t & v,
                                                       int32_t        j5,
                                                       int32_t        n,
-                                                      uint32_t       mask,
-                                                      const uint8_t (&sb)[U],
+                                                      MaskT          mask,
+                                                      const SbT &    sb,
                                                       int32_t        slots_per_lane) {
         const int32_t kb = 2 * j5;
         uint32_t      lo[8], hi[8];
@@ -233,12 +242,12 @@ template <> struct dn_codec<fmt::q8_0> {
         const float d0 = half_lo(v.d), d1 = half_hi(v.d);
 #pragma unroll
         for (int32_t ln = 0; ln < U; ++ln) {
-            const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            const uint32_t m_ln = static_cast<uint32_t>((mask >> (ln * LR)) & ((MaskT(1) << LR) - MaskT(1)));
             if (m_ln == 0u) {
                 continue;
             }
             const int32_t        nr   = __popc(m_ln);
-            const int32_t        l0   = static_cast<int32_t>(sb[ln]);
+            const int32_t        l0   = load_sb_lane<P1>(sb, ln);
             const int32_t        g0   = ln * slots_per_lane + l0;
             const int8_t * const base = p.s[ln].a.glu.codes;
 #pragma unroll
@@ -258,13 +267,22 @@ template <> struct dn_codec<fmt::q8_0> {
                         is[c] = __dp4a(static_cast<int32_t>(hi[4 * c + wi]), static_cast<int32_t>(word_of(a1, wi)), is[c]);
                     }
                 }
-                s.part[sl][j5][n] =
+                const float dot =
                     d0 * s.da[sl][kb] * static_cast<float>(is[0]) + d1 * s.da[sl][kb + 1] * static_cast<float>(is[1]);
+                if constexpr (P1) {
+                    if (j5 == 0) {
+                        s.part[sl][n] = dot;
+                    } else {
+                        s.part[sl][n] = __fadd_rn(s.part[sl][n], dot);
+                    }
+                } else {
+                    s.part[sl][j5][n] = dot;
+                }
             }
         }
     }
 
-    template <int LR, typename S>
+    template <int LR, bool P1 = false, typename S>
     static __device__ __forceinline__ void item_group_sh(S &             s,
                                                          const slot_t &  v,
                                                          int32_t         j5,
@@ -299,7 +317,15 @@ template <> struct dn_codec<fmt::q8_0> {
             }
             const float dot =
                 d0 * s.da[sl][kb] * static_cast<float>(is[0]) + d1 * s.da[sl][kb + 1] * static_cast<float>(is[1]);
-            s.part[sl][j5][n] = dot;
+            if constexpr (P1) {
+                if (j5 == 0) {
+                    s.part[sl][n] = dot;
+                } else {
+                    s.part[sl][n] = __fadd_rn(s.part[sl][n], dot);
+                }
+            } else {
+                s.part[sl][j5][n] = dot;
+            }
         }
     }
 
@@ -429,14 +455,14 @@ template <> struct dn_codec<fmt::q5_k> {
         return v;
     }
 
-    template <int U, int LR, typename S, typename KArgs>
+    template <int U, int LR, bool P1 = false, typename S, typename KArgs, typename MaskT, typename SbT>
     static __device__ __forceinline__ void item_group(S &            s,
                                                       const KArgs &  p,
                                                       const slot_t & v,
                                                       int32_t        j5,
                                                       int32_t        n,
-                                                      uint32_t       mask,
-                                                      const uint8_t (&sb)[U],
+                                                      MaskT          mask,
+                                                      const SbT &    sb,
                                                       int32_t        slots_per_lane) {
         const int32_t kb = 2 * j5;
         uint32_t      lo[8], hi[8];
@@ -458,12 +484,12 @@ template <> struct dn_codec<fmt::q5_k> {
         const float mn1 = -__fmul_rn(dm, static_cast<float>((v.d.w >> 24) & 0xffu));
 #pragma unroll
         for (int32_t ln = 0; ln < U; ++ln) {
-            const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            const uint32_t m_ln = static_cast<uint32_t>((mask >> (ln * LR)) & ((MaskT(1) << LR) - MaskT(1)));
             if (m_ln == 0u) {
                 continue;
             }
             const int32_t        nr   = __popc(m_ln);
-            const int32_t        l0   = static_cast<int32_t>(sb[ln]);
+            const int32_t        l0   = load_sb_lane<P1>(sb, ln);
             const int32_t        g0   = ln * slots_per_lane + l0;
             const int8_t * const base = p.s[ln].a.glu.codes;
 #pragma unroll
@@ -490,7 +516,16 @@ template <> struct dn_codec<fmt::q5_k> {
                                             __fmul_rn(__fmul_rn(mn0, da0), static_cast<float>(s.asum[sl][kb])));
                 const float t1  = __fmaf_rn(__fmul_rn(d1, da1), static_cast<float>(is[1]),
                                             __fmul_rn(__fmul_rn(mn1, da1), static_cast<float>(s.asum[sl][kb + 1])));
-                s.part[sl][j5][n] = __fadd_rn(t0, t1);
+                const float dot = __fadd_rn(t0, t1);
+                if constexpr (P1) {
+                    if (j5 == 0) {
+                        s.part[sl][n] = dot;
+                    } else {
+                        s.part[sl][n] = __fadd_rn(s.part[sl][n], dot);
+                    }
+                } else {
+                    s.part[sl][j5][n] = dot;
+                }
             }
         }
     }
@@ -563,14 +598,14 @@ template <> struct dn_codec<fmt::q6_k> {
         return v;
     }
 
-    template <int U, int LR, typename S, typename KArgs>
+    template <int U, int LR, bool P1 = false, typename S, typename KArgs, typename MaskT, typename SbT>
     static __device__ __forceinline__ void item_group(S &            s,
                                                       const KArgs &  p,
                                                       const slot_t & v,
                                                       int32_t        j5,
                                                       int32_t        n,
-                                                      uint32_t       mask,
-                                                      const uint8_t (&sb)[U],
+                                                      MaskT          mask,
+                                                      const SbT &    sb,
                                                       int32_t        slots_per_lane) {
         const int32_t kb = 2 * j5;
         uint32_t      lo[8], hi[8];
@@ -593,12 +628,12 @@ template <> struct dn_codec<fmt::q6_k> {
         const float   dw  = half_lo(v.d.y);
 #pragma unroll
         for (int32_t ln = 0; ln < U; ++ln) {
-            const uint32_t m_ln = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            const uint32_t m_ln = static_cast<uint32_t>((mask >> (ln * LR)) & ((MaskT(1) << LR) - MaskT(1)));
             if (m_ln == 0u) {
                 continue;
             }
             const int32_t        nr   = __popc(m_ln);
-            const int32_t        l0   = static_cast<int32_t>(sb[ln]);
+            const int32_t        l0   = load_sb_lane<P1>(sb, ln);
             const int32_t        g0   = ln * slots_per_lane + l0;
             const int8_t * const base = p.s[ln].a.glu.codes;
 #pragma unroll
@@ -619,8 +654,17 @@ template <> struct dn_codec<fmt::q6_k> {
                 }
                 const int32_t sum0 = is0 * sc0 + is1 * sc1;
                 const int32_t sum1 = is2 * sc2 + is3 * sc3;
-                s.part[sl][j5][n]  = dw * (s.da[sl][kb] * static_cast<float>(sum0) +
-                                           s.da[sl][kb + 1] * static_cast<float>(sum1));
+                const float   dot  = __fmul_rn(dw, s.da[sl][kb] * static_cast<float>(sum0) +
+                                                       s.da[sl][kb + 1] * static_cast<float>(sum1));
+                if constexpr (P1) {
+                    if (j5 == 0) {
+                        s.part[sl][n] = dot;
+                    } else {
+                        s.part[sl][n] = __fadd_rn(s.part[sl][n], dot);
+                    }
+                } else {
+                    s.part[sl][j5][n] = dot;
+                }
             }
         }
     }

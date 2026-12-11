@@ -1898,10 +1898,10 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
     if (f16m) { // FMS6
         cases = f16_cases(cases);
     }
-    const std::vector<int32_t> lane_set = san  ? std::vector<int32_t>{ 2, 4 } :
-                                          f16m ? std::vector<int32_t>{ 2, 3, 4 } :
-                                          q4p  ? std::vector<int32_t>{ max_lanes } :
-                                                 std::vector<int32_t>{ 2, 3, 4 };
+    const std::vector<int32_t> lane_set = san          ? std::vector<int32_t>{ 2, 4, 8 } :
+                                          f16m || tcm  ? std::vector<int32_t>{ 2, 3, 4, 5, 6, 7, 8 } :
+                                          q4p          ? std::vector<int32_t>{ max_lanes } :
+                                                         std::vector<int32_t>{ 2, 3, 4 };
     // FMS13: every case at R = 2 .. 5 (san: R = 2, the ticket's sanitizer run)
     const std::vector<int32_t> rr_set   = san ? std::vector<int32_t>{ 2 } : std::vector<int32_t>{ 2, 3, 4, 5 };
     int32_t n_fail = 0;

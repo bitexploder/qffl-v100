@@ -50,7 +50,7 @@ constexpr int32_t prompt_piece_grid = 64;  // every cut sits on the 64-row grid 
 // for a layout of chunks of at most chunk_rows rows in halves of at most half_rows (prompt_path::layout); MX6: single
 // omits peer receive buffers and card 1's shared buffers (aliased to card 0 in set_links)
 int64_t prompt_arena_bytes(int32_t chunk_rows = prompt_chunk_rows, int32_t half_rows = prompt_half_rows,
-                           bool single = false, int32_t card = 0);
+                           bool single = false, int32_t card = 0, bool single_resident = false);
 // the replicas' bytes a card: the peer's half of the 96 target HC sublayers' coefficients and of PLE's, and the draft's
 // full enorm and hnorm; single (ME1, both logical cards on one device): the draft's full norms only, the peer's HC
 // and PLE tensors being read where they are resident
@@ -91,14 +91,15 @@ const char *      psite_name(psite s);
 //   hc:     both products on ladder tiles (fn::hc::hct_mix_ladder), or hct_convert then hct_mix
 //   expert: gate/up and down each grouped (fn::experts ep_*_ladder, resident Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down;
 //           IQ formats and the expert service's staged or ring layers keep per-task), or per-task
-//   graph:  each unit (chunk_piece) one CUDA graph, captured once a key and replayed with its kernels' parameters
-//           updated (no stream capture), at most prompt_graph_rows rows, on the two-card path with no expert
-//           service, no host-backed KV tier and no single-device pair; prompt_graphs(false) turns it off (the server's
-//           props switch)
+//   graph:  a 4-layer period (chunk_layers: period_graph) or single unit (chunk_piece: unit_graph) captured once a
+//           key and replayed with its kernels' parameters updated (no stream capture), up to prompt_graph_rows rows,
+//           on the two-card resident path with no expert service, no host-backed KV tier and no single-device pair;
+//           prompt_graphs(false) turns it off (the server's props switch). Multi-unit period graphs fork/join once
+//           at graph entry/exit so ping-pong P2P copies overlap compute across pieces and sublayers.
 // Split K sums in another order, so routes agree within the families' FP64 bounds and section 5's KL line, not
 // bitwise; a route reruns bitwise.
 //   rung:   the smallest of 64, 128, .. 8,192 at least the chunk's rows (the graph cut-over; reported)
-constexpr int32_t prompt_graph_rows = 512;
+constexpr int32_t prompt_graph_rows = prompt_chunk_rows;
 
 // the graph switch (process-wide; default on)
 void prompt_graphs(bool on);
@@ -382,10 +383,12 @@ class prompt_path {
   private:
     struct card_arena;
     struct link;
-    bool carve(card_arena & a, int32_t rc, int32_t rh, bool single, int32_t card, std::string & err);
+    bool carve(card_arena & a, int32_t rc, int32_t rh, bool single, int32_t card, bool single_resident,
+               std::string & err);
     void set_links();
     bool fill_replicas(std::string & err);
     bool      prepare(std::string & err);  // APF1 Part 4: the prepared scales (fill_replicas' replicas read)
+    bool      period_graph(const prompt_chunk & c, int32_t l0, int32_t l1, std::string & err);
     bool      unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j, std::string & err);
     bool      unit_eager(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j, std::string & err);
     // under a unit's capture: a wait on an event recorded before the capture is satisfied by the pre-join (skipped);
@@ -438,6 +441,7 @@ class prompt_path {
     // APF2: the unit graphs, captured once a key (unit_key) and replayed by parameter update (graph_rec.h)
     struct unit_graph_entry;
     std::unordered_map<uint64_t, std::shared_ptr<unit_graph_entry>> ugraphs_;
+    uint64_t                      period_key(const prompt_chunk & c, int32_t l0, int32_t l1) const;
     uint64_t                      unit_key(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j) const;
     int64_t                       graph_nodes_ = 0;
     int32_t *                     skew_host_   = nullptr;  // pinned [RC][10] (test_skew_experts)

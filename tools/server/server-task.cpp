@@ -71,6 +71,7 @@ json task_params::to_json(bool only_metrics) const {
             {"chat_format",               common_chat_format_name(chat_parser_params.format)},
             {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
             {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
+            {"reasoning_budget_tokens",   sampling.reasoning_budget_tokens},
             {"generation_prompt",         chat_parser_params.generation_prompt},
             {"samplers",                  samplers},
             {"timings_per_token",         timings_per_token},
@@ -1669,6 +1670,46 @@ std::string server_task_result_metrics::to_metrics() {
             prometheus << "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\""
                        << i << "\"} " << metrics.n_accepted_per_pos[i] << "\n";
         }
+    }
+
+    // QFFL13 (s7): adaptive depth telemetry (emitted only when adaptive depth actually ran)
+    if (metrics.fnfl_adaptive_d_hist[1] + metrics.fnfl_adaptive_d_hist[2] + metrics.fnfl_adaptive_d_hist[3] +
+        metrics.fnfl_adaptive_d_hist[4] > 0) {
+        prometheus << "# HELP llamacpp:fnfl_adaptive_d_hist FNFL speculative steps run per spec_d actually used\n"
+                   << "# TYPE llamacpp:fnfl_adaptive_d_hist counter\n";
+        for (int d = 1; d <= 4; d++) {
+            prometheus << "llamacpp:fnfl_adaptive_d_hist{d=\"" << d << "\"} "
+                       << metrics.fnfl_adaptive_d_hist[d] << "\n";
+        }
+        prometheus << "# HELP llamacpp:fnfl_adaptive_changes_total FNFL adaptive policy changes "
+                      "(spec_d and cascade gate)\n"
+                   << "# TYPE llamacpp:fnfl_adaptive_changes_total counter\n"
+                   << "llamacpp:fnfl_adaptive_changes_total " << metrics.fnfl_adaptive_changes << "\n";
+    }
+
+    // QFFL13 (s8): host-built n-gram draft chain telemetry (emitted when chain steps or band-gate refusals ran)
+    if (metrics.fnfl_chain_steps > 0 || metrics.fnfl_chain_gated > 0) {
+        prometheus << "# HELP llamacpp:fnfl_chain_steps_total FNFL chain steps (whole draft built from gated "
+                      "ngram lookups, no MTP draft passes)\n"
+                   << "# TYPE llamacpp:fnfl_chain_steps_total counter\n"
+                   << "llamacpp:fnfl_chain_steps_total " << metrics.fnfl_chain_steps << "\n";
+        prometheus << "# HELP llamacpp:fnfl_chain_len_hist FNFL chain steps per chain length (links per step)\n"
+                   << "# TYPE llamacpp:fnfl_chain_len_hist counter\n";
+        for (int len = 1; len <= 4; len++) {
+            prometheus << "llamacpp:fnfl_chain_len_hist{len=\"" << len << "\"} "
+                       << metrics.fnfl_chain_len_hist[len] << "\n";
+        }
+        prometheus << "# HELP llamacpp:fnfl_chain_hits_total FNFL chain links verified and committed\n"
+                   << "# TYPE llamacpp:fnfl_chain_hits_total counter\n"
+                   << "llamacpp:fnfl_chain_hits_total " << metrics.fnfl_chain_hits << "\n";
+        prometheus << "# HELP llamacpp:fnfl_chain_gated_total FNFL chain-eligible steps refused by the band gate "
+                      "(--fnfl-draft-chain-min-gen)\n"
+                   << "# TYPE llamacpp:fnfl_chain_gated_total counter\n"
+                   << "llamacpp:fnfl_chain_gated_total " << metrics.fnfl_chain_gated << "\n";
+        prometheus << "# HELP llamacpp:fnfl_chain_gate_min_gen FNFL band gate value N: chain drafting only after "
+                      "N tokens generated in the completion\n"
+                   << "# TYPE llamacpp:fnfl_chain_gate_min_gen gauge\n"
+                   << "llamacpp:fnfl_chain_gate_min_gen " << metrics.fnfl_chain_gate_min_gen << "\n";
     }
 
     return prometheus.str();

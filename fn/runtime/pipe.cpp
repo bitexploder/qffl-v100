@@ -71,10 +71,27 @@ void core::rebalance() {
         m.erase(std::remove_if(m.begin(), m.end(), [this](int32_t s) { return !wanted(s); }), m.end());
     }
     if (groups_ == 1) {
-        // one group: every writer in A while it is idle
+        // one group: every writer in A while it is idle (up to max_group per single group)
         for (int32_t s : want_) {
-            if (!sent_[0] && !has(members_[0], s) && int32_t(members_[0].size()) < max_writers) {
+            if (!sent_[0] && !has(members_[0], s) && int32_t(members_[0].size()) < max_group) {
                 members_[0].push_back(s);
+            }
+        }
+        return;
+    }
+    if (int32_t(want_.size()) > 2 * max_group) {
+        // >8 concurrent writers (up to 16): rotate waves of up to max_group (4) across the two pipeline slots
+        for (int32_t g = 0; g < 2; ++g) {
+            if (sent_[g]) {
+                continue;
+            }
+            const size_t nw = want_.size();
+            for (size_t tries = 0; tries < nw && int32_t(members_[g].size()) < max_group; ++tries) {
+                const int32_t s = want_[rr_ % nw];
+                rr_             = (rr_ + 1) % nw;
+                if (!has(members_[0], s) && !has(members_[1], s)) {
+                    members_[g].push_back(s);
+                }
             }
         }
         return;
@@ -159,6 +176,9 @@ void core::done(const action & x) {
             break;
         case act::end:
             sent_[x.g] = false;
+            if (groups_ > 1 && int32_t(want_.size()) > 2 * max_group) {
+                members_[x.g].clear();
+            }
             break;
         case act::front_read:
             read_turn_ = false;
@@ -234,7 +254,7 @@ struct fake {
         std::set<int32_t> seen;
         for (int32_t g = 0; g < 2; ++g) {
             if (int32_t(c.group(g).size()) > max_group) {
-                bad = "a group of more than four";
+                bad = "a group of more than max_group";
             }
             for (int32_t m : c.group(g)) {
                 if (!seen.insert(m).second) {

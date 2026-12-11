@@ -140,6 +140,13 @@ class model {
     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
     // reserve_state
     bool kv_q8 = false;
+    // QFFL-KVM1: active state diet & format flags recorded by reserve_state
+    bool draft_sparse = false;
+    bool draft_kv_q8 = false;
+    bool idx_f16 = false;
+    int32_t kv_scale_stride = kv_q8_scale_stride;
+    int32_t draft_scale_stride = 0;
+    int32_t prompt_chunk_rows = prefill_stage_rows;
     // TTTS1: the layers and extras this box holds (fn/model/state.h window; the loader's load_params::win), and the
     // cells a slot of the reservation (reserve_state's state_params::n_cells)
     window  win;

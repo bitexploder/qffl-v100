@@ -405,7 +405,8 @@ int run_encoder(const std::string &              mmproj,
                 int32_t                          device,
                 int32_t                          threads,
                 bool                             fp64) {
-    (void) fp64;
+    static const bool self_fp64 = std::getenv("FNFL_VISION_FP64") != nullptr;
+    fp64 = fp64 || self_fp64;
     host_weights w;
     std::string  err;
     range_report rr;

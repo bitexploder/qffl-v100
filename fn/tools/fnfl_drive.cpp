@@ -225,6 +225,7 @@
 #include "fn/runtime/split_stage_test.h"
 #include "fn/runtime/stage.h"
 #include "fn/runtime/stage_cmds.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/runtime/state_test.h"
 #include "fn/runtime/target_cmds.h"
 #include "fn/runtime/vis_kl.h"
@@ -411,6 +412,82 @@ static int kv_format_test() {
                    cfgs[k].name, ok ? out.line.c_str() : ("refused: " + err).c_str(), pass ? "PASS" : "FAIL");
         }
     }
+    // QFFL-1C: --fnfl-single-resident N defaults to q8, accepts bf16/q8, refuses q4 and cached/kv-host mixes
+    const struct {
+        const char * val;
+        int32_t sc;
+        bool ct, kh, ok, q8;
+        const char * frag;
+    } res_cases[] = {
+        {"", -1, false, false, true, true, "q8 (default)"},
+        {"q8", -1, false, false, true, true, "q8"},
+        {"bf16", -1, false, false, true, false, "bf16"},
+        {"q4", -1, false, false, false, false, "is bf16 or q8"},
+        {"", 0, false, false, false, false, "cannot be combined"},
+        {"q8", -1, true, false, false, false, "cannot be combined"},
+        {"", -1, false, true, false, false, "cannot be combined"},
+    };
+    for (const auto & rc : res_cases) {
+        fnfl_config c;
+        c.kv_format = rc.val;
+        c.single_resident = 0;
+        c.single_card = rc.sc;
+        c.cached_tp = rc.ct;
+        c.kv_host = rc.kh;
+        fnfl_kv_choice out;
+        std::string err;
+        const bool ok = fnfl_kv_format(c, out, err);
+        const bool pass = ok == rc.ok && (ok ? out.q8 == rc.q8 && out.line == rc.frag
+                                             : err.find(rc.frag) != std::string::npos && !out.q8);
+        ++n;
+        bad += pass ? 0 : 1;
+        printf("kv-format-test: --fnfl-kv-format %-4s --fnfl-single-resident 0%s -> %s: %s\n",
+               rc.val[0] ? rc.val : "(none)", (rc.sc >= 0 || rc.ct || rc.kh) ? " +conflict" : "",
+               ok ? out.line.c_str() : ("refused: " + err).c_str(), pass ? "PASS" : "FAIL");
+    }
+    // QFFL-KVM1: --fnfl-draft-kv-format, --fnfl-index-format, --fnfl-prompt-chunk
+    const struct {
+        const char * kv;
+        const char * dkv;
+        const char * idx;
+        int32_t      chunk;
+        int32_t      sc;
+        bool         ct, kh, ok, dq8, f16;
+        const char * frag;
+    } kvm_cases[] = {
+        {"", "", "", 8192, -1, false, false, true, true, false, "q8 (auto)"},
+        {"bf16", "auto", "f32", 4096, -1, false, false, true, false, false, "f16 (auto)"},
+        {"bf16", "q8", "f16", 2048, -1, false, false, true, true, true, "q8"},
+        {"q8", "f16", "f16", 4096, -1, false, false, true, false, true, "f16"},
+        {"", "q4", "", 8192, -1, false, false, false, false, false, "is auto, f16 or q8"},
+        {"", "", "bf16", 8192, -1, false, false, false, false, false, "is f32 or f16"},
+        {"", "", "", 1024, -1, false, false, false, false, false, "is 2048, 4096 or 8192"},
+        {"bf16", "q8", "", 8192, 0, false, false, false, false, false, "not supported with --fnfl-single-card"},
+        {"bf16", "q8", "", 8192, -1, true, false, false, false, false, "not supported with --fnfl-cached-tp"},
+        {"bf16", "q8", "", 8192, -1, false, true, false, false, false, "not supported with --fnfl-kv-host"},
+    };
+    for (const auto & kc : kvm_cases) {
+        fnfl_config c;
+        c.kv_format       = kc.kv;
+        c.draft_kv_format = kc.dkv;
+        c.index_format    = kc.idx;
+        c.prompt_chunk    = kc.chunk;
+        c.single_card     = kc.sc;
+        c.cached_tp       = kc.ct;
+        c.kv_host         = kc.kh;
+        fnfl_kv_choice out;
+        std::string    err;
+        const bool ok   = fnfl_kv_format(c, out, err);
+        const bool pass = ok == kc.ok && (ok ? out.draft_q8 == kc.dq8 && out.idx_f16 == kc.f16 &&
+                                                   out.prompt_chunk == kc.chunk && out.draft_line == kc.frag
+                                             : err.find(kc.frag) != std::string::npos);
+        ++n;
+        bad += pass ? 0 : 1;
+        printf("kv-format-test: kvm1 kv=%-4s dkv=%-4s idx=%-4s chunk=%d -> %s: %s\n", kc.kv[0] ? kc.kv : "-",
+               kc.dkv[0] ? kc.dkv : "-", kc.idx[0] ? kc.idx : "-", kc.chunk,
+               ok ? (out.draft_line + "/" + out.index_line).c_str() : ("refused: " + err).c_str(),
+               pass ? "PASS" : "FAIL");
+    }
     printf("kv-format-test: %s (%d of %d combinations as the table)\n", bad == 0 ? "PASS" : "FAIL", n - bad, n);
     return bad == 0 ? 0 : 1;
 }
@@ -490,6 +567,22 @@ static int settings_test() {
     const bool exec_ok = fnfl_settings(c0, v0, t0, e0) && v0.executor == "eager";
     printf("settings test: the executor without the cache (--fnfl-expert-executor eager): %s\n",
            exec_ok ? "accepted, eager" : "FAIL");
+    // QFFL-1C: --fnfl-single-resident 0 accepts executor settings and refuses cache / K/V tier settings
+    bool res_ok = true;
+    {
+        fnfl_config cr;
+        cr.single_resident = 0;
+        cr.settings.emplace_back("--fnfl-expert-executor", "eager");
+        fn::settings::values vr;
+        std::string er, tr;
+        res_ok = fnfl_settings(cr, vr, tr, er) && vr.executor == "eager";
+        cr.settings.emplace_back("--fnfl-expert-short-read", "64");
+        res_ok = res_ok && !fnfl_settings(cr, vr, tr, er);
+        cr.settings.back() = {"--fnfl-kv-window", "32768"};
+        res_ok = res_ok && !fnfl_settings(cr, vr, tr, er);
+        printf("settings test: --fnfl-single-resident 0 (executor ok, cache/kv refused): %s\n",
+               res_ok ? "PASS" : "FAIL");
+    }
     fnfl_config ca;
     ca.single_card = 0;
     ca.kv_host = true;
@@ -501,7 +594,7 @@ static int settings_test() {
     const bool all_ok = fnfl_settings(ca, va, ta, ea);
     printf("settings test: a server start with every setting given (--fnfl-single-card 0 --fnfl-kv-host):\n%s",
            all_ok ? ta.c_str() : (ea + "\n").c_str());
-    const bool pass = n_bad == 0 && n_ref == int32_t(sizeof(rs) / sizeof(rs[0])) && exec_ok && all_ok;
+    const bool pass = n_bad == 0 && n_ref == int32_t(sizeof(rs) / sizeof(rs[0])) && exec_ok && res_ok && all_ok;
     printf("settings test (driver/server parity, scope and range refusals, read-back): %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
@@ -603,6 +696,10 @@ int main(int argc, char ** argv) {
     // the target KV's format for the target commands, qa2-test, qsp-test and state-test mu1 (bf16 unless given).
     // TTTS1: also before the command (the pinned loads' form, fnfl-drive --kv-format q8 spec ...)
     bool kv_q8 = false;
+    bool kv_format_given = false;
+    std::string draft_kv_format;
+    std::string index_format;
+    int32_t     prompt_chunk = 8192;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--kv-format") == 0 || strcmp(argv[i], "--fnfl-kv-format") == 0) {
             if (i + 1 >= argc || (strcmp(argv[i + 1], "bf16") != 0 && strcmp(argv[i + 1], "q8") != 0)) {
@@ -610,6 +707,64 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             kv_q8 = strcmp(argv[i + 1], "q8") == 0;
+            kv_format_given = true;
+            for (int j = i; j + 2 <= argc; ++j) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
+            --i;
+        } else if (strcmp(argv[i], "--draft-kv-format") == 0 || strcmp(argv[i], "--fnfl-draft-kv-format") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[i + 1], "auto") != 0 && strcmp(argv[i + 1], "f16") != 0 &&
+                                  strcmp(argv[i + 1], "q8") != 0)) {
+                fprintf(stderr, "%s: --draft-kv-format is auto, f16 or q8\n", argv[0]);
+                return 2;
+            }
+            draft_kv_format = argv[i + 1];
+            for (int j = i; j + 2 <= argc; ++j) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
+            --i;
+        } else if (strcmp(argv[i], "--index-format") == 0 || strcmp(argv[i], "--fnfl-index-format") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[i + 1], "f32") != 0 && strcmp(argv[i + 1], "f16") != 0)) {
+                fprintf(stderr, "%s: --index-format is f32 or f16\n", argv[0]);
+                return 2;
+            }
+            index_format = argv[i + 1];
+            for (int j = i; j + 2 <= argc; ++j) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
+            --i;
+        } else if (strcmp(argv[i], "--prompt-chunk") == 0 || strcmp(argv[i], "--fnfl-prompt-chunk") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: --prompt-chunk is 2048, 4096 or 8192\n", argv[0]);
+                return 2;
+            }
+            prompt_chunk = atoi(argv[i + 1]);
+            if (prompt_chunk != 2048 && prompt_chunk != 4096 && prompt_chunk != 8192) {
+                fprintf(stderr, "%s: --prompt-chunk is 2048, 4096 or 8192\n", argv[0]);
+                return 2;
+            }
+            for (int j = i; j + 2 <= argc; ++j) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
+            --i;
+        }
+    }
+    int64_t single_resident = -1;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--single-resident") == 0 || strcmp(argv[i], "--fnfl-single-resident") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: %s needs a value\n", argv[0], argv[i]);
+                return 2;
+            }
+            single_resident = strtoll(argv[i + 1], nullptr, 10);
+            if (single_resident < 0) {
+                fprintf(stderr, "%s: --single-resident is a device index\n", argv[0]);
+                return 2;
+            }
             for (int j = i; j + 2 <= argc; ++j) {
                 argv[j] = argv[j + 2];
             }
@@ -695,6 +850,15 @@ int main(int argc, char ** argv) {
     // ME1: the expert cache's streams wait on flags its service thread writes, and a kernel's first load under CUDA's
     // lazy loading waits for the device, so the cache needs every module loaded at the context's creation (before any
     // CUDA call here; the cache refuses a lazy context)
+    if (single_resident >= 0 && (me1[0] >= 0 || me1[4] != 0 || me1[5] != 0)) {
+        fprintf(stderr,
+                "%s: --single-resident cannot be combined with --single-card, --cached-tp or --kv-host\n",
+                argv[0]);
+        return 2;
+    }
+    if (single_resident >= 0 && !kv_format_given) {
+        kv_q8 = true;
+    }
     if (me1[0] >= 0 || me1[4] != 0) {
         setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     }
@@ -705,8 +869,21 @@ int main(int argc, char ** argv) {
                 argv[0]);
         return 2;
     }
+    if (draft_kv_format == "q8" && (me1[0] >= 0 || me1[4] != 0 || me1[5] != 0)) {
+        fprintf(stderr, "%s: --draft-kv-format q8 is not supported with --single-card, --cached-tp or --kv-host\n",
+                argv[0]);
+        return 2;
+    }
+    const auto apply_kvm = [&](fnfl_target_args & a) {
+        a.kv_q8           = kv_q8;
+        a.draft_kv_format = draft_kv_format;
+        a.index_format    = index_format;
+        a.prompt_chunk    = prompt_chunk;
+    };
     const auto me1_args = [&](fnfl_target_args & a) {
+        apply_kvm(a);
         a.single_card = int32_t(me1[0]);
+        a.single_resident = int32_t(single_resident);
         a.ex_pool_mib = me1[1];
         a.ex_reserve_mib = me1[2];
         a.ex_cpu = int32_t(me1[3]);
@@ -824,7 +1001,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
-        return fnfl_qsa_test(device, depths, rows, argc >= 6 ? argv[5] : "");
+        return fnfl_qsa_test(device, depths, rows, argc >= 6 ? argv[5] : "", index_format == "f16");
     }
 #ifdef FNFL_DRIVE_BENCH
     if (argc >= 2 && strcmp(argv[1], "qa-bench") == 0) {
@@ -869,6 +1046,12 @@ int main(int argc, char ** argv) {
     // ME3: the settings table (fn/cache_settings.h), both entry points' spellings, defaults, units and ranges
     if (argc >= 2 && strcmp(argv[1], "kv-format-test") == 0) {
         return kv_format_test();
+    }
+    if (argc >= 2 && strcmp(argv[1], "state-blob-test") == 0) {
+        std::string report;
+        const bool  ok = fn::runtime::ctx_blob_self_test(report);
+        fputs(report.c_str(), stdout);
+        return ok ? 0 : 1;
     }
     if (argc >= 3 && strcmp(argv[1], "settings") == 0 && strcmp(argv[2], "test") == 0) {
         return settings_test();
@@ -1161,7 +1344,7 @@ int main(int argc, char ** argv) {
                 bad = true;
             }
         }
-        if (bad || a.k < 2 || a.k > 47 || a.slots < 1 || a.slots > 8) {
+        if (bad || a.k < 2 || a.k > 47 || a.slots < 1 || a.slots > 16) {
             fprintf(stderr,
                     "usage: fnfl-drive split-plan [--model GGUF] [--draft GGUF] [--k K] [--slots N] "
                     "[--slot-cells C] [--pool-cells P] [--cal MODEL DRAFT K SLOTS SLOT_CELLS POOL_CELLS] "
@@ -1290,7 +1473,7 @@ int main(int argc, char ** argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "model-test") == 0) {
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         // KV8 (load 4, with --kv-format q8): --spec-ids IDS runs spec's checks on the same load after the q8 passes,
         // with --draft-attention, --draft-subset and --decode-s S as spec's
         std::vector<std::string> rest, pos;
@@ -1332,7 +1515,7 @@ int main(int argc, char ** argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "model-bench") == 0) {
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         if (argc < 4 || argc == 6 || argc > 8 || (argc >= 7 && strcmp(argv[4], "nsys") != 0) ||
             (argc == 8 && strcmp(argv[7], "real") != 0)) {
@@ -1360,6 +1543,13 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && strcmp(argv[1], "state-test") == 0) {
         return fnfl_state_test(argc, argv, kv_q8);
     }
+    if (argc >= 2 && strcmp(argv[1], "resident-1c-test") == 0) {
+        const int32_t d0 = argc >= 3 ? atoi(argv[2]) : 0;
+        const int32_t d1 = argc >= 4 ? atoi(argv[3]) : 1;
+        const std::string mp = argc >= 5 ? argv[4] : fx_model;
+        const std::string dp = argc >= 6 ? argv[5] : fx_draft;
+        return fnfl_resident_1c_test(d0, d1, mp, dp);
+    }
     if (argc >= 2 && strcmp(argv[1], "rollback-test") == 0) {
         if (argc < 4) {
             fprintf(stderr,
@@ -1369,7 +1559,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         a.ids = argv[2];
         a.out_dir = argv[3];
@@ -1440,7 +1630,7 @@ int main(int argc, char ** argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "prefill-test") == 0) {
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         std::vector<std::string> rest, pos;
         if (!draft_flags(argc, argv, 2, a, rest)) {
@@ -1507,7 +1697,7 @@ int main(int argc, char ** argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "model-dry") == 0) {
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         std::vector<std::string> rest, pos;
         bool bad = !draft_flags(argc, argv, 2, a, rest);
@@ -1540,7 +1730,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && (strcmp(argv[1], "draft-test") == 0 || strcmp(argv[1], "draft-bench") == 0)) {
         const bool test = strcmp(argv[1], "draft-test") == 0;
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         std::vector<std::string> rest;
         if (!draft_flags(argc, argv, 2, a, rest) || rest.size() != (test ? 3u : 2u)) {
@@ -1559,7 +1749,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && strcmp(argv[1], "stage") == 0) {
         // TTTS1: the follower (the back stage) of a split
         fnfl_target_args a;
-        a.kv_q8     = kv_q8;
+        apply_kvm(a);
         a.ple_table = ple_table;
         apply_split(a, so, 2);
         std::vector<std::string> rest;
@@ -1592,10 +1782,10 @@ int main(int argc, char ** argv) {
                 bad = true;
             }
         }
-        if (bad || a.n_slots < 1 || a.n_slots > 8 || a.spec_d < 1 || a.spec_d > 4) {
+        if (bad || a.n_slots < 1 || a.n_slots > 16 || a.spec_d < 1 || a.spec_d > 4) {
             fprintf(stderr,
                     "usage: fnfl-drive stage --split-layer K --draft-attention sparse [--dry] [--model GGUF] [--slots "
-                    "N (1 .. 8)] "
+                    "N (1 .. 16)] "
                     "[--cells N] [--pool-cells N] [--spec-d D] [--eog IDS] [--record-hash] [--split-addr IP] "
                     "[--split-port P] [--split-commit HEX] [--split-digest HEX] [--kv-format q8]\n");
             return 2;
@@ -1604,7 +1794,7 @@ int main(int argc, char ** argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "spec") == 0) {
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         apply_split(a, so, so.leader ? 1 : 0);
         std::vector<std::string> rest, pos;
@@ -1807,7 +1997,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
         fnfl_target_args a;
-        a.kv_q8 = kv_q8; // KV8
+        apply_kvm(a);
         a.ple_table = ple_table;
         a.ids = argv[2];
         a.out_dir = argv[3];
@@ -1974,7 +2164,7 @@ int main(int argc, char ** argv) {
         "gdnj-test|"
         "hc2-bench|load-plan|"
         "load-check|xchg2-test|px1-link|layer-test|layer-bench|xp1-test|xp1-bench|dp-test|dpj-test|dp-bench|pd-test|"
-        "hcp-test|gdp-test|qsp-test|pe-test|dcp-test|ple-test|ple-pin-test|ple-bench|state-test|"
+        "hcp-test|gdp-test|qsp-test|pe-test|dcp-test|ple-test|ple-pin-test|ple-bench|state-test|resident-1c-test|"
         "prefill-test|rollback-test|spec|draft-kernel-test|draft-kernel-bench|draft-test|draft-bench|sampler-ref|"
         "samp-test|samp-bench|v-test|v-bench [DEVICE] ...\n",
         argv[0]);

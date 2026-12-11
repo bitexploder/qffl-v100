@@ -45,8 +45,11 @@ struct draft_card {
     bool                head_q8     = false;     // TTTS2: its rows Q8_0 (UD-Q4_K_XL's output.weight)
     bool                head_q6     = false;     // Q4-35B: its rows Q6_K
     const int32_t * head_ids = nullptr; // their global IDs
-    uint16_t * k_cache = nullptr;       // F16 [max_cells][256] (layer 48's KV head of this card)
+    uint16_t * k_cache = nullptr;       // F16 [max_cells][256] or Q8 int8 codes [max_cells][256]
     uint16_t * v_cache = nullptr;
+    uint16_t * k_scale = nullptr;       // QFFL-KVM1 K4: FP16 scales when draft_kv_q8, else null
+    uint16_t * v_scale = nullptr;
+    int32_t scale_stride = 64;
     int32_t max_cells = 0;
     float * carry_prev = nullptr; // [4][1280] the retained carry: the target's row before the round's first
     float * h_nextn = nullptr;    // [4][1280] the draft's hidden output (the head mixer's streams)
@@ -72,10 +75,13 @@ struct draft_card {
     // form); the catch-up adds the index key to its k/v product and writes the keys and pools the summaries
     // (fn::qsa::summary_update's round form). false: DR1's dense form; the index is neither read nor written.
     bool sparse = false;
-    draft_index_weights iw;        // card 0: the GGUF regions; card 1: the "draft index (SP2)" copies
-    uint16_t * idx_keys = nullptr; // BF16 [max_cells][128]
-    float * idx_summ = nullptr;    // tiled F32 summaries
-    int32_t * sel_depth = nullptr; // device: n_before - 1, step 0's select depth
+    draft_index_weights iw;        // card 0: the GGUF regions; card 1: "draft index weights (SP2)" or alias on single
+    uint16_t * idx_keys = nullptr; // BF16 [16][128] ring (K1) or [max_cells][128] (ME6)
+    uint32_t idx_ring_mask = 0;    // QFFL-KVM1 K1: 15u for ring, 0 for ME6
+    float * idx_summ = nullptr;    // tiled F32 or FP16 summaries
+    bool idx_f16 = false;          // QFFL-KVM1 K5: tiled FP16 summaries
+    bool idx_skip_update = false;  // QFFL-KVM1 K2: true on single card 1 (aliases card 0's ring & summaries)
+    int32_t * sel_depth = nullptr; // device: n_before - 1, step 0's select depth (in "draft round (DR1)")
 };
 
 // Resolves the draft weights (pack_draft must have run), the buffers and the KV cache of card p.c.card; zeroes the

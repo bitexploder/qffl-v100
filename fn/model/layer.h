@@ -26,6 +26,7 @@
 #include "fn/kernels/dense/dense.h"
 #include "fn/kernels/dense/dense_steps.h"
 #include "fn/kernels/experts/experts.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/model/model.h"
 #include "fn/xchg/xchg.h"
 
@@ -172,8 +173,11 @@ struct layer_state {
     // [c * kv_q8_scale_stride + g] (the part's base + 4 x the layer's QSA ordinal; fn/kernels/qsa/kv_q8.cuh)
     uint16_t * k_scale = nullptr;
     uint16_t * v_scale = nullptr;
-    uint16_t * idx_keys = nullptr;   // [cells][128] BF16 (index owner)
-    float * idx_summaries = nullptr; // tiled F32 (index owner)
+    int32_t scale_stride = 64;       // QFFL-KVM1 K3: FP16 scales per cell (40/44 single-slot, 64 pooled)
+    uint16_t * idx_keys = nullptr;   // BF16 [16][128] ring (K1) or [cells][128] (ME6) (index owner)
+    uint32_t idx_ring_mask = 0;      // QFFL-KVM1 K1: 15u for ring, 0 for ME6 full history
+    float * idx_summaries = nullptr; // tiled F32 or FP16 (index owner)
+    bool idx_f16 = false;            // QFFL-KVM1 K5: tiled FP16 summaries
     int32_t n_cells = 0;
     int32_t kv_attn = -1; // a QSA layer's attention index (layer / 4: kv_tier.h); -1 on a GDN layer
 };
@@ -474,6 +478,7 @@ struct card_ctx {
     // DP2's work and grid table, gdn_core's and attend's workspaces
     ex_bufs ex;
     uint8_t * qsa_ws = nullptr;
+    int32_t qsa_ws_cells = fn::qsa::default_ws_cells;
     uint8_t * qsa_io = nullptr;
     const uint8_t * grids = nullptr;
     void * dense_work = nullptr;
@@ -681,9 +686,9 @@ uint8_t * joint_group_meta(void * base);
 // gdn_core each run in one launch: lane after lane, the QSA select scratch (fn::qsa::workspace_bytes), attend's
 // (fn::qsa::attn::workspace_bytes) and gdn_core's (fn::gdn::workspace_bytes). Zeroed once; every complete launch
 // leaves its counters as it found them, and the joint frame zeroes the region again after an error.
-size_t joint_kernel_ws_bytes();
+size_t joint_kernel_ws_bytes(int32_t n_cells = fn::qsa::default_ws_cells);
 // lane u's workspaces in that region (base), into c.qsa_ws, c.attn_ws and c.gdn_ws
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c);
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t n_cells = fn::qsa::default_ws_cells);
 step_status layer_joint_step(joint_lanes & j, const layer_weights & w, const layer_state * const st[],
                              const layer_input in[], use_counters & u, std::string & err);
 // Both cards' joint lanes (j[0] on card 0, j[1] on card 1, the same lanes) in layer_pair_step's phases, sends before

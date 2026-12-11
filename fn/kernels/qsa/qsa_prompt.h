@@ -53,21 +53,27 @@ constexpr int64_t prompt_body_words = prompt_slabs * prompt_slab_words;
 constexpr int64_t prompt_sel_bytes  = prompt_body_words * 4 + int64_t(prompt_slabs) * (prompt_slab + 1) * 4;
 
 struct prompt_ws {
-    uint32_t * keys  = nullptr;  // [128][max_blocks]
-    uint32_t * best1 = nullptr;  // [128][max_tiles]
+    uint32_t * keys  = nullptr;  // [sub_slab][ws_blocks]
+    uint32_t * best1 = nullptr;  // [sub_slab][ws_tiles]
     uint32_t * best2 = nullptr;
     uint16_t * lanes = nullptr;
     uint16_t * q16 = nullptr;    // [128][4][128] the slab's prepared queries, FP16, each scaled by a power of two
     float * qs = nullptr;        // [128][4] the scales' inverses (PB3: the tensor scorer's operands)
-    int32_t *  depth = nullptr;  // [prompt_slabs] the slabs' first positions (select reads its depth on the device)
+    int32_t *  depth = nullptr;  // [prompt_max_rows / 32] each sub-slab's first position
     uint32_t * stats = nullptr;  // [128][n_stats]
     uint32_t * error = nullptr;  // select's self-check word
+    int32_t    ws_blocks = 0;
+    int32_t    ws_tiles  = 0;
+    int32_t    sub_slab  = prompt_slab;
 };
 
 size_t    prompt_ws_bytes(int32_t max_cells);
 prompt_ws prompt_carve(void * base, int32_t max_cells);
 
 bool qsp_keys(int32_t rows, int32_t pos0, const float * ik, uint16_t * keys, int32_t max_cells, void * stream);
+// QFFL-KVM1 K1: write only the 0..3 incomplete trailing block cells [max(pos0, ((pos0+rows)/4)*4), pos0+rows) into
+// ring[c & ring_mask]. Call strictly after summary_update; skips launch when tail_n == 0.
+bool qsp_tail_keys(int32_t rows, int32_t pos0, const float * ik, uint16_t * ring, uint32_t ring_mask, void * stream);
 
 struct qsp_index_args {
     const float * summaries = nullptr;
@@ -82,6 +88,7 @@ struct qsp_index_args {
     prompt_ws     ws;
     uint32_t *    body    = nullptr;  // the half's bodies (layout above)
     int32_t *     offsets = nullptr;  // [prompt_slabs][129]
+    bool          f16_summaries = false;  // QFFL-KVM1 K5: tiled FP16 summaries
 };
 
 // score and select every slab of the half
@@ -96,6 +103,7 @@ struct qsp_kv_args {
     uint16_t *    v_cache = nullptr;
     uint16_t * k_scale = nullptr; // KV8: both set, the caches are q8 (int8 codes) and these the layer's scales
     uint16_t * v_scale = nullptr;
+    int32_t    scale_stride = 64; // QFFL-KVM1 K3: FP16 scales per cell (40/44 single-slot, 64 pooled)
     // MUP1 piece 5: row t's rotary position: planes (device [rows][4], VIS1's supplied rows; fn/kernels/qsa/imrope.cuh)
     // when set, else every plane pos0 + rope_off + t (text: the slot's offset, 0 today); its cell stays pos0 + t
     int32_t         rope_off = 0;
@@ -113,6 +121,7 @@ struct qsp_attend_args {
     const uint16_t * v_cache = nullptr;
     const uint16_t * k_scale = nullptr; // KV8: both set, the caches are q8
     const uint16_t * v_scale = nullptr;
+    int32_t          scale_stride = 64; // QFFL-KVM1 K3: FP16 scales per cell (40/44 single-slot, 64 pooled)
     int32_t          rows = 0, pos0 = 0, max_cells = 0;
     float *          out   = nullptr;  // optional F32 [rows][3072]
     uint16_t *       out16 = nullptr;  // FP16 [rows][3072]

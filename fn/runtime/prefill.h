@@ -42,6 +42,7 @@
 
 #include "fn/model/model.h"
 #include "fn/model/prompt.h"
+#include "fn/runtime/host_budget.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prompt_plan.h"
 #include "fn/runtime/target.h"
@@ -52,9 +53,11 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fn::runtime {
@@ -68,30 +71,44 @@ uint64_t pf_helper_affinity(const std::vector<int32_t> & cpus, bool apply);
 // FNV-1a over tokens [0, n): a checkpoint's token prefix
 uint64_t token_key(const int32_t * tok, int64_t n);
 
+// QFFL11b: compact pageable host checkpoint blob (shared/deduplicated across slots by (pos, key, win_sig);
+// stores only live ME11 GDN step records so bulk 8K checkpoints with gdn_steps == 0 skip dead record bytes).
+struct checkpoint_blob {
+    int64_t                                pos       = -1;
+    uint64_t                               key       = 0;
+    uint64_t                               win_sig   = 0;
+    int32_t                                gdn_steps = 0;
+    int64_t                                index_pos = -1;  // QFFL-KVM1: tail-key position (or pos)
+    std::array<std::vector<uint8_t>, 2>    data;
+
+    int64_t bytes() const { return static_cast<int64_t>(data[0].size() + data[1].size()); }
+};
+
+// Compact per-card checkpoint byte size for gdn_layers GDN layers, ple/head presence, gdn_steps (0..5) ME11 records,
+// and ring_layers QSA/draft index key rings (768 B/layer tail keys, QFFL-KVM1).
+int64_t checkpoint_compact_bytes(int32_t gdn_layers, bool ple, bool head, int32_t gdn_steps, int32_t ring_layers = 0);
+
 struct pf_checkpoint {
-    int64_t pos = -1;  // -1: empty
-    uint64_t key = 0;  // token_key of the prefix
-    uint64_t age = 0;  // write order (the owner's)
-    int32_t owner = 0; // the engine slot whose state it holds (a checkpoint restores its owner only)
+    int64_t                                pos   = -1;  // -1: empty
+    uint64_t                               key   = 0;   // token_key of the prefix
+    uint64_t                               age   = 0;   // write order (the owner's)
+    int32_t                                owner = 0;   // the engine slot whose state it holds
+    std::shared_ptr<const checkpoint_blob> blob;        // QFFL11b: pageable pooled state (null in metadata-only tests)
 };
 
 // the checkpoint bookkeeping, host only. BG3: one book a slot (an owner), each of `per_owner` entries, so a slot's
 // book changes only by its own writes, restores and drops: no slot's writes evict another's, and the split's two
 // stages, which make the same writes for the same read, keep the same books whatever the order of the other slots'
-// work on each box. An entry is identified by its index (owner * per_owner + k), the storage it is written into.
+// work on each box. An entry is identified by its index (owner * per_owner + k).
 // The keep rule: every multiple of 8,192 the owner holds, and its newest prompt-end checkpoint (one off the
 // multiples: a new one replaces it). per_owner covers a slot's context (model::prefill_checkpoints_per_slot); with
 // every entry used, a write replaces the owner's oldest.
 class checkpoint_book {
   public:
     explicit checkpoint_book(int32_t owners = 1, int32_t per_owner = 8);
-    // the entry a checkpoint at pos is written into: the owner's one already at pos; for a position off the multiples
-    // of 8,192, the owner's prompt-end entry; else an empty entry of the owner's, else the owner's oldest written;
-    // -1: no such owner
     int32_t slot_for(int64_t pos, int32_t owner = 0) const;
-    // the entry is written (its owner is its index's)
-    void record(int32_t slot, int64_t pos, uint64_t key, int32_t owner = 0);
-    // the owner's latest checkpoint at or before n, -1 when none
+    void record(int32_t slot, int64_t pos, uint64_t key, int32_t owner = 0,
+                std::shared_ptr<const checkpoint_blob> blob = {});
     int32_t latest(int64_t n, int32_t owner = 0) const;
     void drop(int32_t slot);
     void drop_after(int64_t n, int32_t owner = 0); // every one of the owner's checkpoints past n
@@ -110,6 +127,33 @@ class checkpoint_book {
     int32_t owners_ = 1, per_ = 8;
     std::vector<pf_checkpoint> e_;
     uint64_t next_age_ = 1;
+};
+
+// QFFL11b: content-addressed (pos, key, win_sig) pageable checkpoint pool with PLE-protecting RAM eviction.
+// Entries are tracked via weak_ptr so dropping/replacing all owning book entries immediately frees pageable RAM.
+class checkpoint_pool {
+  public:
+    using pool_key = std::tuple<int64_t, uint64_t, uint64_t>;
+
+    std::shared_ptr<const checkpoint_blob> find(int64_t pos, uint64_t key, uint64_t win_sig);
+    void register_blob(const std::shared_ptr<const checkpoint_blob> & blob);
+    void clear() { index_.clear(); }
+
+    // Total unique live pageable bytes currently referenced by book.
+    static int64_t live_bytes(const checkpoint_book & book);
+
+    // Ensure host_ram_budget has room for need_bytes (evicting oldest intermediate 8K blobs first, then oldest
+    // prompt-end blobs, never evicting protect_owner's entry at protect_pos). Returns true when room is available.
+    // simulated_freed: optional output for deterministic unit tests (accumulates freed bytes).
+    bool evict_for(checkpoint_book &       book,
+                   const host_ram_budget & budget,
+                   int64_t                 need_bytes,
+                   int32_t                 protect_owner,
+                   int64_t                 protect_pos,
+                   int64_t *               freed_bytes = nullptr);
+
+  private:
+    std::map<pool_key, std::weak_ptr<const checkpoint_blob>> index_;
 };
 
 // the owner's latest checkpoint at or before min(n_reuse, |all| - 1) whose token prefix is all's (mismatches
@@ -314,7 +358,10 @@ class prefiller {
     bool run(target & t, pf_run_stats * st, std::string & err, const prefill_progress & progress = {});
     // every checkpoint forgotten (a failure left the slot's state unknown); MU1: the slot's (owner's) on a multi-slot
     // engine
-    void drop_all() { book_.clear(); }
+    void drop_all() {
+        book_.clear();
+        ck_pool_.clear();
+    }
     void drop_owner(int32_t owner) { book_.clear_owner(owner); }
 
     // ---- MU1: the multi-slot engine's resumable reads ----
@@ -436,6 +483,14 @@ class prefiller {
 
     model::prompt_path *    prompt() { return pp_.get(); }
     const checkpoint_book & book() const { return book_; }
+    const host_ram_budget & host_budget() const { return host_budget_; }
+
+    // QFFL12 (s1, fixed): compact, pooled-VMM-safe engine state dump & adopt
+    int64_t state_bytes(target & t, std::string & err);
+    bool    state_dump(target & t, uint8_t * dst, int64_t bytes, std::string & err);
+    bool    state_adopt(target & t, const uint8_t * blob, int64_t bytes, const std::vector<int32_t> & tokens,
+                        int64_t & n_adopted, std::string & err,
+                        const std::function<bool(int64_t, std::string &)> & ensure_fn = {});
 
     // TEST ONLY (prefill-test): a checkpoint of the slot's state at N now (synchronous)
     bool checkpoint_now(target & t, std::string & err);
@@ -461,8 +516,8 @@ class prefiller {
     bool chunk_window(target & t, model::prompt_path & pp, model::prompt_chunk & c, std::string & err);
     // ME3: the loan's spans for a plan: its staging slots' rows (both cards) and the arena's layout (both cards)
     void loan_spans(const std::vector<pf_chunk> & plan, std::vector<model::byte_span> & out) const;
-    bool save(target & t, int32_t slot, std::string & err);
-    bool load(target & t, int32_t slot, std::string & err);
+    bool save(target & t, int32_t slot, int64_t pos, uint64_t key, bool & saved, std::string & err);
+    bool load(target & t, int32_t slot, int32_t & gdn_steps, std::string & err);
     bool upload(int32_t s, int32_t rows, std::string & err);
     void start_gather(const ple_params & p, int32_t s, const pf_chunk & c, const std::vector<int32_t> * tok = nullptr);
     void join();
@@ -503,10 +558,22 @@ class prefiller {
 
     model::model * m_ = nullptr;
     checkpoint_book book_;
-    // BG3: [entry][card] in the reserved class (pinned host memory), an entry a book index
-    std::vector<std::array<uint8_t *, 2>> ck_;
-    int64_t ck_bytes_ = 0;                     // one checkpoint on one card (model::checkpoint_bytes)
-    std::vector<int32_t> ck_gdn_steps_;        // ME11: each checkpoint's live GDN records (the selector's k)
+    checkpoint_pool ck_pool_;
+    host_ram_budget host_budget_;
+    // QFFL11b: ONE shared pinned DMA bounce buffer per card (ck_bytes_ each, ~66.7 MiB total) instead of eager
+    // n_slots x per_slot pinned checkpoint books. Live checkpoints live as deduplicated pageable checkpoint_blobs.
+    uint8_t * ck_bounce_[2] = { nullptr, nullptr };
+    int64_t   ck_bytes_     = 0;  // max per-card checkpoint size (model::checkpoint_bytes)
+    uint64_t  ck_win_sig_   = 0;  // model window signature for pool dedup key
+    std::vector<int64_t> adopted_index_;  // QFFL12 (s1): adopted blob's index_n per book entry (-1: none)
+    bool state_copy_out(target &      t,
+                        uint8_t *     dst,
+                        int32_t       c,
+                        int32_t       steps,
+                        int64_t       target_pos,
+                        int64_t       draft_pos,
+                        int64_t       card_bytes,
+                        std::string & err);
     float * dev_[2][2] = {};                   // [slot][card] device staging
     float * host_[2] = {nullptr, nullptr};     // pinned [slot][3072][2560]
     void * copy_[2] = {nullptr, nullptr};      // a copy stream a card

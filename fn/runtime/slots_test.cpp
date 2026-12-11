@@ -243,6 +243,88 @@ bool slots_cpu_test() {
                  std::to_string(a) + std::to_string(b) + std::to_string(c) + std::to_string(d)) &&
              ok;
     }
+    {
+        // QFFL11b: pooled, deduplicated pageable checkpoints + compact gdn_steps==0 size + PLE-protecting RAM eviction
+        model::state_params sp;
+        sp.win = model::window{};
+        sp.ple_conv_kernel = 4;
+        sp.ple_ngram = 3;
+        const int32_t rings = model::index_ring_layers(sp.win, 0, sp.draft_sparse, sp.single);
+        const int64_t b0 = checkpoint_compact_bytes(30, true, true, 0, rings);
+        const int64_t b5 = checkpoint_compact_bytes(30, true, true, 5, rings);
+        model::state_params sp_sparse = sp;
+        sp_sparse.draft_sparse = true;
+        const int32_t rings_sp = model::index_ring_layers(sp_sparse.win, 0, true, false);
+        const int64_t b5_sp = checkpoint_compact_bytes(30, true, true, 5, rings_sp);
+        const bool compact_ok = (rings == 5) && (rings_sp == 6) && (b5 == model::checkpoint_bytes(sp)) &&
+                                (b5_sp == model::checkpoint_bytes(sp_sparse)) &&
+                                (b5_sp - b5 == fn::qsa::tail_keys_bytes) && (b0 < b5) &&
+                                (b5 - b0 == int64_t(30) * 5 * model::gdn_record_step_bytes);
+
+        checkpoint_book b(4, 8);
+        checkpoint_pool pool;
+        auto make_blob = [&](int64_t pos, uint64_t key, size_t per_card) {
+            auto bl       = std::make_shared<checkpoint_blob>();
+            bl->pos       = pos;
+            bl->key       = key;
+            bl->win_sig   = 0x2801ull;
+            bl->gdn_steps = 0;
+            bl->data[0].assign(per_card, 1u);
+            bl->data[1].assign(per_card, 2u);
+            pool.register_blob(bl);
+            return bl;
+        };
+        // Two slots share identical (8192, keyA) prefix -> deduplicated to 1 physical blob (2 MiB, not 4 MiB)
+        const size_t mb = 1024 * 1024;
+        auto         bl_a = make_blob(8192, 0xAAAAull, mb);
+        b.record(b.slot_for(8192, 0), 8192, 0xAAAAull, 0, bl_a);
+        auto hit = pool.find(8192, 0xAAAAull, 0x2801ull);
+        b.record(b.slot_for(8192, 1), 8192, 0xAAAAull, 1, hit);
+        const bool dedup_ok = hit && hit.get() == bl_a.get() && checkpoint_pool::live_bytes(b) == int64_t(2 * mb);
+        bl_a.reset();
+        hit.reset();
+
+        // Dropping owner 0 keeps shared blob alive for owner 1; dropping owner 1 releases it completely (0 live bytes)
+        b.clear_owner(0);
+        const bool partial_ok = checkpoint_pool::live_bytes(b) == int64_t(2 * mb) &&
+                                static_cast<bool>(pool.find(8192, 0xAAAAull, 0x2801ull));
+        b.clear_owner(1);
+        const bool release_ok = checkpoint_pool::live_bytes(b) == 0 &&
+                                !pool.find(8192, 0xAAAAull, 0x2801ull);
+
+        // Host RAM budget eviction: prefers intermediate 8K over prompt-end, protects active owner's pos
+        auto bl_8k  = make_blob(8192, 0x1111ull, 2 * mb);   // 4 MiB
+        auto bl_end = make_blob(9000, 0x2222ull, 2 * mb);   // 4 MiB (prompt-end)
+        auto bl_16k = make_blob(16384, 0x3333ull, 2 * mb);  // 4 MiB
+        b.record(b.slot_for(8192, 0), 8192, 0x1111ull, 0, bl_8k);
+        b.record(b.slot_for(9000, 0), 9000, 0x2222ull, 0, bl_end);
+        b.record(b.slot_for(16384, 1), 16384, 0x3333ull, 1, bl_16k);
+        bl_8k.reset();
+        bl_end.reset();
+        bl_16k.reset();
+
+        host_ram_budget hrb;
+        hrb.ple_bytes           = 20ull << 30;
+        hrb.headroom_bytes      = 2ll << 30;
+        hrb.test_avail_override = (22ll << 30) + int64_t(1 * mb);  // only 1 MiB slack; need 4 MiB -> must evict 1 blob
+        int64_t    freed        = 0;
+        const bool evict_ok = pool.evict_for(b, hrb, int64_t(4 * mb), 1, 16384, &freed) &&
+                              freed == int64_t(4 * mb) &&
+                              b.latest(8192, 0) < 0 &&              // oldest 8K evicted first
+                              b.latest(9000, 0) >= 0 &&             // prompt-end kept
+                              b.latest(16384, 1) >= 0;              // protected owner 1's 16K kept
+
+        // Tight budget that cannot be satisfied even after evicting everything returns false (graceful skip)
+        hrb.test_avail_override = (21ll << 30);  // 1 GiB short of PLE + headroom
+        const bool cap_ok = !pool.evict_for(b, hrb, int64_t(4 * mb), 1, 16384) &&
+                            b.latest(16384, 1) >= 0;                // protected entry still untouched
+
+        ok = put("QFFL11b checkpoint pool (compact, dedup, refcount release, PLE-budget eviction)",
+                 compact_ok && dedup_ok && partial_ok && release_ok && evict_ok && cap_ok,
+                 std::to_string(compact_ok) + std::to_string(dedup_ok) + std::to_string(partial_ok) +
+                     std::to_string(release_ok) + std::to_string(evict_ok) + std::to_string(cap_ok)) &&
+             ok;
+    }
     return ok;
 }
 

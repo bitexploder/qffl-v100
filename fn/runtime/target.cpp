@@ -457,13 +457,18 @@ bool target::ready_regions(int32_t c, std::vector<ready_region> & out, std::stri
     // ME11: the GDN state's parts are each layer's banks and records (region_of below)
     const want wants[] = {{"GDN state", nullptr, region_kind::gdn_banks},
                           {"convolution histories", nullptr, region_kind::versioned},
+                          {"index key rings", nullptr, region_kind::plain},
                           {"draft round (DR1)", nullptr, region_kind::plain},
                           {"sampler (SM1)", nullptr, region_kind::plain},
                           {"round and pass (TG1)", "logits (B <= 5)", region_kind::plain},
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)", region_kind::plain}};
     for (const want & w : wants) {
         const model::reserved_class * rc = m_->state_class(w.cls);
+        const bool optional_ring = std::strcmp(w.cls, "index key rings") == 0;
         if (rc == nullptr) {
+            if (optional_ring) {
+                continue;  // ME6: host-backed tier keeps full index keys instead of rings
+            }
             return fail(err, std::string(w.cls) + ": not reserved");
         }
         int32_t found = 0;
@@ -489,7 +494,7 @@ bool target::ready_regions(int32_t c, std::vector<ready_region> & out, std::stri
             out.push_back({rc->part_ptr(p, c), n, k});
             ++found;
         }
-        if (found == 0) {
+        if (found == 0 && !optional_ring) {
             return fail(err, std::string(w.cls) + " / " + (w.part != nullptr ? w.part : "parts") + ": none");
         }
     }
@@ -842,7 +847,8 @@ bool target::prompt_commit(int32_t rows, int32_t k, std::string & err) {
             !(fn::round::advance(&p_[c].rstate->cur, &p_[c].rstate->gdn, k, true, st_[c])
                   ? true
                   : fail(err, "prompt commit: advance")) ||
-            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "prompt commit", err)) {
+            ((!m_->single || c == 1) &&
+             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "prompt commit", err))) {
             return false;
         }
     }
@@ -869,7 +875,7 @@ bool target::prompt_head(std::string & err) {
         return fail(err, "prompt head: the prompt is not fully processed");
     }
     const fn::xchg::rings & rg = *m_->rings;
-    for (int32_t c = 0; c < 2; ++c) {
+    for (int32_t c = 0; c < (m_->single ? 1 : 2); ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "prompt head", err)) {
             return false;
@@ -984,8 +990,9 @@ bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gd
 bool target::clear_slot(bool zero_state, std::string & err) {
     const model::slot_scope bind(*m_, o_.slot); // MU1: this slot's classes
     const char * classes[] = {"target KV (K0)",          "target index keys and summaries",
-                              "target index keys (ME6)", "GDN state",
-                              "convolution histories",   "draft KV (F16)",
+                              "target index keys (ME6)", "index key rings",
+                              "GDN state",               "convolution histories",
+                              "draft KV (F16)",          "draft index (SP2)",
                               "draft round (DR1)"};
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -999,8 +1006,10 @@ bool target::clear_slot(bool zero_state, std::string & err) {
                 continue;
             }
             const model::reserved_class * rc = m_->state_class(cls);
-            if (rc == nullptr && std::strcmp(cls, "target index keys (ME6)") == 0) {
-                continue; // ME6: the keys' host class exists with the host-backed tier only
+            if (rc == nullptr && (std::strcmp(cls, "target index keys (ME6)") == 0 ||
+                                  std::strcmp(cls, "index key rings") == 0 ||
+                                  std::strcmp(cls, "draft index (SP2)") == 0)) {
+                continue; // optional depending on kv_host / draft_sparse
             }
             if (rc == nullptr && !m_->win.head &&
                 (std::strcmp(cls, "draft KV (F16)") == 0 || std::strcmp(cls, "draft round (DR1)") == 0)) {

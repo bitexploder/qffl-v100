@@ -8,15 +8,16 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
 namespace fn::hc {
 namespace {
 
-constexpr int32_t D       = fn::n_embd;   // 2560
-constexpr int32_t F       = n_own;        // 1280
-constexpr int32_t J       = n_rows_down;  // 324
+constexpr int32_t D       = fn::n_embd;   // 2048
+constexpr int32_t F       = n_own;        // 1024
+constexpr int32_t J       = n_rows_down;  // 260
 constexpr int32_t tile    = 64;
 constexpr int32_t kstep   = 32;
 constexpr int32_t down_jt = (J + tile - 1) / tile;  // 6 j-tiles (the last holds the 4 injection rows)
@@ -579,7 +580,8 @@ __device__ __forceinline__ float inv_pow2(float s) {
 }
 
 // half h's pointer by selection, not a dynamic index (which puts the kernel parameter's array in local memory)
-__device__ const __forceinline__ uint16_t * half_of(const uint16_t * const (&p)[2], int32_t h) {
+template <typename T>
+__device__ const __forceinline__ T * half_of(const T * const (&p)[2], int32_t h) {
     return h == 0 ? p[0] : p[1];
 }
 
@@ -744,24 +746,38 @@ inject4(const hcp_weights & hw, const hct_weights & w, int32_t s, int32_t k, int
     }
 }
 
-// prescale: a block of 128 threads per (row, stream); thread t's float4s t + 128 u (u < 5). PB3: with cb.own, the
-// exchange's combine first (pcombine's arithmetic on the same values), the streams written back and used from registers.
-// PB3: the four injection rows of the down (J's rows 320 .. 323, a whole 64-column tile of the down for 4 columns) are
-// summed here over the same FP16 operands: each FP16 product exact in F32, summed over the thread's values in order,
-// the warp's xor tree, then the four warps as (0 + 1) + (2 + 3); scaled as the down's epilogue scales its columns
-// APF1 Part 4: MODE 0 reads the converted injection rows; 1 (BF16 halves) and 2 (Q8_0 halves) form the same FP16
-// values from the halves and the prepared scales (w.down null)
+// f32 of eight FP16 values at p (16 bytes, 128-bit load)
+__device__ __forceinline__ void f16x8(const uint8_t * p, float4 & lo, float4 & hi) {
+    const uint4 u = __ldg(reinterpret_cast<const uint4 *>(p));
+    lo = make_float4(__half2float(__ushort_as_half(static_cast<unsigned short>(u.x & 0xffffu))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.x >> 16))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.y & 0xffffu))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.y >> 16))));
+    hi = make_float4(__half2float(__ushort_as_half(static_cast<unsigned short>(u.z & 0xffffu))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.z >> 16))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.w & 0xffffu))),
+                     __half2float(__ushort_as_half(static_cast<unsigned short>(u.w >> 16))));
+}
+
+// QFFL-PF1 (P3): vectorized 256-thread prescale (2 rows per CTA, 128 threads = 4 warps per row).
+// Each thread processes 8 consecutive floats per iteration (float4 x 2 loads, uint4 128-bit FP16 stores to sc.x16,
+// uint4 128-bit loads from P message buffers when cb.own != nullptr). Both rows in a CTA share stream s's gamma and
+// inject weights in L1. MODE 0/1/2 use the exact same arithmetic and remain bitwise identical to each other.
 template <int32_t MODE = 0>
-__global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
+__global__ void __launch_bounds__(256) hct_split_kernel(const hcp_args    a,
                                                         const hct_scr     sc,
                                                         const hct_combine cb,
                                                         const hct_weights w) {
-    __shared__ double vs[4];
-    __shared__ float  ms[4];
-    __shared__ float qs[4][n_inject];
-    const int32_t     r = static_cast<int32_t>(blockIdx.x), s = static_cast<int32_t>(blockIdx.y);
-    const int32_t     tid = static_cast<int32_t>(threadIdx.x), lane = tid & 31, wp = tid >> 5;
-    const float *     xr   = a.x + (int64_t(r) * 4 + s) * D;
+    __shared__ double vs[2][4];
+    __shared__ float  ms[2][4];
+    __shared__ float  qs[2][4][n_inject];
+    const int32_t     tid  = static_cast<int32_t>(threadIdx.x);
+    const int32_t     pair = tid >> 7;   // 0 or 1: row within CTA
+    const int32_t     lt   = tid & 127;  // 0..127: thread within row
+    const int32_t     lane = lt & 31;
+    const int32_t     wp   = lt >> 5;    // 0..3: warp within row
+    const int32_t     r    = static_cast<int32_t>(blockIdx.x) * 2 + pair;
+    const int32_t     s    = static_cast<int32_t>(blockIdx.y);
     const bool        comb = cb.own != nullptr;
     if (comb && !(msg_ok(cb.own, cb.gen) && msg_ok(cb.peer, cb.gen))) {
         if (tid == 0) {
@@ -769,34 +785,57 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
         }
         return;
     }
-    constexpr int32_t u_iters = D / 512;
-    const float iv = comb ? __ldg(cb.inject + int64_t(r) * 4 + s) : 0.0f;
-    float4      y[u_iters];
+    constexpr int32_t u_iters = D / 1024;
+    static_assert(u_iters * 1024 == D, "D multiple of 1024");
+    const bool  valid = r < a.rows;
+    const float iv    = (comb && valid) ? __ldg(cb.inject + int64_t(r) * 4 + s) : 0.0f;
+    float4      y0[u_iters], y1[u_iters];
     double      v = 0.0;
     float       m = 0.0f;
+    if (valid) {
+        const float * xr = a.x + (int64_t(r) * 4 + s) * D;
 #pragma unroll
-    for (int32_t u = 0; u < u_iters; ++u) {
-        const int32_t i = 4 * (tid + 128 * u), h = i / F;
-        float4        x;
-        if (comb) {
-            float4 *      sp = reinterpret_cast<float4 *>(cb.streams + (int64_t(r) * 4 + s) * D + i);
-            const int64_t at = fn::xchg::pmsg_payload_at + (int64_t(r) * D + i) * 2;
-            const float4  o  = f16x4(cb.own + at), p = f16x4(cb.peer + at);
-            const float4  c  = cb.card == 0 ? make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w) :
-                                              make_float4(p.x + o.x, p.y + o.y, p.z + o.z, p.w + o.w);
-            x                = *sp;
-            x                = make_float4(fmaf(iv, c.x, x.x), fmaf(iv, c.y, x.y), fmaf(iv, c.z, x.z), fmaf(iv, c.w, x.w));
-            *sp              = x;
-        } else {
-            x = __ldg(reinterpret_cast<const float4 *>(xr + i));
+        for (int32_t u = 0; u < u_iters; ++u) {
+            const int32_t i = 8 * lt + 1024 * u;
+            const int32_t h = i / F, ii = i - h * F;
+            float4        x0, x1;
+            if (comb) {
+                float4 *      sp = reinterpret_cast<float4 *>(cb.streams + (int64_t(r) * 4 + s) * D + i);
+                const int64_t at = fn::xchg::pmsg_payload_at + (int64_t(r) * D + i) * 2;
+                float4        o0, o1, p0, p1;
+                f16x8(cb.own + at, o0, o1);
+                f16x8(cb.peer + at, p0, p1);
+                const float4 c0 = cb.card == 0 ? make_float4(o0.x + p0.x, o0.y + p0.y, o0.z + p0.z, o0.w + p0.w) :
+                                                 make_float4(p0.x + o0.x, p0.y + o0.y, p0.z + o0.z, p0.w + o0.w);
+                const float4 c1 = cb.card == 0 ? make_float4(o1.x + p1.x, o1.y + p1.y, o1.z + p1.z, o1.w + p1.w) :
+                                                 make_float4(p1.x + o1.x, p1.y + o1.y, p1.z + o1.z, p1.w + o1.w);
+                x0    = sp[0];
+                x1    = sp[1];
+                x0    = make_float4(fmaf(iv, c0.x, x0.x), fmaf(iv, c0.y, x0.y), fmaf(iv, c0.z, x0.z), fmaf(iv, c0.w, x0.w));
+                x1    = make_float4(fmaf(iv, c1.x, x1.x), fmaf(iv, c1.y, x1.y), fmaf(iv, c1.z, x1.z), fmaf(iv, c1.w, x1.w));
+                sp[0] = x0;
+                sp[1] = x1;
+            } else {
+                const float4 * xp = reinterpret_cast<const float4 *>(xr + i);
+                x0                = __ldg(xp);
+                x1                = __ldg(xp + 1);
+            }
+            const float4 * gp = reinterpret_cast<const float4 *>(half_of(a.w.gamma, h) + s * F + ii);
+            const float4   g0 = __ldg(gp);
+            const float4   g1 = __ldg(gp + 1);
+            y0[u]             = make_float4(g0.x * x0.x, g0.y * x0.y, g0.z * x0.z, g0.w * x0.w);
+            y1[u]             = make_float4(g1.x * x1.x, g1.y * x1.y, g1.z * x1.z, g1.w * x1.w);
+            v                 = fma(double(x0.x), double(x0.x), v);
+            v                 = fma(double(x0.y), double(x0.y), v);
+            v                 = fma(double(x0.z), double(x0.z), v);
+            v                 = fma(double(x0.w), double(x0.w), v);
+            v                 = fma(double(x1.x), double(x1.x), v);
+            v                 = fma(double(x1.y), double(x1.y), v);
+            v                 = fma(double(x1.z), double(x1.z), v);
+            v                 = fma(double(x1.w), double(x1.w), v);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(y0[u].x), fabsf(y0[u].y)), fmaxf(fabsf(y0[u].z), fabsf(y0[u].w))));
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(y1[u].x), fabsf(y1[u].y)), fmaxf(fabsf(y1[u].z), fabsf(y1[u].w))));
         }
-        const float4  g  = __ldg(reinterpret_cast<const float4 *>(a.w.gamma[h] + s * F + (i - h * F)));
-        y[u]             = make_float4(g.x * x.x, g.y * x.y, g.z * x.z, g.w * x.w);
-        v                = fma(double(x.x), double(x.x), v);
-        v                = fma(double(x.y), double(x.y), v);
-        v                = fma(double(x.z), double(x.z), v);
-        v                = fma(double(x.w), double(x.w), v);
-        m = fmaxf(m, fmaxf(fmaxf(fabsf(y[u].x), fabsf(y[u].y)), fmaxf(fabsf(y[u].z), fabsf(y[u].w))));
     }
 #pragma unroll
     for (int32_t o = 16; o > 0; o >>= 1) {
@@ -804,32 +843,41 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
     }
     m = warp_max(m);
     if (lane == 0) {
-        vs[wp] = v;
-        ms[wp] = m;
+        vs[pair][wp] = v;
+        ms[pair][wp] = m;
     }
     __syncthreads();
-    const float   mx = fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]));
+    const float   mx = fmaxf(fmaxf(ms[pair][0], ms[pair][1]), fmaxf(ms[pair][2], ms[pair][3]));
     const int32_t e  = range_exp(mx);
     const float   f  = pow2(e);
-    if (tid == 0) {
-        a.mom[int64_t(r) * hcp_mom + s] = static_cast<float>((vs[0] + vs[1]) + (vs[2] + vs[3]));
+    if (valid && lt == 0) {
+        a.mom[int64_t(r) * hcp_mom + s] = static_cast<float>((vs[pair][0] + vs[pair][1]) + (vs[pair][2] + vs[pair][3]));
         sc.x_s[int64_t(r) * 4 + s]      = pow2(-e);
     }
-    const int64_t o           = (int64_t(r) * 4 + s) * D;
-    float q[n_inject] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q[n_inject] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (valid) {
+        const int64_t o = (int64_t(r) * 4 + s) * D;
 #pragma unroll
-    for (int32_t u = 0; u < u_iters; ++u) {
-        const int32_t i = 4 * (tid + 128 * u);
-        const uint2 h = make_uint2(pack2(y[u].x * f, y[u].y * f), pack2(y[u].z * f, y[u].w * f));
-        *reinterpret_cast<uint2 *>(sc.x16 + o + i) = h;
-        const float4 yh = make_float4(__half2float(__ushort_as_half(static_cast<unsigned short>(h.x & 0xffffu))),
-                                      __half2float(__ushort_as_half(static_cast<unsigned short>(h.x >> 16))),
-                                      __half2float(__ushort_as_half(static_cast<unsigned short>(h.y & 0xffffu))),
-                                      __half2float(__ushort_as_half(static_cast<unsigned short>(h.y >> 16))));
+        for (int32_t u = 0; u < u_iters; ++u) {
+            const int32_t i  = 8 * lt + 1024 * u;
+            const uint4   h8 = make_uint4(pack2(y0[u].x * f, y0[u].y * f), pack2(y0[u].z * f, y0[u].w * f),
+                                          pack2(y1[u].x * f, y1[u].y * f), pack2(y1[u].z * f, y1[u].w * f));
+            *reinterpret_cast<uint4 *>(sc.x16 + o + i) = h8;
+            const float4 yh0 = make_float4(__half2float(__ushort_as_half(static_cast<unsigned short>(h8.x & 0xffffu))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.x >> 16))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.y & 0xffffu))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.y >> 16))));
+            const float4 yh1 = make_float4(__half2float(__ushort_as_half(static_cast<unsigned short>(h8.z & 0xffffu))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.z >> 16))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.w & 0xffffu))),
+                                           __half2float(__ushort_as_half(static_cast<unsigned short>(h8.w >> 16))));
 #pragma unroll
-        for (int32_t k = 0; k < n_inject; ++k) {
-            const float4 wk = inject4<MODE>(a.w, w, s, k, i);
-            q[k] = fmaf(yh.w, wk.w, fmaf(yh.z, wk.z, fmaf(yh.y, wk.y, fmaf(yh.x, wk.x, q[k]))));
+            for (int32_t k = 0; k < n_inject; ++k) {
+                const float4 wk0 = inject4<MODE>(a.w, w, s, k, i);
+                const float4 wk1 = inject4<MODE>(a.w, w, s, k, i + 4);
+                q[k] = fmaf(yh0.w, wk0.w, fmaf(yh0.z, wk0.z, fmaf(yh0.y, wk0.y, fmaf(yh0.x, wk0.x, q[k]))));
+                q[k] = fmaf(yh1.w, wk1.w, fmaf(yh1.z, wk1.z, fmaf(yh1.y, wk1.y, fmaf(yh1.x, wk1.x, q[k]))));
+            }
         }
     }
 #pragma unroll
@@ -839,14 +887,14 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
             q[k] += __shfl_xor_sync(0xffffffffu, q[k], d);
         }
         if (lane == 0) {
-            qs[wp][k] = q[k];
+            qs[pair][wp][k] = q[k];
         }
     }
     __syncthreads();
-    if (tid < n_inject) {
-        const float t = (qs[0][tid] + qs[1][tid]) + (qs[2][tid] + qs[3][tid]);
-        a.mom[int64_t(r) * hcp_mom + 4 + 4 * n_down + n_inject * s + tid] =
-            t * pow2(-e) * __ldg(w.down_s + s * J + n_down + tid);
+    if (valid && lt < n_inject) {
+        const float t = (qs[pair][0][lt] + qs[pair][1][lt]) + (qs[pair][2][lt] + qs[pair][3][lt]);
+        a.mom[int64_t(r) * hcp_mom + 4 + 4 * n_down + n_inject * s + lt] =
+            t * pow2(-e) * __ldg(w.down_s + s * J + n_down + lt);
     }
 }
 
@@ -958,78 +1006,171 @@ struct up_epi {
     }
 };
 
-// down: grid (j-tiles of 64 over the 320 low rows, row tiles of 128, streams); the injection rows in hct_split.
-// PB3: a CTA 128 rows x 64 columns, a warp 64 x 32 (the 32 x 32 warp tile read 0.25 shared bytes a MAC, the shared
-// memory's whole bandwidth at the tensor rate; 64 x 32 reads 0.1875)
-// APF1 Part 4: MODE 0 the converted coefficients (w.down), 1 and 2 the fused loaders (BF16, Q8_0 halves); MI 2 the
-// small tile (64 rows a CTA) for chunks of at most 64 rows. The same products in the same K order: bitwise
+// QFFL-PF1 (P3): 8-warp SM70 HC down (MI==4 -> 128x128x32, 8 warps, 32 KiB smem, 2 CTAs/SM @ 96 KiB carveout,
+// halving activation HBM reads of sc.x16; MI==2 -> 64x64x32 for tiny <= 64-row chunks).
 template <int32_t MODE = 0, int32_t MI = 4>
-__global__ void __launch_bounds__(fn::tc::shape<64, MI>::threads, MI == 4 ? 3 : 4) hct_down_kernel(const hcp_args    a,
-                                                                                                   const hct_weights w,
-                                                                                                   const hct_scr sc) {
+__global__ void __launch_bounds__(fn::tc::shape<MI == 4 ? 128 : 64, MI, 2>::threads, MI == 4 ? 2 : 4)
+hct_down_kernel(const hcp_args a, const hct_weights w, const hct_scr sc) {
+    constexpr int32_t BN = MI == 4 ? 128 : 64;
+    using sh             = fn::tc::shape<BN, MI, 2>;
     extern __shared__ uint4 dn_sm[];
-    const int32_t           s = static_cast<int32_t>(blockIdx.z);
-    fn::tc::problem         p;
-    p.a.a0         = sc.x16 + int64_t(s) * D;
-    p.a.ld0        = 4 * D;
-    p.a.k_split    = D;
+    const int32_t           s       = static_cast<int32_t>(blockIdx.z);
+    const int32_t           tiles_n = static_cast<int32_t>(gridDim.x);
+    const int32_t           tiles_m = static_cast<int32_t>(gridDim.y);
+    int32_t                 tm = 0, tn = 0;
+    fn::tc::swizzle_mn(tiles_m, tiles_n, tm, tn);
+    fn::tc::problem p;
+    p.a.a0      = sc.x16 + int64_t(s) * D;
+    p.a.ld0     = 4 * D;
+    p.a.k_split = D;
     if constexpr (MODE == 0) {
         p.b = w.down + int64_t(s) * J * D;
     }
-    p.ldb          = D;
-    p.rows         = a.rows;
-    p.n = n_down;
-    p.k            = D;
+    p.ldb  = D;
+    p.rows = a.rows;
+    p.n    = n_down;
+    p.k    = D;
     const auto epi = [&](int32_t row, int32_t c0, const float (&v)[4]) {
-        const float xs   = sc.x_s[int64_t(row) * 4 + s];
-        float * mo = a.mom + int64_t(row) * hcp_mom + 4 + n_down * s;
+        const float   xs    = sc.x_s[int64_t(row) * 4 + s];
+        float *       mo    = a.mom + int64_t(row) * hcp_mom + 4 + n_down * s;
         const int32_t jj[4] = { c0, c0 + 1, c0 + 4, c0 + 5 };
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
             mo[jj[i]] = v[i] * xs * __ldg(w.down_s + s * J + jj[i]);
         }
     };
-    static_assert(n_down % 64 == 0, "the low rows tile exactly");
+    static_assert(n_down % BN == 0, "the low rows tile exactly");
     if constexpr (MODE == 0) {
-        fn::tc::gemm_cta<64, MI>(p, static_cast<int32_t>(blockIdx.y) * fn::tc::shape<64, MI>::rows,
-                                 static_cast<int32_t>(blockIdx.x) * 64, reinterpret_cast<uint8_t *>(dn_sm), epi);
+        fn::tc::gemm_cta<BN, MI, 2>(p, tm * sh::rows, tn * BN, reinterpret_cast<uint8_t *>(dn_sm), epi);
     } else {
         down_loader<MODE == 2> bl;
         bl.w  = a.w;
         bl.ds = w.down_s;
         bl.s  = s;
-        fn::tc::gemm_cta_b<64, MI>(p, static_cast<int32_t>(blockIdx.y) * fn::tc::shape<64, MI>::rows,
-                                   static_cast<int32_t>(blockIdx.x) * 64, reinterpret_cast<uint8_t *>(dn_sm), epi, bl);
+        fn::tc::gemm_cta_b<BN, MI, 2>(p, tm * sh::rows, tn * BN, reinterpret_cast<uint8_t *>(dn_sm), epi, bl);
     }
 }
 
-// up: grid (row tiles of 128, 10,240 / 128 column tiles). PB3: a CTA 128 x 128 of four 64 x 64 warps (as pt_kernel),
-// and the row tiles adjacent in launch order, so a wave of CTAs shares a few 80 KB column slices of the 6.5 MB of
-// weights (row-tile-major order streamed all of them from memory for every two row tiles)
-// APF1 Part 4: MODE and MI as hct_down_kernel's
+// QFFL-PF1 (P3): 8-warp SM70 HC up (MI==4 -> 128x256x32, 8 warps, 48 KiB smem, 1 CTA/SM, ThreadblockSwizzle<8>;
+// MI==2 -> 64x128x32 for <= 64-row chunks) with coalesced float4 S reads + smem gate transpose epilogue.
+// Replaces the 8-byte/row scatter reads of S in up_epi with 100%-coalesced 128-bit float4 loads of S & gamma and
+// coalesced uint2/float4 stores to mixed16/mixed while preserving bitwise-identical FMA & sigmoid arithmetic.
 template <int32_t MODE = 0, int32_t MI = 4>
-__global__ void __launch_bounds__(fn::tc::shape<128, MI, 4>::threads, MI == 4 ? 2 : 3)
+__global__ void __launch_bounds__(fn::tc::shape<MI == 4 ? 256 : 128, MI, 4>::threads, MI == 4 ? 1 : 2)
 hct_up_kernel(const hcp_args a, const hct_weights w, const hct_scr sc) {
+    constexpr int32_t BN     = MI == 4 ? 256 : 128;
+    constexpr int32_t FEATS  = BN / 4;       // 64 (MI==4) or 32 (MI==2) contiguous features per CTA
+    constexpr int32_t F4     = FEATS / 4;    // 16 or 8 float4s per row
+    constexpr int32_t STRIDE = FEATS + 4;    // bank-conflict-free float4 stride
+    using sh                 = fn::tc::shape<BN, MI, 4>;
+    static_assert(NB % BN == 0, "the up's columns tile exactly");
+    static_assert(32 * 4 * STRIDE * 4 <= sh::smem, "coalesced gate epilogue fits inside mainloop smem");
     extern __shared__ uint4 up_sm[];
-    fn::tc::problem         p;
-    p.a.a0         = sc.l16;
-    p.a.ld0        = n_down;
-    p.a.k_split    = n_down;
-    p.b            = w.up;
-    p.ldb          = n_down;
-    p.rows         = a.rows;
-    p.n            = NB;
-    p.k            = n_down;
-    const up_epi epi{ a, w, sc };
-    const int32_t row0 = static_cast<int32_t>(blockIdx.x) * fn::tc::shape<128, MI, 4>::rows;
-    const int32_t col0 = static_cast<int32_t>(blockIdx.y) * 128;
+    const int32_t           tiles_n = static_cast<int32_t>(gridDim.x);
+    const int32_t           tiles_m = static_cast<int32_t>(gridDim.y);
+    int32_t                 tm = 0, tn = 0;
+    fn::tc::swizzle_mn(tiles_m, tiles_n, tm, tn);
+    const int32_t row0  = tm * sh::rows;
+    const int32_t col0  = tn * BN;
+    const int32_t feat0 = col0 / 4;
+
+    fn::tc::problem p;
+    p.a.a0      = sc.l16;
+    p.a.ld0     = n_down;
+    p.a.k_split = n_down;
+    p.b         = w.up;
+    p.ldb       = n_down;
+    p.rows      = a.rows;
+    p.n         = NB;
+    p.k         = n_down;
+
+    float acc[MI * 4][8];
     if constexpr (MODE == 0) {
-        fn::tc::gemm_cta<128, MI, 4>(p, row0, col0, reinterpret_cast<uint8_t *>(up_sm), epi);
+        fn::tc::gemm_cta_b_acc<BN, MI, 4>(p, row0, col0, reinterpret_cast<uint8_t *>(up_sm), fn::tc::b_plain{ p },
+                                          acc);
     } else {
         up_loader<MODE == 2> bl;
         bl.w  = a.w;
         bl.us = w.up_s;
-        fn::tc::gemm_cta_b<128, MI, 4>(p, row0, col0, reinterpret_cast<uint8_t *>(up_sm), epi, bl);
+        fn::tc::gemm_cta_b_acc<BN, MI, 4>(p, row0, col0, reinterpret_cast<uint8_t *>(up_sm), bl, acc);
+    }
+
+    // Coalesced 32-row-slice epilogue reusing up_sm (mainloop already ended with __syncthreads())
+    const int32_t tid    = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp   = tid >> 5, lane = tid & 31;
+    const int32_t wm     = warp & 1, wn = warp >> 1;
+    const int32_t q      = (lane >> 2) & 3;
+    const int32_t lr     = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int32_t cc     = 2 * ((lane >> 1) & 1);
+    const int32_t f4     = tid & (F4 - 1);
+    const int32_t r_base = tid / F4;  // 0..15 for both MI==4 (256/16) and MI==2 (128/8)
+    float *       sig_sm = reinterpret_cast<float *>(up_sm);
+    const int32_t f      = feat0 + 4 * f4;
+    const int32_t h      = f / F;
+    const int32_t ff     = f - h * F;
+
+#pragma unroll
+    for (int32_t mi = 0; mi < MI; ++mi) {
+#pragma unroll
+        for (int32_t rh = 0; rh < 2; ++rh) {
+            const int32_t rl  = 16 * wm + 8 * (q & 1) + lr + 2 * rh;
+            const int32_t row = row0 + 16 * MI * wm + 16 * mi + 8 * (q & 1) + lr + 2 * rh;
+            if (row < a.rows) {
+                const float ls = sc.l_s[row];
+#pragma unroll
+                for (int32_t ni = 0; ni < 4; ++ni) {
+                    const int32_t c0     = col0 + 64 * wn + 16 * ni + 8 * (q >> 1) + cc;
+                    const int32_t fl     = 16 * wn + 4 * ni + 2 * (q >> 1) + ((lane >> 1) & 1);
+                    const float * t      = acc[4 * mi + ni];
+                    const float   v[4]   = { t[2 * rh], t[2 * rh + 1], t[2 * rh + 4], t[2 * rh + 5] };
+                    const int32_t col[4] = { c0, c0 + 1, c0 + 4, c0 + 5 };
+#pragma unroll
+                    for (int32_t s = 0; s < 4; ++s) {
+                        sig_sm[(rl * 4 + s) * STRIDE + fl] = sigm(v[s] * ls * __ldg(w.up_s + col[s]));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int32_t pp = 0; pp < 2; ++pp) {
+            const int32_t rl  = r_base + 16 * pp;
+            const int32_t row = row0 + 16 * MI * (rl >> 4) + 16 * mi + (rl & 15);
+            if (row < a.rows) {
+                const float4 ri4   = __ldg(reinterpret_cast<const float4 *>(a.rinv + int64_t(row) * 4));
+                const float  ri[4] = { ri4.x, ri4.y, ri4.z, ri4.w };
+                float        m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+#pragma unroll
+                for (int32_t s = 0; s < 4; ++s) {
+                    const float4 x4 = __ldg(reinterpret_cast<const float4 *>(a.x + (int64_t(row) * 4 + s) * D + f));
+                    const float4 g4 = __ldg(reinterpret_cast<const float4 *>(half_of(a.w.gamma, h) + s * F + ff));
+                    const float4 sg = *reinterpret_cast<const float4 *>(&sig_sm[(rl * 4 + s) * STRIDE + 4 * f4]);
+                    m0              = fmaf((g4.x * x4.x) * ri[s], sg.x, m0);
+                    m1              = fmaf((g4.y * x4.y) * ri[s], sg.y, m1);
+                    m2              = fmaf((g4.z * x4.z) * ri[s], sg.z, m2);
+                    m3              = fmaf((g4.w * x4.w) * ri[s], sg.w, m3);
+                }
+                m0 *= 0.25f;
+                m1 *= 0.25f;
+                m2 *= 0.25f;
+                m3 *= 0.25f;
+                if (a.mixed != nullptr) {
+                    *reinterpret_cast<float4 *>(a.mixed + int64_t(row) * a.ld_mixed + f) = make_float4(m0, m1, m2, m3);
+                }
+                if (a.mixed16 != nullptr) {
+                    if ((!(fabsf(m0) <= 65504.0f) || !(fabsf(m1) <= 65504.0f) || !(fabsf(m2) <= 65504.0f) ||
+                         !(fabsf(m3) <= 65504.0f)) &&
+                        a.err != nullptr) {
+                        atomicOr(a.err, 1u);
+                    }
+                    *reinterpret_cast<uint2 *>(a.mixed16 + int64_t(row) * a.ld_mixed16 + f) =
+                        make_uint2(pack2(m0, m1), pack2(m2, m3));
+                }
+            }
+        }
+        if (mi + 1 < MI) {
+            __syncthreads();
+        }
     }
 }
 
@@ -1216,25 +1357,59 @@ bool hct_scales(const hcp_weights & a, const hct_weights & w, void * stream) {
 
 namespace {
 
+template <int32_t MODE> bool hct_attr_mode() {
+    using dn4 = fn::tc::shape<128, 4, 2>;
+    using up4 = fn::tc::shape<256, 4, 4>;
+    return cudaFuncSetAttribute(hct_down_kernel<MODE, 4>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+           cudaFuncSetAttribute(hct_down_kernel<MODE, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, dn4::smem) ==
+               cudaSuccess &&
+           cudaFuncSetAttribute(hct_up_kernel<MODE, 4>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+           cudaFuncSetAttribute(hct_up_kernel<MODE, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, up4::smem) ==
+               cudaSuccess;
+}
+
+bool hct_attr() {
+    static std::atomic<uint32_t> done{ 0u };
+    int                          dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return false;
+    }
+    const uint32_t bit = 1u << dev;
+    if ((done.load(std::memory_order_acquire) & bit) != 0u) {
+        return true;
+    }
+    if (!hct_attr_mode<0>() || !hct_attr_mode<1>() || !hct_attr_mode<2>()) {
+        return false;
+    }
+    done.fetch_or(bit, std::memory_order_release);
+    return true;
+}
+
 template <int32_t MODE, int32_t MI>
 void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
-    using dn            = fn::tc::shape<64, MI>;
-    const uint32_t rows = static_cast<uint32_t>(a.rows);
+    (void) hct_attr();
+    constexpr int32_t BN = MI == 4 ? 128 : 64;
+    using dn             = fn::tc::shape<BN, MI, 2>;
+    const uint32_t rows  = static_cast<uint32_t>(a.rows);
     hct_down_kernel<MODE, MI>
-        <<<dim3(n_down / 64, (rows + dn::rows - 1) / dn::rows, 4), dn::threads, dn::smem, s>>>(a, w, sc);
+        <<<dim3(n_down / BN, (rows + dn::rows - 1) / dn::rows, 4), dn::threads, dn::smem, s>>>(a, w, sc);
 }
 
 template <int32_t MODE, int32_t MI>
 void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
-    using up            = fn::tc::shape<128, MI, 4>;
-    const uint32_t rows = static_cast<uint32_t>(a.rows);
-    hct_up_kernel<MODE, MI><<<dim3((rows + up::rows - 1) / up::rows, NB / 128), up::threads, up::smem, s>>>(a, w, sc);
+    (void) hct_attr();
+    constexpr int32_t BN = MI == 4 ? 256 : 128;
+    using up             = fn::tc::shape<BN, MI, 4>;
+    const uint32_t rows  = static_cast<uint32_t>(a.rows);
+    hct_up_kernel<MODE, MI><<<dim3(NB / BN, (rows + up::rows - 1) / up::rows), up::threads, up::smem, s>>>(a, w, sc);
 }
 
 template <int32_t MODE, int32_t MI>
 void launch_mix(const hcp_args & a, const hct_combine & cb, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
     const uint32_t rows = static_cast<uint32_t>(a.rows);
-    hct_split_kernel<MODE><<<dim3(rows, 4), 128, 0, s>>>(a, sc, cb, w);
+    hct_split_kernel<MODE><<<dim3((rows + 1) / 2, 4), 256, 0, s>>>(a, sc, cb, w);
     launch_down<MODE, MI>(a, w, sc, s);
     hct_mid_kernel<<<rows, 128, 0, s>>>(a, sc);
     launch_up<MODE, MI>(a, w, sc, s);
@@ -1292,7 +1467,7 @@ void launch_mix_ladder(const hcp_args &       a,
                        cudaStream_t           s) {
     const uint32_t rows = static_cast<uint32_t>(a.rows);
     const bool     tiny = a.rows <= hct_small_rows;
-    hct_split_kernel<MODE><<<dim3(rows, 4), 128, 0, s>>>(a, sc, cb, w);
+    hct_split_kernel<MODE><<<dim3((rows + 1) / 2, 4), 256, 0, s>>>(a, sc, cb, w);
     if (r.down_tile < 0) {
         tiny ? launch_down<MODE, 2>(a, w, sc, s) : launch_down<MODE, 4>(a, w, sc, s);
     } else {
@@ -1403,7 +1578,7 @@ template <int32_t MODE> bool hcl_attr_mode() {
 }  // namespace
 
 bool hcl_attributes() {
-    return hcl_attr_mode<1>() && hcl_attr_mode<2>();
+    return hct_attr() && hcl_attr_mode<1>() && hcl_attr_mode<2>();
 }
 
 bool hcl_resources(bool q8, int32_t product, int32_t t, fn::tc::lad_resources & r) {

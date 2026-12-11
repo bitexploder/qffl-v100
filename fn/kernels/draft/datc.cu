@@ -1,5 +1,6 @@
 #include "fn/kernels/act/act_warp.cuh"
 #include "fn/kernels/draft/draft.h"
+#include "fn/kernels/qsa/kv_q8.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.cuh"
 
@@ -105,11 +106,24 @@ __device__ __forceinline__ void put8(float * dst, const float (&y)[8], int32_t l
     d[1] = make_float4(y[4], y[5], y[6], y[7]);
 }
 
+__device__ __forceinline__ void put_q8(const float (&x)[8], uint16_t * cache, uint16_t * scale, int32_t scale_stride,
+                                       int64_t cell, int32_t lane) {
+    uint2 codes;
+    uint16_t sbits = 0;
+    fn::qsa::kv8::quantize8(x, codes, sbits);
+    // reason: in q8 the draft KV cache holds int8 codes [cell][256]
+    reinterpret_cast<uint2 *>(reinterpret_cast<int8_t *>(cache) + cell * head_dim)[lane] = codes;
+    if ((lane & 7) == 0) {
+        scale[cell * scale_stride + lane / 8] = sbits;
+    }
+}
+
 // H (ME3, the host-backed KV's graphs): cell c at k_cache + (c - *shift) * 256 (v_cache alike), the window's start
 // read on the device; H false: the resident launch, shift unused
 // FMS2 (build item 2): prepare_kernel's block; L, the joint catch-up's lanes launch: block max_rows releases and the
 // rows are the descriptor's (*a.stride, read on the device), blocks past them idle
-template <bool H, bool L>
+// Q8 (QFFL-KVM1 K4): write group-64 int8 codes + FP16 scales via kv_q8.cuh (F16 SASS unchanged when Q8 == false)
+template <bool H, bool L, bool Q8 = false>
 __device__ __forceinline__ void prepare_block(const prepare_args & a, int32_t rows, const int64_t * shift) {
     const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32, lane = static_cast<int32_t>(threadIdx.x) % 32;
     const int32_t t = static_cast<int32_t>(blockIdx.x);
@@ -157,18 +171,23 @@ __device__ __forceinline__ void prepare_block(const prepare_args & a, int32_t ro
     if (a.k_f32 != nullptr) {
         put8(a.k_f32 + t * head_dim, y, lane);
     }
-    const int64_t at = H ? (cell - *shift) * head_dim : cell * head_dim;
-    reinterpret_cast<uint4 *>(a.k_cache + at)[lane] = pack_f16(y, 1.0f);
     const float4 va = __ldg(reinterpret_cast<const float4 *>(a.kv_v + t * head_dim) + 2 * lane);
     const float4 vb = __ldg(reinterpret_cast<const float4 *>(a.kv_v + t * head_dim) + 2 * lane + 1);
     const float v[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
-    reinterpret_cast<uint4 *>(a.v_cache + at)[lane] = pack_f16(v, 1.0f);
+    if constexpr (Q8) {
+        put_q8(y, a.k_cache, a.k_scale, a.scale_stride, cell, lane);
+        put_q8(v, a.v_cache, a.v_scale, a.scale_stride, cell, lane);
+    } else {
+        const int64_t at = H ? (cell - *shift) * head_dim : cell * head_dim;
+        reinterpret_cast<uint4 *>(a.k_cache + at)[lane] = pack_f16(y, 1.0f);
+        reinterpret_cast<uint4 *>(a.v_cache + at)[lane] = pack_f16(v, 1.0f);
+    }
 }
 
-template <bool H>
+template <bool H, bool Q8 = false>
 __global__ void __launch_bounds__(prep_threads) prepare_kernel(const prepare_args a, int32_t rows,
                                                                const int64_t * shift) {
-    prepare_block<H, false>(a, rows, shift);
+    prepare_block<H, false, Q8>(a, rows, shift);
 }
 
 // FMS2 (build item 2, the joint catch-up): lanes 2 .. 4 in one launch, blockIdx.y the lane; a lane's rows are its
@@ -177,8 +196,9 @@ struct prepare_lanes_args {
     prepare_args a[fn::xchg::max_lanes];
 };
 
+template <bool Q8 = false>
 __global__ void __launch_bounds__(prep_threads) prepare_lanes_kernel(const __grid_constant__ prepare_lanes_args p) {
-    prepare_block<false, true>(p.a[blockIdx.y], 0, nullptr);
+    prepare_block<false, true, Q8>(p.a[blockIdx.y], 0, nullptr);
 }
 
 // ---- attend ----
@@ -222,6 +242,17 @@ struct smem_sp : smem_t {
     int32_t cells[tile];
 };
 
+// QFFL-KVM1 K4 (Q8 draft KV): per-tile K/V FP16 scales staged in shared memory (+1 KiB -> ~16.5 KiB, 2 CTAs/SM)
+struct smem_q8 : smem_t {
+    uint2 ks[tile];
+    uint2 vs[tile];
+};
+
+struct smem_sp_q8 : smem_sp {
+    uint2 ks[tile];
+    uint2 vs[tile];
+};
+
 struct kargs {
     attend_args a;
     int32_t grid;
@@ -231,13 +262,17 @@ struct kargs {
 // SP (SP2, sparse): the logical cells i < 4 K are cells 4 body[2 + i / 4] + i % 4 (the selected blocks), then the
 // prefix's tail and the chain's cells 4 (N / 4) .. N + row0 in order; n counts logical cells and the tile's physical
 // cells are staged in shared memory. SP false: cell i is cell i (DR1's dense form, unchanged).
-// H (ME3, the host-backed KV's graphs): the K and V pointers less the window's start (*ka.shift cells), read once
-template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2) attend_kernel(const kargs ka) {
+// H (ME3, the host-backed KV's graphs): the K and V pointers less the window's start (*ka.shift cells), read once.
+// Q8 (QFFL-KVM1 K4): int8 codes [cell][256] + staged FP16 scales decoded via kv8::q4_h4 (0 F2F ops).
+template <bool SP, bool H = false, bool Q8 = false>
+__global__ void __launch_bounds__(threads, 2) attend_kernel(const kargs ka) {
     const attend_args & a = ka.a;
     const int64_t sh = H ? *ka.shift * head_dim : 0;
     const uint16_t * const k_cache = H ? a.k_cache - sh : a.k_cache;
     const uint16_t * const v_cache = H ? a.v_cache - sh : a.v_cache;
-    __shared__ std::conditional_t<SP, smem_sp, smem_t> sm;
+    using sm_type = std::conditional_t<SP, std::conditional_t<Q8, smem_sp_q8, smem_sp>,
+                                       std::conditional_t<Q8, smem_q8, smem_t>>;
+    __shared__ sm_type sm;
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t warp = tid / 32, lane = tid % 32;
     const int32_t qp = (lane >> 2) & 3;                   // the lane's quadpair
@@ -281,17 +316,30 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
     __syncthreads();
     for (int32_t tt = t0; tt < t1; ++tt) {
         const int32_t base = tt * tile;
-        if constexpr (SP) {
-            // the tile's physical cells; the previous tile's readers passed its two barriers since
+        if constexpr (SP || Q8) {
+            // the tile's physical cells (SP) and/or per-cell Q8 scales (Q8); the previous tile's readers passed its
+            // two barriers since
             if (tid < tile) {
                 const int32_t i = base + tid;
-                int32_t c = 0;
-                if (i < sel_ratio * K) {
-                    c = sel_ratio * static_cast<int32_t>(__ldg(a.body + 2 + i / sel_ratio)) + i % sel_ratio;
-                } else if (i < n) {
-                    c = sel_ratio * n_vis + i - sel_ratio * K;
+                int32_t c = i;
+                if constexpr (SP) {
+                    c = 0;
+                    if (i < sel_ratio * K) {
+                        c = sel_ratio * static_cast<int32_t>(__ldg(a.body + 2 + i / sel_ratio)) + i % sel_ratio;
+                    } else if (i < n) {
+                        c = sel_ratio * n_vis + i - sel_ratio * K;
+                    }
+                    sm.cells[tid] = c;
                 }
-                sm.cells[tid] = c;
+                if constexpr (Q8) {
+                    uint2 kz = make_uint2(0u, 0u), vz = make_uint2(0u, 0u);
+                    if (i < n) {
+                        kz = __ldg(reinterpret_cast<const uint2 *>(a.k_scale + static_cast<int64_t>(c) * a.scale_stride));
+                        vz = __ldg(reinterpret_cast<const uint2 *>(a.v_scale + static_cast<int64_t>(c) * a.scale_stride));
+                    }
+                    sm.ks[tid] = kz;
+                    sm.vs[tid] = vz;
+                }
             }
             __syncthreads();
         }
@@ -302,23 +350,53 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
         if constexpr (SP) {
             kcell = sm.cells[kl - base];
         }
-        const uint2 * kp = reinterpret_cast<const uint2 *>(k_cache + static_cast<int64_t>(kcell) * head_dim);
         uint2 kb[16], vb[16];
+        if constexpr (Q8) {
+            namespace kv8 = fn::qsa::kv8;
+            const int8_t * const kq = reinterpret_cast<const int8_t *>(k_cache);
+            const int8_t * const vq = reinterpret_cast<const int8_t *>(v_cache);
+            const uint2 sw = sm.ks[8 * warp + fr];
+            const uint32_t ks[4] = {kv8::dup_lo(sw.x), kv8::dup_lo(sw.x >> 16), kv8::dup_lo(sw.y),
+                                    kv8::dup_lo(sw.y >> 16)};
+            const uint32_t * kp = reinterpret_cast<const uint32_t *>(kq + static_cast<int64_t>(kcell) * head_dim);
 #pragma unroll
-        for (int32_t j = 0; j < 16; ++j) {
-            kb[j] = kl < n ? __ldg(kp + 4 * j + qp) : make_uint2(0u, 0u);
-        }
-#pragma unroll
-        for (int32_t kc = 0; kc < 16; ++kc) {
-            const int32_t vl = base + 4 * kc + (lane & 3);
-            int32_t vcell = vl;
-            if constexpr (SP) {
-                vcell = sm.cells[vl - base];
+            for (int32_t j = 0; j < 16; ++j) {
+                kb[j] = kl < n ? kv8::q4_h4(__ldg(kp + 4 * j + qp), ks[j / 4]) : make_uint2(0u, 0u);
             }
-            vb[kc] =
-                vl < n
-                    ? __ldg(reinterpret_cast<const uint2 *>(v_cache + static_cast<int64_t>(vcell) * head_dim + d0))
-                    : make_uint2(0u, 0u);
+            const int32_t vg = warp / 2;
+#pragma unroll
+            for (int32_t kc = 0; kc < 16; ++kc) {
+                const int32_t slot = 4 * kc + (lane & 3);
+                const int32_t vl = base + slot;
+                int32_t vcell = vl;
+                if constexpr (SP) {
+                    vcell = sm.cells[slot];
+                }
+                const uint32_t vs = reinterpret_cast<const uint16_t *>(&sm.vs[slot])[vg];
+                vb[kc] = vl < n ? kv8::q4_h4(
+                                      __ldg(reinterpret_cast<const uint32_t *>(
+                                          vq + static_cast<int64_t>(vcell) * head_dim + d0)),
+                                      kv8::dup_lo(vs))
+                                : make_uint2(0u, 0u);
+            }
+        } else {
+            const uint2 * kp = reinterpret_cast<const uint2 *>(k_cache + static_cast<int64_t>(kcell) * head_dim);
+#pragma unroll
+            for (int32_t j = 0; j < 16; ++j) {
+                kb[j] = kl < n ? __ldg(kp + 4 * j + qp) : make_uint2(0u, 0u);
+            }
+#pragma unroll
+            for (int32_t kc = 0; kc < 16; ++kc) {
+                const int32_t vl = base + 4 * kc + (lane & 3);
+                int32_t vcell = vl;
+                if constexpr (SP) {
+                    vcell = sm.cells[vl - base];
+                }
+                vb[kc] =
+                    vl < n
+                        ? __ldg(reinterpret_cast<const uint2 *>(v_cache + static_cast<int64_t>(vcell) * head_dim + d0))
+                        : make_uint2(0u, 0u);
+            }
         }
         // S = Q K^T: quadpair qp sums its 16 k-chunks for both M-blocks, then the quadpairs are added (xor 4, 8)
         float s[2][8];
@@ -462,29 +540,37 @@ bool aligned(const void * p, uintptr_t n) {
     return p != nullptr && reinterpret_cast<uintptr_t>(p) % n == 0;
 }
 
-int32_t ctas_per_sm(int32_t device, bool h = false) {
-    static int32_t cache[2][16] = {}; // per device (R14); ME3: [1] the host-K/V instantiation's
-    if (device < 0 || device >= 16) {
+int32_t ctas_per_sm(int32_t device, int32_t variant = 0) {
+    // 0: f16 resident, 1: f16 host-tier, 2: q8 resident
+    static int32_t cache[3][16] = {};
+    if (device < 0 || device >= 16 || variant < 0 || variant > 2) {
         return 0;
     }
-    if (cache[h][device] == 0) {
+    if (cache[variant][device] == 0) {
         int nb = 0;
         int ns = 0;
-        if (h) {
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, attend_kernel<true, true>, threads, 0) !=
+        if (variant == 1) {
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, attend_kernel<true, true, false>, threads, 0) !=
                 cudaSuccess) {
                 return 0;
             }
             ns = nb;
-        } else if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, attend_kernel<false>, threads, 0) !=
+        } else if (variant == 2) {
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, attend_kernel<false, false, true>, threads, 0) !=
+                    cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ns, attend_kernel<true, false, true>, threads, 0) !=
+                    cudaSuccess) {
+                return 0;
+            }
+        } else if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, attend_kernel<false, false, false>, threads, 0) !=
                        cudaSuccess ||
-                   cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ns, attend_kernel<true>, threads, 0) !=
+                   cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ns, attend_kernel<true, false, false>, threads, 0) !=
                        cudaSuccess) {
             return 0;
         }
-        cache[h][device] = nb < ns ? nb : ns;
+        cache[variant][device] = nb < ns ? nb : ns;
     }
-    return cache[h][device];
+    return cache[variant][device];
 }
 
 int32_t sm_count(int32_t device) {
@@ -499,6 +585,7 @@ size_t part_bytes() {
 }
 
 bool datc_prepare(int32_t rows, const prepare_args & a, void * stream, const int64_t * shift) {
+    const bool q8 = a.k_scale != nullptr || a.v_scale != nullptr;
     if (rows < 1 || rows > max_rows || a.row0 < 0 || a.row0 + rows > max_rows || stream == nullptr || a.max_cells < 1 ||
         !aligned(a.kv_k, 16) || !aligned(a.kv_v, 16) || a.k_norm == nullptr || a.n_before == nullptr ||
         a.pos == nullptr || a.stride == nullptr || !aligned(a.k_cache, 16) || !aligned(a.v_cache, 16) ||
@@ -506,14 +593,18 @@ bool datc_prepare(int32_t rows, const prepare_args & a, void * stream, const int
         (a.qfull != nullptr && (!aligned(a.qfull, 16) || a.q_norm == nullptr || !aligned(a.q16, 16) ||
                                 (a.q_f32 != nullptr && !aligned(a.q_f32, 16)))) ||
         (a.release_hc != nullptr && !aligned(a.release_hc, 16)) ||
-        (a.release_hmix != nullptr && !aligned(a.release_hmix, 16))) {
+        (a.release_hmix != nullptr && !aligned(a.release_hmix, 16)) ||
+        (q8 && (a.k_scale == nullptr || a.v_scale == nullptr || !aligned(a.k_scale, 8) || !aligned(a.v_scale, 8) ||
+                a.scale_stride < 4 || shift != nullptr))) {
         return false;
     }
     const int32_t blocks = rows + (a.release_hc != nullptr || a.release_hmix != nullptr ? 1 : 0);
-    if (shift != nullptr) {
-        prepare_kernel<true><<<blocks, prep_threads, 0, static_cast<cudaStream_t>(stream)>>>(a, rows, shift);
+    if (q8) {
+        prepare_kernel<false, true><<<blocks, prep_threads, 0, static_cast<cudaStream_t>(stream)>>>(a, rows, nullptr);
+    } else if (shift != nullptr) {
+        prepare_kernel<true, false><<<blocks, prep_threads, 0, static_cast<cudaStream_t>(stream)>>>(a, rows, shift);
     } else {
-        prepare_kernel<false><<<blocks, prep_threads, 0, static_cast<cudaStream_t>(stream)>>>(a, rows, nullptr);
+        prepare_kernel<false, false><<<blocks, prep_threads, 0, static_cast<cudaStream_t>(stream)>>>(a, rows, nullptr);
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -522,33 +613,45 @@ bool datc_prepare_lanes(int32_t lanes, const prepare_args * a, void * stream) {
     if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || stream == nullptr) {
         return false;
     }
+    const bool q8 = a[0].k_scale != nullptr || a[0].v_scale != nullptr;
     prepare_lanes_args p = {};
     for (int32_t u = 0; u < lanes; ++u) {
         const prepare_args & x = a[u];
+        const bool xq8 = x.k_scale != nullptr || x.v_scale != nullptr;
         if (x.qfull != nullptr || x.row0 != 0 || x.max_cells < 1 || !aligned(x.kv_k, 16) || !aligned(x.kv_v, 16) ||
             x.k_norm == nullptr || x.n_before == nullptr || x.pos == nullptr || x.stride == nullptr ||
             !aligned(x.k_cache, 16) || !aligned(x.v_cache, 16) || x.err == nullptr ||
             (x.k_f32 != nullptr && !aligned(x.k_f32, 16)) || !aligned(x.release_hc, 16) ||
-            !aligned(x.release_hmix, 16)) {
+            !aligned(x.release_hmix, 16) || xq8 != q8 ||
+            (q8 && (x.k_scale == nullptr || x.v_scale == nullptr || !aligned(x.k_scale, 8) || !aligned(x.v_scale, 8) ||
+                    x.scale_stride < 4))) {
             return false;
         }
         p.a[u] = x;
     }
-    prepare_lanes_kernel<<<dim3(max_rows + 1, static_cast<uint32_t>(lanes)), prep_threads, 0,
-                           static_cast<cudaStream_t>(stream)>>>(p);
+    if (q8) {
+        prepare_lanes_kernel<true><<<dim3(max_rows + 1, static_cast<uint32_t>(lanes)), prep_threads, 0,
+                                     static_cast<cudaStream_t>(stream)>>>(p);
+    } else {
+        prepare_lanes_kernel<false><<<dim3(max_rows + 1, static_cast<uint32_t>(lanes)), prep_threads, 0,
+                                      static_cast<cudaStream_t>(stream)>>>(p);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool datc_attend(const attend_args & a, void * stream, const int64_t * shift) {
     const bool sp = a.body != nullptr;
-    if (shift != nullptr && !sp) {
-        return false; // ME3: the host-backed KV serves the sparse draft only
+    const bool q8 = a.k_scale != nullptr || a.v_scale != nullptr;
+    if (shift != nullptr && (!sp || q8)) {
+        return false; // ME3: the host-backed KV serves F16 sparse draft only
     }
     if (stream == nullptr || a.row0 < 0 || a.row0 >= (sp ? max_sparse_steps : max_rows) || a.max_cells < 1 ||
         !aligned(a.q16, 16) ||
         !aligned(a.qfull, 16) || !aligned(a.k_cache, 16) || !aligned(a.v_cache, 16) || a.n_before == nullptr ||
         !aligned(a.part, 16) || !aligned(a.out, 16) || a.codes == nullptr || !aligned(a.scales, 8) ||
-        a.err == nullptr) {
+        a.err == nullptr ||
+        (q8 && (a.k_scale == nullptr || a.v_scale == nullptr || !aligned(a.k_scale, 8) || !aligned(a.v_scale, 8) ||
+                a.scale_stride < 4))) {
         return false;
     }
     int device = -1;
@@ -556,14 +659,17 @@ bool datc_attend(const attend_args & a, void * stream, const int64_t * shift) {
         return false;
     }
     const int32_t grid = sp ? sparse_cta : n_cta;
-    if (ctas_per_sm(device, shift != nullptr) * sm_count(device) < grid || grid * n_warp < n_fold) {
+    const int32_t variant = shift != nullptr ? 1 : q8 ? 2 : 0;
+    if (ctas_per_sm(device, variant) * sm_count(device) < grid || grid * n_warp < n_fold) {
         return false; // the grid barrier needs every CTA co-resident
     }
     kargs k = {a, grid, shift};
     void * params[] = {&k};
-    const void * f = shift != nullptr ? reinterpret_cast<const void *>(attend_kernel<true, true>)
-                     : sp             ? reinterpret_cast<const void *>(attend_kernel<true>)
-                                      : reinterpret_cast<const void *>(attend_kernel<false>);
+    const void * f = q8             ? (sp ? reinterpret_cast<const void *>(attend_kernel<true, false, true>)
+                                          : reinterpret_cast<const void *>(attend_kernel<false, false, true>))
+                     : shift != nullptr ? reinterpret_cast<const void *>(attend_kernel<true, true, false>)
+                     : sp               ? reinterpret_cast<const void *>(attend_kernel<true, false, false>)
+                                        : reinterpret_cast<const void *>(attend_kernel<false, false, false>);
     return cudaLaunchCooperativeKernel(f, dim3(grid), dim3(threads), params, 0, static_cast<cudaStream_t>(stream)) ==
            cudaSuccess;
 }
@@ -580,25 +686,30 @@ bool kernel_resources(int32_t which, resources & r) {
     if (which == 0 || which == 1) {
         return detail::in_resources(which, r);
     }
-    if (which < 2 || which > 4) {
+    if (which < 2 || which > 7) {
         return false;
     }
     cudaFuncAttributes fa = {};
     int device = -1;
-    const void * f = which == 2   ? reinterpret_cast<const void *>(prepare_kernel<false>)
-                     : which == 3 ? reinterpret_cast<const void *>(attend_kernel<false>)
-                                  : reinterpret_cast<const void *>(attend_kernel<true>);
+    const void * f = which == 2   ? reinterpret_cast<const void *>(prepare_kernel<false, false>)
+                     : which == 3 ? reinterpret_cast<const void *>(attend_kernel<false, false, false>)
+                     : which == 4 ? reinterpret_cast<const void *>(attend_kernel<true, false, false>)
+                     : which == 5 ? reinterpret_cast<const void *>(prepare_kernel<false, true>)
+                     : which == 6 ? reinterpret_cast<const void *>(attend_kernel<false, false, true>)
+                                  : reinterpret_cast<const void *>(attend_kernel<true, false, true>);
     if (cudaFuncGetAttributes(&fa, f) != cudaSuccess || cudaGetDevice(&device) != cudaSuccess) {
         return false;
     }
     r.regs = fa.numRegs;
     r.local_bytes = static_cast<int32_t>(fa.localSizeBytes);
     r.shared_bytes = static_cast<int32_t>(fa.sharedSizeBytes);
-    if (which >= 3) {
-        r.ctas_per_sm = ctas_per_sm(device);
+    if (which == 3 || which == 4) {
+        r.ctas_per_sm = ctas_per_sm(device, 0);
+    } else if (which == 6 || which == 7) {
+        r.ctas_per_sm = ctas_per_sm(device, 2);
     } else {
         int nb = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, prepare_kernel<false>, prep_threads, 0) != cudaSuccess) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, f, prep_threads, 0) != cudaSuccess) {
             return false;
         }
         r.ctas_per_sm = nb;

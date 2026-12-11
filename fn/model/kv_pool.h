@@ -93,6 +93,13 @@ class kv_pool {
     int32_t page_cells() const { return page_cells_; }
     int64_t page_bytes(int32_t card) const { return page_bytes_[card]; }
     int64_t granularity(int32_t card) const { return gran_[card]; }
+    int64_t fixed_tail_bytes(int32_t card) const {
+        int64_t s = 0;
+        for (const pclass & c : cls_) {
+            s += c.tail[card];
+        }
+        return s;
+    }
     // the startup ledger's lines: page geometry, physical and virtual bytes a card, the fixed tails
     std::vector<std::string> ledger() const;
     // TEST ONLY (state-test mu1): the next mapping fails on card at its slice `after` (a both-card transaction's

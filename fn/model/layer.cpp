@@ -624,9 +624,12 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
         ua.rope_off  = c.pos_off;  // MUP1 piece 5
         ua.rows = rows;
         ua.max_cells = st.n_cells;
+        ua.ring_mask = st.idx_ring_mask;
+        ua.f16_summaries = st.idx_f16;
         if (c.kv != nullptr) { // ME6: the host-backed tier's key window (kv_tier.h)
             ua.keys = c.kv->keys(r, st.kv_attn);
             ua.shift = c.kv->shift(r);
+            ua.ring_mask = 0u;
         }
         if (!fn::qsa::summary_update(ua, c.stream)) {
             return fail(err, "summary_update");
@@ -640,9 +643,10 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
         sa.rope_off  = c.pos_off;
         sa.max_cells = st.n_cells;
         sa.rope = fn::qsa::model_rope();
-        sa.ws = fn::qsa::carve(c.qsa_ws);
+        sa.ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells);
         sa.body = ws.sel_body;
         sa.offsets = ws.sel_off;
+        sa.f16_summaries = st.idx_f16;
         if (!fn::qsa::select(rows, sa, c.stream)) {
             return fail(err, "qsa select");
         }
@@ -672,6 +676,7 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
     aa.v_cache = st.v_cache;
     aa.k_scale = st.k_scale; // KV8: set in q8
     aa.v_scale = st.v_scale;
+    aa.scale_stride = st.scale_stride;
     if (c.kv != nullptr) {
         // ME1: the host-backed KV: the window's pointers and the body with the older blocks gathered (kv_tier.h)
         if (!c.kv->select(r, st.kv_attn, rows, ws.sel_body, ws.sel_off, c.rings->err(r), c.stream, aa.body, err)) {
@@ -947,11 +952,12 @@ bool hc_sublayer_lanes(card_ctx * const     c[],
 bool dense_joint_run(card_ctx * const c[], int32_t lanes, fn::dense::product_args a, const fn::xchg::joint_rings & jr,
                      void * work, const use_counters & u, const char * piece, std::string & err) {
     if (lanes < 2 || lanes > fn::xchg::max_lanes || work == nullptr) {
-        return fail(err, std::string(piece) + ": 2 .. 4 lanes with the joint work");
+        return fail(err, std::string(piece) + ": 2 .. 8 lanes with the joint work");
     }
     const card_ctx & c0 = *c[0];
     fn::dense::joint_args ja;
     ja.lanes = lanes;
+    ja.dense_f16 = lanes >= 5;
     ja.hmix_lane_floats = static_cast<int32_t>(fn::xchg::joint_rings::lane_floats());
     a.hmix = hmix_in(c0, u);
     a.hmix_peer_half = 1 - c0.card;
@@ -1358,13 +1364,19 @@ bool resolve_state(const model & m, int32_t layer, int32_t card, layer_state & o
         }
         out.k_scale = ks + col;
         out.v_scale = vs + col;
+        out.scale_stride = m.kv_scale_stride;
     }
     if (card == (layer / fn::full_attn_interval) % 2) {
-        // ME6: with the host-backed tier the keys' class is their host history
-        const char * kcls = m.state_class("target index keys (ME6)") != nullptr ? "target index keys (ME6)"
-                                                                                : "target index keys and summaries";
-        out.idx_keys = reinterpret_cast<uint16_t *>(part(kcls, L + " keys"));
+        // ME6: with the host-backed tier the keys' class is their host history; otherwise K1's 16-cell ring
+        if (m.state_class("target index keys (ME6)") != nullptr) {
+            out.idx_keys = reinterpret_cast<uint16_t *>(part("target index keys (ME6)", L + " keys"));
+            out.idx_ring_mask = 0u;
+        } else {
+            out.idx_keys = reinterpret_cast<uint16_t *>(part("index key rings", L + " key ring"));
+            out.idx_ring_mask = fn::qsa::key_ring_mask;
+        }
         out.idx_summaries = reinterpret_cast<float *>(part("target index keys and summaries", L + " summaries"));
+        out.idx_f16 = m.idx_f16;
         return out.idx_keys != nullptr && out.idx_summaries != nullptr;
     }
     return true;
@@ -1692,6 +1704,7 @@ bool resolve_card(const model & m, int32_t card, void * stream, card_ctx & out, 
     out.ex.status =
         reinterpret_cast<uint32_t *>(ex + off[7]); // off[6]: the kernels' out, unused (the X-F partial is ours)
     out.qsa_ws = ws->part_ptr(p_qsa, card);
+    out.qsa_ws_cells = m.n_cells > 0 ? m.n_cells : fn::qsa::default_ws_cells;
     out.qsa_io = ws->part_ptr(p_io, card);
     out.grids = ws->part_ptr(p_grid, card);
     out.dense_work = ws->part_ptr(p_dw, card);
@@ -2078,6 +2091,8 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
             ua[k].rope_off         = c.pos_off;  // MUP1 piece 5
             ua[k].rows             = j.rows;
             ua[k].max_cells = sk.n_cells;
+            ua[k].ring_mask = sk.idx_ring_mask;
+            ua[k].f16_summaries = sk.idx_f16;
             sa[k].summaries = sk.idx_summaries;
             sa[k].q = c.ws.iq;
             sa[k].q_norm = w.idx_q_norm;
@@ -2085,9 +2100,10 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
             sa[k].rope_off         = c.pos_off;
             sa[k].max_cells = sk.n_cells;
             sa[k].rope = fn::qsa::model_rope();
-            sa[k].ws = fn::qsa::carve(c.qsa_ws);
+            sa[k].ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells);
             sa[k].body = c.ws.sel_body;
             sa[k].offsets = c.ws.sel_off;
+            sa[k].f16_summaries = sk.idx_f16;
             off[k] = c.ws.sel_off;
             body[k] = c.ws.sel_body;
             peer[k] = c.rings->slot(1 - r, fn::xchg::msg::select, sel_slot);
@@ -2138,6 +2154,7 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
         a.v_cache = sk.v_cache;
         a.k_scale = sk.k_scale;
         a.v_scale = sk.v_scale;
+        a.scale_stride = sk.scale_stride;
         a.depth = c.n_before;
         a.max_cells = sk.n_cells;
         a.theta_scale = fn::qsa::attn::rope_theta_scale();
@@ -2329,21 +2346,22 @@ size_t joint_route_bytes() {
 
 namespace {
 
-int64_t lane_kernel_ws_bytes() {
-    return align256(int64_t(fn::qsa::workspace_bytes())) + align256(int64_t(fn::qsa::attn::workspace_bytes())) +
+int64_t lane_kernel_ws_bytes(int32_t n_cells) {
+    return align256(int64_t(fn::qsa::workspace_bytes(n_cells))) + align256(int64_t(fn::qsa::attn::workspace_bytes())) +
            align256(int64_t(fn::gdn::workspace_bytes()));
 }
 
 } // namespace
 
-size_t joint_kernel_ws_bytes() {
-    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes());
+size_t joint_kernel_ws_bytes(int32_t n_cells) {
+    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes(n_cells));
 }
 
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c) {
-    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes();
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t n_cells) {
+    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes(n_cells);
     c.qsa_ws = p;
-    p += align256(int64_t(fn::qsa::workspace_bytes()));
+    c.qsa_ws_cells = n_cells;
+    p += align256(int64_t(fn::qsa::workspace_bytes(n_cells)));
     c.attn_ws = p;
     p += align256(int64_t(fn::qsa::attn::workspace_bytes()));
     c.gdn_ws = p;
@@ -2378,7 +2396,7 @@ bool joint_check(const joint_lanes & j, const layer_weights & w, const layer_sta
     if (j.lanes < 2 || j.lanes > fn::xchg::max_lanes || j.jr == nullptr || j.dense_work == nullptr || j.rows < 2 ||
         j.rows > layer_max_rows) {
         return fail(err,
-                    "joint step: lanes outside 2 .. 4, rows outside 2 .. 5, or no joint "
+                    "joint step: lanes outside 2 .. 8, rows outside 2 .. 5, or no joint "
                     "rings or work");
     }
     for (int32_t k = 0; k < j.lanes; ++k) {

@@ -90,10 +90,18 @@ struct state_params {
     // ME1: both logical cards on one device (model::single): the "HC and PLE replicas (PB1)" class holds the draft's
     // full norms only (the prompt path reads the peer's HC and PLE tensors where they are resident)
     bool single = false;
+    // QFFL-1C: one device, resident weights (no expert cache): shares card-0 ladder workspace and FFN scratch
+    bool single_resident = false;
     // KV8 (--fnfl-kv-format q8; the switch ends at KV8's disposition): "target KV (K0)" in the 8-bit format: each
-    // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][64], cell-major
-    // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
+    // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][stride],
+    // cell-major (cell c, QSA layer o, group g at [c * stride + 4 o + g]; fn/kernels/qsa/kv_q8.cuh).
     bool kv_q8 = false;
+    // QFFL-KVM1 K2: reserve "draft index (SP2)" and "L48 key ring" only when draft.attention == "sparse"
+    bool draft_sparse = false;
+    // QFFL-KVM1 K4: store draft KV (L48 K/V) as group-64 Q8 codes + FP16 scales
+    bool draft_kv_q8 = false;
+    // QFFL-KVM1 K5: store QSA index summaries as tiled FP16 (8,192 B/tile)
+    bool idx_f16 = false;
     window  win;  // TTTS1: the box's layers and extras (whole by default)
     // TTTS2/Q4-35B: output.weight is Q8_0 or Q6_K: the draft head copy holds those rows (head::draft_head_bytes)
     bool            head_q8    = false;
@@ -115,12 +123,47 @@ int64_t pass_head_bytes();   // the head's moments, mixed half, full row and gre
 // up to five records (the selector's live steps), 1,572,864 + 82,560 bytes
 int64_t checkpoint_bytes(const state_params & p);
 
-// the per-cell bytes of the classes that grow with capacity, per card (KV, draft KV, index keys and summaries); KV8:
-// kv_q8 the 8-bit target KV's (codes and the 128-byte scale rows)
-int64_t           bytes_per_cell(int32_t card, bool kv_q8 = false, const window & w = window());
-// KV8: the FP16 scales a cell in each of the q8 scale parts (12 QSA layers x 4 groups of 64, padded to 64: 128 bytes,
-// so a 16,384-cell page's slice is 2 MiB, the VMM granularity)
+// the per-cell bytes of the classes that grow with capacity, per card (KV, draft KV, index keys/summaries)
+int64_t bytes_per_cell(int32_t card, bool kv_q8 = false, const window & w = window(), bool draft_sparse = false,
+                       bool draft_kv_q8 = false, bool idx_f16 = false, bool pooled = false);
+// KV8: the FP16 scales a cell in each of the pooled q8 scale parts (64 -> 128 bytes/cell, 2 MiB/16K page)
 constexpr int32_t kv_q8_scale_stride = 64;
+
+// QFFL-KVM1 / QFFL15: whether state_params represents a pooled multi-slot reservation (2-card TP or 1-card resident)
+inline bool state_pooled(const state_params & p) {
+    return p.n_slots > 1 && (!p.single || p.single_resident) && p.kv_window == 0;
+}
+
+// QFFL-KVM1 K3+K4: target Q8 scale row stride (64 pooled; 44 single-slot with shared draft Q8; 40 single-slot target-only)
+inline int32_t kv_scale_stride_of(const state_params & p) {
+    if (!p.kv_q8) {
+        return 0;
+    }
+    if (state_pooled(p)) {
+        return kv_q8_scale_stride;
+    }
+    return (p.draft_kv_q8 && p.win.head) ? (n_qsa_layers + 1) * 4 : n_qsa_layers * 4;
+}
+
+// QFFL-KVM1 K4: draft Q8 scale row stride (shares target scale rows when kv_q8; standalone 4 or pooled 64 when bf16)
+inline int32_t draft_scale_stride_of(const state_params & p) {
+    if (!p.draft_kv_q8 || !p.win.head) {
+        return 0;
+    }
+    if (p.kv_q8) {
+        return kv_scale_stride_of(p);
+    }
+    return state_pooled(p) ? kv_q8_scale_stride : 4;
+}
+
+// QFFL-KVM1 K1: number of 16-cell BF16 index key rings owned by `card` (target QSA layers + optional draft)
+int32_t index_ring_layers(const window & w, int32_t card, bool draft_sparse, bool single);
+
+// QFFL-KVM1 K5: KV pool page size in cells (32,768 when FP16 summaries so 5 owned layers = exact 2.00 MiB/page)
+constexpr int32_t kv_page_cells = 16384;
+inline int32_t kv_page_cells_for(bool idx_f16) {
+    return idx_f16 ? 32768 : kv_page_cells;
+}
 
 // the classes in reservation order: target KV, draft KV, target index keys and summaries, draft index (SP2: both
 // cards),
@@ -145,9 +188,7 @@ bool slot_class(const std::string & name);
 // MU1: the slot classes whose per-cell parts a multi-slot load takes from the shared KV pool (fn/model/kv_pool.h)
 // instead of a reservation of their own: each slot sees the whole capacity, the slots together use it once
 bool pooled_class(const std::string & name);
-// MU1: the KV pool's page (cells): 16 pages of 16,384 at 262,144 cells; every pooled part's page slice is a multiple of
-// the CUDA allocation granularity (2 MiB on sm_70)
-constexpr int32_t kv_page_cells = 16384;
+// MU1: the KV pool's default page size is kv_page_cells (16384, or 32768 with idx_f16 via kv_page_cells_for)
 // MU1: the other-reader lane (a multi-slot load only): its own prompt arena, laid out for chunks of at most lane_rows
 // rows in halves of lane_half_rows, and one PLE staging slot of lane_rows rows, so a reader TU serves out of turn runs
 // a chunk while the live reader's chunk stays suspended in the main arena
@@ -176,6 +217,9 @@ struct vision_params {
     // one box (it drafts over the rows it supplies): the weights class's image-token row on each card, the draft's
     // input at image rows (vision_service::token_row; the split's back embeds the tokens itself)
     bool    token_row    = false;
+    // VIS1B (Route B, --fnfl-mmproj-host): keep projector weights in pinned host memory ("vision host weights (VIS1B)")
+    // and borrow device weight arena + encoder scratch only while encoding an image (0 MiB idle vision VRAM).
+    bool    host_weights = false;
 };
 
 // the image-token row (vision_params::token_row), each card: the token (int32) and the embed error word, then

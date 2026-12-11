@@ -36,6 +36,20 @@ struct fnfl_config {
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;
     int32_t spec_d = 3;       // QFFL3: default 3 drafts per speculative step, 1..4 (--fnfl-spec-d)
+    // QFFL13 (s6/s8): gated host-built n-gram draft chain ON by default (--fnfl-draft-chain-mode off to disable)
+    int32_t cascade_ngram         = 4;
+    int32_t cascade_cap           = 150000;
+    int32_t cascade_mode          = 3; // 0 off, 1 append, 2 substitute, 3 chain
+    int32_t cascade_chain         = 3; // mode 3 max links (1..4)
+    int32_t cascade_chain_min_gen = 0; // mode 3 band gate (0 = open)
+    int32_t cascade_lead          = 2;
+    int32_t cascade_min_order     = 2;
+    // QFFL13 (s7): adaptive draft depth controller + gate coupling (OFF by default)
+    bool    adaptive_d            = false;
+    int32_t adaptive_window       = 64;
+    int32_t adaptive_cooldown     = 64;
+    int32_t adaptive_margin       = 50;
+    bool    cascade_adaptive      = false;
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
@@ -46,6 +60,8 @@ struct fnfl_config {
     int32_t test_fail_step = 0;    // TEST (--fnfl-test-fail-step K): step K of the next request fails once; 0 off
     // ME1 (--fnfl-single-card N): both logical cards on device N with the expert cache; -1 off
     int32_t single_card = -1;
+    // QFFL-1C (--fnfl-single-resident N): both logical cards on device N with all weights resident, no cache; -1 off
+    int32_t single_resident = -1;
     int32_t expert_pool_mib = -1; // ME1 (--fnfl-expert-pool-mib): the cache's GPU pool; -1: free less the reserve
     int32_t expert_cpu = -1;      // ME1 (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
     bool cached_tp = false;       // ME1 (--fnfl-cached-tp): the two cards with the routed experts from the cache
@@ -62,10 +78,14 @@ struct fnfl_config {
     // its own (--fnfl-expert-executor among them); --fnfl-expert-reserve-mib, --ex-reserve-mib's server form
     std::vector<std::pair<std::string, std::string>> settings;
     int32_t expert_reserve_mib = 768;
-    // KV8 (--fnfl-kv-format bf16|q8; empty: the default, fnfl_kv_format): the target KV's format. q8 serves
-    // resident TP on two cards only; with more than one slot the KV pool is then n_ctx cells (each slot's context
-    // stays at most the training context)
+    // KV8/QFFL-1C (--fnfl-kv-format bf16|q8; empty: the default, fnfl_kv_format): the target KV's format. q8 serves
+    // resident TP on two cards and --fnfl-single-resident on one card; with more than one slot on TP the KV pool is
+    // then n_ctx cells (each slot's context stays at most the training context)
     std::string kv_format;
+    // QFFL-KVM1: --fnfl-draft-kv-format auto|f16|q8, --fnfl-index-format f32|f16, --fnfl-prompt-chunk 2048|4096|8192
+    std::string draft_kv_format;
+    std::string index_format;
+    int32_t     prompt_chunk = 8192;
     // TTTS1 (--fnfl-split-layer K, 2 .. 47; 0: one box): the split across two boxes, resident TP on each. This server
     // is the leader, the front (layers 0 .. K - 1, the embeddings), connecting to its follower, `fnfl-drive stage`
     // (the back: layers K .. 47, the head and the draft), at split_addr:split_port (--fnfl-split-addr IP,
@@ -80,16 +100,33 @@ struct fnfl_config {
     // load). Its classes are reserved on the box that embeds (the split's front: in the unused other-reader arena);
     // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
     std::string                                      mmproj;
+    // VIS1B (Route B, --fnfl-mmproj-host / --fnfl-mmproj-host-chunk / --fnfl-mmproj-host-stream):
+    // host-pinned projector weights (0 MiB idle vision weight/scratch VRAM), borrowed per image or streamed per block stage
+    bool                                             mmproj_host        = false;
+    int32_t                                          mmproj_host_chunk  = 0;
+    bool                                             mmproj_host_stream = false;
 };
 
-// KV8 Amendment 1 (operator, 2026-10-22: q8 the serving default): the target KV's format from c alone (its kv_format
-// and its --fnfl-single-card, --fnfl-cached-tp and --fnfl-kv-host settings), no model or device touched. Not given: q8
-// on resident TP on two cards (Config A), bf16 on the others (not a refusal). Given: that value, q8 refused on the
-// others and any value but bf16 or q8 refused (false, err set). line: the startup line's text, "q8 (default)", "bf16
-// (default: <config> has no q8)", "q8" or "bf16".
+inline bool fnfl_mmproj_host(const fnfl_config & config) {
+    return config.mmproj_host && !config.mmproj.empty();
+}
+
+inline bool fnfl_mmproj_host_stream(const fnfl_config & config) {
+    return fnfl_mmproj_host(config) && config.mmproj_host_stream;
+}
+
+// KV8 Amendment 1 / QFFL-1C: the target KV's format from c alone (its kv_format and its --fnfl-single-card,
+// --fnfl-single-resident, --fnfl-cached-tp and --fnfl-kv-host settings), no model or device touched. Not given: q8
+// on resident TP or --fnfl-single-resident, bf16 otherwise. False with an explicit error on any other value, when q8
+// is asked for on an expert-cached/kv-host configuration, or when --fnfl-single-resident is combined with them.
 struct fnfl_kv_choice {
-    bool q8 = false;
+    bool        q8           = false;
+    bool        draft_q8     = false;
+    bool        idx_f16      = false;
+    int32_t     prompt_chunk = 8192;
     std::string line;
+    std::string draft_line;
+    std::string index_line;
 };
 bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & err);
 
@@ -111,11 +148,11 @@ struct fnfl_load_params {
     int32_t n_ubatch = 0;
     std::vector<int32_t> eog_ids; // the vocabulary's end-of-generation IDs (the tokenizer's is_eog set)
     fnfl_config config;
-    // TK1: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p)
+    // TK1/K6: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p)
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
-    float min_p = 0.05f;
+    float min_p = 0.0f;
 };
 
 // a request's sampling and token budget (SV1), set before its prefill
@@ -124,7 +161,7 @@ struct fnfl_sampling {
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
-    float min_p = 0.05f;
+    float min_p = 0.0f;
     int32_t max_tokens = -1; // the request's n_predict; -1: unlimited, which becomes the context room
     int32_t n_ctx = 0;       // the shell's slot context (the room is n_ctx less the tokens the slot holds)
     bool ignore_eos = false; // VBENCH: end only at the budget; an end-of-generation token is returned (vLLM's)
@@ -169,6 +206,11 @@ struct fnfl_model_meta {
     int32_t n_slots = 1;
     int64_t pool_cells = 0;
     int32_t pool_page_cells = 0;
+    // QFFL-KVM1: resolved runtime formats for /props
+    std::string kv_format;
+    std::string draft_kv_format;
+    std::string index_format;
+    int32_t     prompt_chunk = 8192;
 };
 
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
@@ -184,6 +226,12 @@ struct fnfl_step_result {
     uint32_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
     int32_t think_extra[5] = {};
+    // QFFL13 (s6/s8): speculative draft telemetry & chain census
+    int32_t d = 0;
+    int32_t a = 0;
+    int32_t chain = 0;
+    int32_t chain_committed = 0;
+    int32_t chain_gated = 0;
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
@@ -326,8 +374,8 @@ struct fnfl_pool_report {
     bool on = false;
     int32_t pages = 0, page_cells = 0, free_pages = 0, reclaims = 0;
     int64_t capacity_cells = 0;
-    int32_t mapped[8]      = {};  // TTTS1: up to eight slots on the split
-    bool    busy[8]        = {};
+    int32_t mapped[16]     = {};  // TTTS1/QFFL10: up to 16 slots on the split
+    bool    busy[16]       = {};
 };
 
 // a slot's read prepared: the input owned, the reuse decided and executed (a pure extension, the slot's latest
@@ -465,3 +513,13 @@ int32_t     fnfl_read_begin_images(fnfl_engine *             engine,
                                    const fnfl_prompt_image * images,
                                    int32_t                   n_images,
                                    int32_t *                 n_processed = nullptr);
+
+// QFFL12 (s1, fixed): compact, pooled-VMM-safe engine state blob dump/adopt & eviction-only RAM budget hooks.
+int64_t     fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err);
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err);
+fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
+                             const int32_t * pfx, int64_t n_pfx, std::string & err);
+using fnfl_reclaim_cb = void (*)(int32_t slot, void * user);
+void        fnfl_set_reclaim_hook(fnfl_engine * engine, fnfl_reclaim_cb cb, void * user);
+// Effective Tier-2 host RAM budget in bytes: min(user_cap_bytes, max(0, MemAvailable - ple_bytes - 2 GiB + cur_bytes)).
+int64_t     fnfl_state_cache_budget_bytes(const fnfl_engine * engine, int64_t user_cap_bytes, int64_t cur_bytes);

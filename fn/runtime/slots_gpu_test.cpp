@@ -47,8 +47,15 @@
 // loan and its slot re-reads; erase and truncate on one slot leave the other's tokens and history; FMU2 Amendment 3
 // (C11): two slots through engine::step_joint step alone, each slot's steps, tokens and ledger its engine::step run's.
 
+#include "fn/kernels/head/head.h"
 #include "fn/kernels/round/version.h"
+#include "fn/kernels/qsa/qsa_prompt.h"
+#include "fn/loader/loader.h"
 #include "fn/loader/run_load.h"
+#include "fn/model/prompt.h"
+#include "fn/quant/formats.h"
+#include "fn/quant/synth.h"
+#include "fn/runtime/prefill.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/layer.h"
 #include "fn/model/model.h"
@@ -56,11 +63,16 @@
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/joint.h"
 #include "fn/runtime/runtime.h"
+#include "fn/runtime/target.h"
 #include "fn/runtime/target_cmds.h"
 #include "fn/tools/cases.h"
 
 #include <cuda_runtime.h>
 
+#include <sys/mman.h>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -142,6 +154,7 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
     sp.ple_conv_kernel = 4;
     sp.ple_ngram = 3;
     sp.kv_q8 = q8;
+    sp.n_slots = 4;
     md::state_params hp = sp;
     hp.n_cells = cells / 2;
     std::vector<md::buffer_class> full, half;
@@ -162,6 +175,9 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
     for (const std::string & l : pool.ledger()) {
         printf("state-test mu1: %s\n", l.c_str());
     }
+    put("A Stage 1 zero fixed tail (0 / 0 MiB fixed bytes in kv_pool)",
+        pool.fixed_tail_bytes(0) == 0 && pool.fixed_tail_bytes(1) == 0,
+        "tail=" + std::to_string(pool.fixed_tail_bytes(0)) + "/" + std::to_string(pool.fixed_tail_bytes(1)));
     // the per-cell parts on each card
     std::vector<pooled_part> parts[2];
     for (size_t k = 0; k < full.size(); ++k) {
@@ -753,11 +769,14 @@ bool cu_regions(md::model & m, int32_t slot, std::vector<cu_region> & out) {
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)"},
                           {"round and pass (TG1)", "embedding boundary (B <= 5)"},
                           {"draft KV (F16)", nullptr},
-                          {"draft index (SP2)", "L48 keys"},
+                          {"index key rings", "L48 key ring"},
                           {"draft index (SP2)", "L48 summaries"}};
     for (const want & w : wants) {
         const md::reserved_class * rc = m.state_class(w.cls);
         if (rc == nullptr) {
+            if (std::strcmp(w.cls, "index key rings") == 0 || std::strcmp(w.cls, "draft index (SP2)") == 0) {
+                continue;
+            }
             return false;
         }
         for (int32_t card = 0; card < 2; ++card) {
@@ -1619,11 +1638,754 @@ int fnfl_state_test_mu1(const std::string & run,
     const bool catchup_only = run == "catchup" || run == "catchup-eager";
     if (!read_only && !joint_only && !catchup_only) {
         part_a(dev0, dev1, kv_q8);
+        // QFFL-KVM1 Stage 2B: 32K page geometry + 1M-cell dry kv_pool reservation (q8 target + q8 draft + f16 index)
+        {
+            md::model m2;
+            m2.device[0] = dev0;
+            m2.device[1] = dev1;
+            const int32_t cells = 1048576, pc = md::kv_page_cells_for(true);
+            md::state_params sp;
+            sp.n_cells         = cells;
+            sp.ple_conv_kernel = 4;
+            sp.ple_ngram       = 3;
+            sp.kv_q8           = true;
+            sp.draft_kv_q8     = true;
+            sp.idx_f16         = true;
+            sp.n_slots         = 4;
+            md::state_params hp = sp;
+            hp.n_cells          = cells / 2;
+            std::vector<md::buffer_class> full, half;
+            const std::vector<md::buffer_class> a2 = md::state_classes(sp), b2 = md::state_classes(hp);
+            for (size_t i = 0; i < a2.size(); ++i) {
+                if (md::pooled_class(a2[i].name)) {
+                    full.push_back(a2[i]);
+                    half.push_back(b2[i]);
+                }
+            }
+            md::kv_pool pool2;
+            std::string err2;
+            const bool init_ok = pool2.init(m2, full, half, 4, cells, pc, err2, cells);
+            const bool ens_ok  = init_ok && pool2.ensure(0, cells, err2) && pool2.pages().mapped(0) == cells / pc &&
+                                 pool2.pages().free_pages() == 0 && pool2.trim(0, 0, err2);
+            put("A Stage 2B f16 index: 32K pages, 0/0 fixed tails, 1M-cell (1,048,576) dry reservation",
+                init_ok && ens_ok && pool2.page_cells() == 32768 && pool2.fixed_tail_bytes(0) == 0 &&
+                    pool2.fixed_tail_bytes(1) == 0,
+                err2.empty() ? ("page_bytes=" + std::to_string(pool2.page_bytes(0)) + "/" +
+                                std::to_string(pool2.page_bytes(1)))
+                             : err2);
+        }
     }
     fnfl_target_args a;
     a.kv_q8 = kv_q8;
     part_b(a, run == "eager" || read_only || joint_eager || run == "catchup-eager", read_only, joint_only,
            run == "joint-san", catchup_only, nodes, x16, spec_d);
     printf("state-test mu1: %s\n", g_fail == 0 ? "PASS" : "FAIL");
+    return g_fail == 0 ? 0 : 1;
+}
+
+namespace {
+
+uint64_t mix1c(uint64_t z) {
+    z += 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+float unif1c(uint64_t seed, uint64_t i) {
+    return float(mix1c(seed ^ mix1c(i)) >> 40) / float(1u << 24) * 2.0f - 1.0f;
+}
+
+uint16_t f32_to_bf16_1c(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+bool synth_tensor_1c(const md::model & m, int32_t t, uint8_t * dst, int64_t bytes) {
+    const md::tensor_place & tp = m.tp(t);
+    const md::src_conv       sc = m.sources[size_t(t)].conv;
+    fn::quant::wfmt          f{};
+    if (sc == md::src_conv::f32_bf16 || sc == md::src_conv::f32_f16) {
+        f = fn::quant::wfmt::f32;
+    } else if (sc == md::src_conv::bf16_f16) {
+        f = fn::quant::wfmt::bf16;
+    } else if (sc == md::src_conv::q8_f16) {
+        f = fn::quant::wfmt::q8_0;
+    } else {
+        std::string fmt = tp.format;
+        for (char & ch : fmt) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (!fn::quant::wfmt_of_name(fmt.c_str(), f)) {
+            fprintf(stderr, "resident-1c-test: %s: format %s has no generator\n", tp.name, tp.format);
+            return false;
+        }
+    }
+    const bool        bf16_exact = sc == md::src_conv::f32_bf16;
+    const std::string name       = tp.name;
+    const uint64_t    seed       = mix1c(0x5146464c3143ull + uint64_t(t) * 0x10001ull);
+    const bool        is_float   = f == fn::quant::wfmt::bf16 || f == fn::quant::wfmt::f16 || f == fn::quant::wfmt::f32;
+    const int64_t     esize      = f == fn::quant::wfmt::f32 ? 4 : 2;
+    const int64_t     unit       = is_float ? esize : fn::quant::info(f).block_bytes;
+    if (bytes % unit != 0) {
+        fprintf(stderr, "resident-1c-test: %s: %lld bytes not divisible by unit %lld\n", tp.name,
+                (long long) bytes, (long long) unit);
+        return false;
+    }
+    const int64_t        n_units   = bytes / unit;
+    const int64_t        per_chunk = std::max<int64_t>(1, (int64_t(1) << 20) / unit);
+    const int64_t        n_chunks  = (n_units + per_chunk - 1) / per_chunk;
+    std::atomic<int64_t> next{ 0 };
+    std::atomic<bool>    bad{ false };
+    const auto           work = [&]() {
+        for (int64_t ch; (ch = next.fetch_add(1)) < n_chunks;) {
+            const int64_t u0 = ch * per_chunk, u1 = std::min(n_units, u0 + per_chunk);
+            uint8_t *     p = dst + u0 * unit;
+            if (!is_float) {
+                const uint64_t sd = mix1c(seed + uint64_t(ch));
+                if (!fn::quant::synth_blocks(f, sd, u1 - u0, p)) {
+                    bad = true;
+                    continue;
+                }
+                const int64_t d_at  = f == fn::quant::wfmt::q6_k ? 208 : 0;
+                const int64_t d2_at = (f == fn::quant::wfmt::q4_k || f == fn::quant::wfmt::q5_k ||
+                                       f == fn::quant::wfmt::q5_1) ? 2 : -1;
+                const bool    d_sig = f == fn::quant::wfmt::q6_k || f == fn::quant::wfmt::q2_0 ||
+                                      f == fn::quant::wfmt::q8_0 || f == fn::quant::wfmt::iq4_nl ||
+                                      f == fn::quant::wfmt::iq4_xs || f == fn::quant::wfmt::q5_1;
+                const bool   d2_sig = f == fn::quant::wfmt::q5_1;
+                for (int64_t i = u0; i < u1; ++i) {
+                    const double   x1 = (unif1c(sd, uint64_t(i) * 2) + 1.0) * 0.5;
+                    const float    s1 = (d_sig && (mix1c(sd ^ (uint64_t(i) * 3 + 1)) & 1) != 0 ? -1.0f : 1.0f) *
+                                        static_cast<float>(1e-6 * std::pow(100.0, x1));
+                    const uint16_t h1 = fn::quant::f32_to_f16(s1);
+                    std::memcpy(dst + i * unit + d_at, &h1, 2);
+                    if (d2_at >= 0) {
+                        const double   x2 = (unif1c(sd, uint64_t(i) * 2 + 1) + 1.0) * 0.5;
+                        const float    s2 = (d2_sig && (mix1c(sd ^ (uint64_t(i) * 5 + 2)) & 1) != 0 ? -1.0f : 1.0f) *
+                                            static_cast<float>(1e-6 * std::pow(100.0, x2));
+                        const uint16_t h2 = fn::quant::f32_to_f16(s2);
+                        std::memcpy(dst + i * unit + d2_at, &h2, 2);
+                    }
+                }
+                continue;
+            }
+            for (int64_t i = u0; i < u1; ++i) {
+                const float u = unif1c(seed, uint64_t(i));
+                const float v = name.find("norm") != std::string::npos   ? 0.5f + 0.05f * u :
+                                name.find("ssm_a") != std::string::npos ? -0.5f - 0.5f * std::fabs(u) :
+                                                                         0.005f * u;
+                if (f == fn::quant::wfmt::f32) {
+                    uint32_t w = 0;
+                    std::memcpy(&w, &v, 4);
+                    w = bf16_exact ? uint32_t(f32_to_bf16_1c(v)) << 16 : w;
+                    std::memcpy(dst + i * 4, &w, 4);
+                } else {
+                    const uint16_t h = f == fn::quant::wfmt::bf16 ? f32_to_bf16_1c(v) : fn::quant::f32_to_f16(v);
+                    std::memcpy(dst + i * 2, &h, 2);
+                }
+            }
+        }
+    };
+    const int32_t            nt = n_chunks > 4 ? 10 : 1;
+    std::vector<std::thread> th;
+    for (int32_t i = 1; i < nt; ++i) {
+        th.emplace_back(work);
+    }
+    work();
+    for (std::thread & x : th) {
+        x.join();
+    }
+    return !bad;
+}
+
+bool run_parity_arm(int32_t dev0, int32_t dev1, const std::string & model_path, const std::string & draft_path,
+                    bool single_res, std::vector<float> & pre_logits, std::vector<int32_t> & dec_toks,
+                    std::vector<float> & dec_logits, uint64_t pre_hashes[7], uint64_t dec_hashes[7],
+                    int64_t & arena1_bytes) {
+    auto                     m = std::make_unique<md::model>();
+    fn::loader::load_params  lp;
+    lp.model_path   = model_path;
+    lp.draft_path   = draft_path;
+    lp.device[0]    = dev0;
+    lp.device[1]    = single_res ? dev0 : dev1;
+    lp.expert_cache = false;
+    lp.kv_host      = false;
+    lp.n_slots      = 1;
+    lp.kv_q8        = true;
+    lp.draft_sparse = true;
+    lp.draft_kv_q8  = true;
+    fn::loader::load_times lt;
+    std::string            err;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cu(cudaSetDevice(lp.device[c]), "device") || !cu(cudaFree(nullptr), "context")) {
+            return false;
+        }
+    }
+    if (!fn::loader::open_model(lp, *m, lt, err) || !fn::loader::allocate_weights(*m, err) ||
+        !fn::loader::fill_weights_synth(
+            *m, [&m](int32_t t, uint8_t * dst, int64_t n) { return synth_tensor_1c(*m, t, dst, n); }, err)) {
+        fprintf(stderr, "resident-1c-test: load synth: %s\n", err.c_str());
+        return false;
+    }
+    void * ple_zero = mmap(nullptr, size_t(m->ple_bytes), PROT_READ,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (ple_zero == MAP_FAILED) {
+        fprintf(stderr, "resident-1c-test: zero PLE mmap failed\n");
+        return false;
+    }
+    const size_t ple_len = size_t(m->ple_bytes);
+    m->ple_table         = static_cast<const uint8_t *>(ple_zero);
+    struct unmapper {
+        void * p;
+        size_t n;
+        ~unmapper() {
+            if (p != nullptr && p != MAP_FAILED) {
+                munmap(p, n);
+            }
+        }
+    } um{ ple_zero, ple_len };
+    constexpr int32_t cells = 16384;
+    md::state_params  sp;
+    sp.n_cells         = cells;
+    sp.ple_conv_kernel = m->ple_conv_kernel;
+    sp.ple_ngram       = m->ple_ngram;
+    sp.single          = m->single;
+    sp.single_resident = m->single && !m->expert_cache && !m->kv_host;
+    sp.kv_q8           = true;
+    sp.draft_sparse    = true;
+    sp.draft_kv_q8     = true;
+    sp.win             = m->win;
+    fn::loader::file_state_params(*m, sp);
+    int64_t host_bytes = 0;
+    if (!fn::loader::reserve_state(*m, sp, 1, host_bytes, err)) {
+        fprintf(stderr, "resident-1c-test: reserve_state: %s\n", err.c_str());
+        return false;
+    }
+    const md::reserved_class * pb = m->state_class("prefill arena (PB1)");
+    arena1_bytes                  = pb != nullptr ? pb->plan.parts[0].bytes[1] : -1;
+    if (!fn::loader::fill_ex1_grids(*m, err) ||
+        (!m->single && !fn::xchg::enable_peer_access(m->device[0], m->device[1]))) {
+        fprintf(stderr, "resident-1c-test: grids/peer: %s\n", err.c_str());
+        return false;
+    }
+    m->rings = std::make_unique<fn::xchg::rings>(m->device[0], m->device[1]);
+    if (!m->rings->ok()) {
+        fprintf(stderr, "resident-1c-test: rings\n");
+        return false;
+    }
+    rt::engine_config ec;
+    ec.model_path      = model_path;
+    ec.n_ctx_slot      = cells;
+    ec.draft.on        = true;
+    ec.draft.attention = "sparse";
+    ec.draft.subset    = fn::cases::fixture_path("draft-subset");
+    ec.spec_d          = 3;
+    ec.temp            = 0.0f;
+    ec.top_k           = 1;
+    ec.eog             = { 248046 };
+    rt::engine eng;
+    if (!eng.init(std::move(m), ec, err)) {
+        fprintf(stderr, "resident-1c-test: engine init: %s\n", err.c_str());
+        return false;
+    }
+    rt::request_options ro;
+    ro.sampling.temp  = 0.0f;
+    ro.sampling.top_k = 1;
+    if (eng.set_sampling(0, ro) != rt::run_status::ok) {
+        fprintf(stderr, "resident-1c-test: set_sampling\n");
+        return false;
+    }
+    std::vector<int32_t> prompt(320);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>(100 + (mix1c(0x99ull + i) % 4000));
+    }
+    int32_t np = 0;
+    if (eng.prefill(0, prompt.data(), 256, 0, np) != rt::run_status::ok || np != 256 ||
+        eng.prefill(0, prompt.data() + 256, 64, 256, np) != rt::run_status::ok || np != 64) {
+        fprintf(stderr, "resident-1c-test: prefill %s\n", eng.error().c_str());
+        return false;
+    }
+    rt::target &       t   = eng.test_target(0);
+    const rt::ledger & led = t.slot();
+    if (!led.retained || led.retained_row < 0) {
+        fprintf(stderr, "resident-1c-test: logits not retained after prefill\n");
+        return false;
+    }
+    constexpr int32_t VC = fn::head::n_vocab_card;
+    pre_logits.resize(size_t(2) * VC);
+    for (int32_t c = 0; c < 2; ++c) {
+        const float * dev_p = t.card(c).logits + size_t(led.retained_row) * VC;
+        if (!cu(cudaSetDevice(eng.test_model().device[c]), "device") ||
+            !cu(cudaMemcpy(pre_logits.data() + size_t(c) * VC, dev_p, size_t(VC) * 4, cudaMemcpyDeviceToHost),
+                "read prefill logits")) {
+            return false;
+        }
+    }
+    if (!fnfl_state_hashes(t, eng.test_model(), pre_hashes)) {
+        fprintf(stderr, "resident-1c-test: state_hashes\n");
+        return false;
+    }
+    dec_toks.clear();
+    for (int32_t s = 0; s < 8; ++s) {
+        int32_t out[rt::max_step_tokens] = {};
+        int32_t n_out = 0;
+        bool    end   = false;
+        if (eng.step(0, out, n_out, end) != rt::run_status::ok || n_out < 1) {
+            fprintf(stderr, "resident-1c-test: step %d: %s\n", s, eng.error().c_str());
+            return false;
+        }
+        for (int32_t j = 0; j < n_out; ++j) {
+            dec_toks.push_back(out[j]);
+        }
+    }
+    rt::round_result rr;
+    if (!t.forced(1, rr, err)) {
+        fprintf(stderr, "resident-1c-test: forced finalize: %s\n", err.c_str());
+        return false;
+    }
+    if (!fnfl_state_hashes(t, eng.test_model(), dec_hashes)) {
+        fprintf(stderr, "resident-1c-test: dec state_hashes\n");
+        return false;
+    }
+    dec_logits.resize(size_t(2) * VC);
+    if (!t.slot().retained || t.slot().retained_row < 0) {
+        fprintf(stderr, "resident-1c-test: logits not retained after forced finalize\n");
+        return false;
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        const float * dev_p = t.card(c).logits + size_t(t.slot().retained_row) * VC;
+        if (!cu(cudaSetDevice(eng.test_model().device[c]), "device") ||
+            !cu(cudaMemcpy(dec_logits.data() + size_t(c) * VC, dev_p, size_t(VC) * 4, cudaMemcpyDeviceToHost),
+                "read decode logits")) {
+            return false;
+        }
+    }
+    // QFFL-KVM1 K1: advance >= 18 more decode tokens so the 16-cell ring wraps past pos=319 (319%4==3), then restore
+    // the newest prompt-end BG3 checkpoint at pos=319 and verify:
+    //   (a) 7/7 bitwise state parity vs the identical chunk history with 0 decode steps (ring never overwritten), AND
+    //   (b) top-1 + logit parity vs a fresh single-chunk from-0 prefill of the same 338-token follow-up prompt.
+    {
+        for (int32_t s = 0; s < 18; ++s) {
+            int32_t out[rt::max_step_tokens] = {};
+            int32_t n_out = 0;
+            bool    end   = false;
+            if (eng.step(0, out, n_out, end) != rt::run_status::ok || n_out < 1) {
+                fprintf(stderr, "resident-1c-test: extra step %d: %s\n", s, eng.error().c_str());
+                return false;
+            }
+        }
+        std::vector<int32_t> follow(prompt.begin(), prompt.begin() + 319);
+        for (int32_t i = 0; i < 19; ++i) {
+            follow.push_back(static_cast<int32_t>(500 + (mix1c(0x777ull + i) % 3000)));
+        }
+        int32_t fnp = 0;
+        if (eng.prefill(0, follow.data() + 319, 19, 319, fnp) != rt::run_status::ok || fnp != 19) {
+            fprintf(stderr, "resident-1c-test: BG3 follow-up restore failed: fnp=%d err=%s\n", fnp,
+                    eng.error().c_str());
+            return false;
+        }
+        uint64_t           h_wrapped[7] = {};
+        std::vector<float> lg_wrapped(size_t(2) * VC);
+        if (!fnfl_state_hashes(t, eng.test_model(), h_wrapped)) {
+            return false;
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            const float * dp = t.card(c).logits + size_t(t.slot().retained_row) * VC;
+            if (!cu(cudaSetDevice(eng.test_model().device[c]), "device") ||
+                !cu(cudaMemcpy(lg_wrapped.data() + size_t(c) * VC, dp, size_t(VC) * 4, cudaMemcpyDeviceToHost),
+                    "read wrapped logits")) {
+                return false;
+            }
+        }
+        // Same chunk split with 0 decode steps (ring untouched) -> must match 7/7 bitwise
+        if (eng.truncate(0, 0) != rt::run_status::ok ||
+            eng.prefill(0, prompt.data(), 256, 0, fnp) != rt::run_status::ok ||
+            eng.prefill(0, prompt.data() + 256, 64, 256, fnp) != rt::run_status::ok ||
+            eng.prefill(0, follow.data() + 319, 19, 319, fnp) != rt::run_status::ok || fnp != 19) {
+            fprintf(stderr, "resident-1c-test: BG3 clean restore failed: %s\n", eng.error().c_str());
+            return false;
+        }
+        uint64_t h_clean[7] = {};
+        if (!fnfl_state_hashes(t, eng.test_model(), h_clean)) {
+            return false;
+        }
+        // Fresh single-chunk from-0 prefill -> top-1 & logit parity
+        if (eng.truncate(0, 0) != rt::run_status::ok ||
+            eng.prefill(0, follow.data(), int32_t(follow.size()), 0, fnp) != rt::run_status::ok ||
+            fnp != int32_t(follow.size())) {
+            fprintf(stderr, "resident-1c-test: BG3 fresh prefill failed: %s\n", eng.error().c_str());
+            return false;
+        }
+        std::vector<float> lg_fresh(size_t(2) * VC);
+        for (int32_t c = 0; c < 2; ++c) {
+            const float * dp = t.card(c).logits + size_t(t.slot().retained_row) * VC;
+            if (!cu(cudaSetDevice(eng.test_model().device[c]), "device") ||
+                !cu(cudaMemcpy(lg_fresh.data() + size_t(c) * VC, dp, size_t(VC) * 4, cudaMemcpyDeviceToHost),
+                    "read fresh logits")) {
+                return false;
+            }
+        }
+        int32_t bg3_eq = 0, top_w = 0, top_f = 0;
+        for (int32_t i = 0; i < 7; ++i) {
+            bg3_eq += h_wrapped[i] == h_clean[i] ? 1 : 0;
+        }
+        double max_d = 0.0;
+        for (size_t i = 0; i < lg_wrapped.size(); ++i) {
+            max_d = std::max(max_d, std::fabs(double(lg_wrapped[i]) - double(lg_fresh[i])));
+            if (lg_wrapped[i] > lg_wrapped[size_t(top_w)]) {
+                top_w = int32_t(i);
+            }
+            if (lg_fresh[i] > lg_fresh[size_t(top_f)]) {
+                top_f = int32_t(i);
+            }
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "bitwise=%d/7 vs 0-step restore, fresh max_diff=%.3g top1=%d/%d", bg3_eq,
+                      max_d, top_w, top_f);
+        put(single_res ? "resident 1C non-4-aligned BG3 checkpoint restore (pos=319) after >16 tokens"
+                       : "TP2 non-4-aligned BG3 checkpoint restore (pos=319) after >16 tokens",
+            bg3_eq == 7 && top_w == top_f && max_d < 5e-2, msg);
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        cudaSetDevice(eng.test_model().device[c]);
+        cudaDeviceSynchronize();
+    }
+    return true;
+}
+
+}  // namespace
+
+int fnfl_resident_1c_test(int32_t dev0, int32_t dev1, const std::string & model_path,
+                          const std::string & draft_path) {
+    g_fail = 0;
+    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) {
+        fprintf(stderr, "resident-1c-test: requires two distinct device indices (got %d and %d)\n", dev0, dev1);
+        return 2;
+    }
+    // 1. CPU checks: arena savings and reservation refusals
+    const int64_t a0_base = md::prompt_arena_bytes(md::prompt_chunk_rows, md::prompt_half_rows, true, 0, false);
+    const int64_t a0_res  = md::prompt_arena_bytes(md::prompt_chunk_rows, md::prompt_half_rows, true, 0, true);
+    const int64_t a1_base = md::prompt_arena_bytes(md::prompt_chunk_rows, md::prompt_half_rows, true, 1, false);
+    const int64_t a1_res  = md::prompt_arena_bytes(md::prompt_chunk_rows, md::prompt_half_rows, true, 1, true);
+    const int64_t saved   = a1_base - a1_res;
+    put("card-1 prompt arena trim (single_resident vs single_card)",
+        a0_base == a0_res && saved >= (86LL << 20),
+        "card 1 saved " + std::to_string(double(saved) / 1048576.0) + " MiB");
+    // QFFL-KVM1: exact bytes_per_cell ledger + chunk trim + draft_kv_q8 refusal checks
+    {
+        const auto check_bpc = [](bool kv_q8, bool draft_q8, bool idx_f16, bool pooled, int64_t want_total,
+                                  int64_t want_card) {
+            const int64_t b = md::bytes_per_cell(0, kv_q8, md::window(), false, draft_q8, idx_f16, pooled) +
+                              md::bytes_per_cell(1, kv_q8, md::window(), false, draft_q8, idx_f16, pooled);
+            md::state_params sp;
+            sp.n_cells         = idx_f16 ? 32768 : 16384;
+            sp.ple_conv_kernel = 4;
+            sp.ple_ngram       = 3;
+            sp.kv_q8           = kv_q8;
+            sp.draft_kv_q8     = draft_q8;
+            sp.idx_f16         = idx_f16;
+            sp.n_slots         = pooled ? 4 : 1;
+            const auto cls = md::state_classes(sp);
+            int64_t sum0 = 0, sum1 = 0;
+            for (const auto & bc : cls) {
+                if (md::pooled_class(bc.name)) {
+                    sum0 += bc.requested(0);
+                    sum1 += bc.requested(1);
+                }
+            }
+            const int64_t c0 = sum0 / sp.n_cells, c1 = sum1 / sp.n_cells;
+            return b == want_total && c0 == want_card && c1 == want_card;
+        };
+        const bool led_ok =
+            check_bpc(true, false, false, false, 13888, 6944) && check_bpc(true, false, false, true, 14080, 7040) &&
+            check_bpc(true, true, false, false, 12896, 6448) && check_bpc(true, true, false, true, 13056, 6528) &&
+            check_bpc(true, true, true, false, 12256, 6128) && check_bpc(true, true, true, true, 12416, 6208);
+        put("QFFL-KVM1 bytes_per_cell ledger (Stage 1 / 2A / 2B, -np 1 & pooled)", led_ok);
+        const int64_t pb_8k = md::prompt_arena_bytes(8192, 4096, true, 0, true);
+        const int64_t pb_4k = md::prompt_arena_bytes(4096, 2048, true, 0, true);
+        const int64_t pb_2k = md::prompt_arena_bytes(2048, 1024, true, 0, true);
+        put("QFFL-KVM1 --fnfl-prompt-chunk 8192/4096/2048 arena scaling", pb_4k < pb_8k && pb_2k < pb_4k,
+            "8K=" + std::to_string(pb_8k / 1048576) + " MiB, 4K=" + std::to_string(pb_4k / 1048576) +
+                " MiB, 2K=" + std::to_string(pb_2k / 1048576) + " MiB");
+    }
+    {
+        const auto refused = [](bool single, bool cache, bool kv_host, bool kv_q8, int32_t slots,
+                                std::string & err) {
+            md::model m;
+            m.single       = single;
+            m.expert_cache = cache;
+            m.kv_host      = kv_host;
+            md::state_params sp;
+            sp.n_cells         = 65536;
+            sp.ple_conv_kernel = 4;
+            sp.ple_ngram       = 3;
+            sp.single          = single;
+            sp.single_resident = single && !cache && !kv_host;
+            sp.kv_q8           = kv_q8;
+            int64_t hb         = 0;
+            err.clear();
+            return !fn::loader::reserve_state(m, sp, slots, hb, err) && hb == 0 && m.state.empty();
+        };
+        std::string e1, e2;
+        const bool  r1 = refused(true, true, false, true, 1, e1);
+        const bool  r2 = refused(true, false, false, true, 5, e2);
+        put("reservation refusals (--single-card + q8, resident -np 5)", r1 && r2, e1 + " | " + e2);
+    }
+    // 1b. QFFL15 Piece 1: 262K 0-regression + 512K / 1M single-slot dry state plan scaling
+    {
+        const auto qsa_ws_of = [](int32_t cells) -> int64_t {
+            md::state_params sp;
+            sp.n_cells         = cells;
+            sp.ple_conv_kernel = 4;
+            sp.ple_ngram       = 3;
+            sp.kv_q8           = true;
+            sp.draft_kv_q8     = true;
+            sp.idx_f16         = true;
+            sp.n_slots         = 1;
+            for (const auto & bc : md::state_classes(sp)) {
+                if (bc.name == "kernel workspaces and constants") {
+                    for (const auto & pr : bc.parts) {
+                        if (pr.name == "QSA select scratch") {
+                            return pr.bytes[0];
+                        }
+                    }
+                }
+            }
+            return -1;
+        };
+        const int64_t ws_262k = qsa_ws_of(262144);
+        const int64_t ws_512k = qsa_ws_of(524288);
+        const int64_t ws_1m   = qsa_ws_of(1048576);
+        const int64_t want262 = int64_t(5) * 65536 * 4 + int64_t(5) * 2048 * 10 + 64 + int64_t(5) * 8 * 4;
+        const bool    pws_ok  = fn::qsa::prompt_ws_bytes(262144) == fn::qsa::prompt_ws_bytes(524288) &&
+                             fn::qsa::prompt_ws_bytes(262144) == fn::qsa::prompt_ws_bytes(1048576);
+        put("QFFL15 dynamic QSA workspace (262K exact KVM1, 512K/1M scale, flat prompt_ws)",
+            ws_262k == want262 && ws_512k > ws_262k && ws_1m > ws_512k && pws_ok,
+            "262K=" + std::to_string(ws_262k) + " B, 512K=" + std::to_string(ws_512k) +
+                " B, 1M=" + std::to_string(ws_1m) + " B, prompt_ws=" +
+                std::to_string(fn::qsa::prompt_ws_bytes(1048576) / 1048576) + " MiB");
+    }
+    // 1c. QFFL15 Piece 2: 1-card resident -np 2 VMM kv_pool (cuMemSetAccess count=1, 0 tail, no MU1 lane, step_joint U=2)
+    {
+        auto                    m = std::make_unique<md::model>();
+        fn::loader::load_params lp;
+        lp.model_path   = model_path;
+        lp.draft_path   = draft_path;
+        lp.device[0]    = dev0;
+        lp.device[1]    = dev0;
+        lp.expert_cache = false;
+        lp.kv_host      = false;
+        lp.n_slots      = 2;
+        lp.kv_q8        = true;
+        lp.draft_sparse = false;
+        lp.draft_kv_q8  = true;
+        lp.idx_f16      = true;
+        lp.prompt_chunk = 4096;
+        fn::loader::load_times lt;
+        std::string            err;
+        bool ok = cu(cudaSetDevice(dev0), "1c-np2 dev") && cu(cudaFree(nullptr), "1c-np2 ctx") &&
+                  fn::loader::open_model(lp, *m, lt, err) && fn::loader::allocate_weights(*m, err) &&
+                  cu(cudaMemset(m->weights[0].data(), 0, m->weights[0].size()), "1c-np2 zero w0") &&
+                  cu(cudaMemset(m->weights[1].data(), 0, m->weights[1].size()), "1c-np2 zero w1");
+        void * ple_zero = nullptr;
+        size_t ple_len  = 0;
+        if (ok) {
+            ple_len  = size_t(m->ple_bytes);
+            ple_zero = mmap(nullptr, ple_len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            ok       = ple_zero != MAP_FAILED;
+            if (ok) {
+                m->ple_table = static_cast<const uint8_t *>(ple_zero);
+            }
+        }
+        struct unmap_1c2 {
+            void * p;
+            size_t n;
+            ~unmap_1c2() {
+                if (p != nullptr && p != MAP_FAILED) {
+                    munmap(p, n);
+                }
+            }
+        } um2{ ple_zero, ple_len };
+        constexpr int32_t cells2 = 65536;
+        if (ok) {
+            md::state_params sp;
+            sp.n_cells         = cells2;
+            sp.ple_conv_kernel = m->ple_conv_kernel;
+            sp.ple_ngram       = m->ple_ngram;
+            sp.single          = true;
+            sp.single_resident = true;
+            sp.kv_q8           = true;
+            sp.draft_sparse    = false;
+            sp.draft_kv_q8     = true;
+            sp.idx_f16         = true;
+            sp.chunk_rows      = 4096;
+            sp.win             = m->win;
+            fn::loader::file_state_params(*m, sp);
+            int64_t hb = 0;
+            ok = fn::loader::reserve_state(*m, sp, 2, hb, err, cells2);
+        }
+        const bool pool_ok = ok && m->pool != nullptr && m->pool->fixed_tail_bytes(0) == 0 &&
+                             m->pool->fixed_tail_bytes(1) == 0 &&
+                             m->state_class("other-reader arena (MU1)") == nullptr && m->kv_scale_stride == 64;
+        put("QFFL15 resident 1C -np 2 VMM kv_pool (count=1 access, 0 tail, no MU1 lane, stride=64)", pool_ok,
+            pool_ok ? "pages=" + std::to_string(m->pool->pages().n_pages()) + ", page_cells=" +
+                          std::to_string(m->pool->page_cells())
+                    : err);
+        if (pool_ok) {
+            ok = fn::loader::fill_ex1_grids(*m, err);
+            m->rings = std::make_unique<fn::xchg::rings>(dev0, dev0);
+            ok = ok && m->rings->ok();
+            rt::engine_config ec;
+            ec.model_path      = model_path;
+            ec.n_ctx_slot      = cells2;
+            ec.draft.on        = true;
+            ec.draft.attention = "dense";
+            ec.draft.subset    = fn::cases::fixture_path("draft-subset");
+            ec.spec_d          = 3;
+            ec.temp            = 0.0f;
+            ec.top_k           = 1;
+            ec.eog             = { 248046 };
+            ec.prompt_chunk    = 4096;
+            rt::engine eng;
+            ok = ok && eng.init(std::move(m), ec, err);
+            bool j_ok = ok && eng.lane_rows(1) == 0;
+            if (j_ok) {
+                std::vector<int32_t> pa(128, 17), pb(160, 29);
+                int32_t npa = 0, npb = 0;
+                j_ok = eng.prefill(0, pa.data(), 128, 0, npa) == rt::run_status::ok && npa == 128 &&
+                       eng.prefill(1, pb.data(), 160, 0, npb) == rt::run_status::ok && npb == 160;
+                const int32_t slots2[2] = { 0, 1 };
+                for (int32_t stp = 0; stp < 4 && j_ok; ++stp) {
+                    rt::joint_step_out jout[2];
+                    eng.step_joint(slots2, 2, jout);
+                    j_ok = jout[0].st == rt::run_status::ok && jout[0].n_out >= 1 &&
+                           jout[1].st == rt::run_status::ok && jout[1].n_out >= 1;
+                }
+            }
+            put("QFFL15 resident 1C -np 2 prefill + 4 step_joint(U=2) rounds (no MU1 lane)", j_ok,
+                j_ok ? "both slots mapped and stepped" : (err.empty() ? eng.error() : err));
+        }
+    }
+    // 2. Dry 1-card reservation + test_poison + 8,256-token multi-chunk prefill + decode rounds
+    {
+        fnfl_target_args a;
+        a.single_resident       = dev0;
+        a.kv_q8                 = true;
+        a.model_path            = model_path;
+        a.draft_path            = draft_path;
+        a.draft_attention       = "sparse";
+        a.draft_attention_given = true;
+        a.draft_subset          = fn::cases::fixture_path("draft-subset");
+        auto m                  = std::make_unique<md::model>();
+        bool ok                 = fnfl_load_dry(a, 65536, *m);
+        bool ex_res             = true;
+        for (const auto & rg : m->regions[0]) {
+            if (rg.cached) {
+                ex_res = false;
+            }
+        }
+        const md::reserved_class * kvc = m->state_class("target KV (K0)");
+        bool                       has_scales = false;
+        if (kvc != nullptr) {
+            for (const auto & pr : kvc->plan.parts) {
+                if (pr.name == "K scales") {
+                    has_scales = true;
+                }
+            }
+        }
+        put("dry load resident 1C q8 placement and KV scales",
+            ok && m->single && !m->expert_cache && !m->kv_host && m->kv_q8 && m->device[0] == dev0 &&
+                m->device[1] == dev0 && ex_res && has_scales);
+        if (ok) {
+            rt::engine_config ec;
+            ec.model_path      = model_path;
+            ec.n_ctx_slot      = 65536;
+            ec.draft.on        = true;
+            ec.draft.attention = "sparse";
+            ec.draft.subset    = a.draft_subset;
+            ec.spec_d          = 3;
+            ec.temp            = 0.0f;
+            ec.top_k           = 1;
+            ec.eog             = { 248046 };
+            rt::engine  eng;
+            std::string err;
+            ok = eng.init(std::move(m), ec, err);
+            if (ok) {
+                const int64_t gb1 = eng.test_target(0).graph_bytes(1);
+                put("resident 1C single-stream graph capture (graph_bytes[1] == 0)", gb1 == 0);
+                std::vector<int32_t> p8k(8256, 42);
+                int32_t              np = 0;
+                ok = eng.prefill_driver().prompt()->test_poison(err) &&
+                     eng.prefill(0, p8k.data(), 8256, 0, np) == rt::run_status::ok && np == 8256;
+                for (int32_t s = 0; s < 4 && ok; ++s) {
+                    int32_t out[rt::max_step_tokens] = {};
+                    int32_t no = 0;
+                    bool    en = false;
+                    ok = eng.step(0, out, no, en) == rt::run_status::ok && no >= 1;
+                }
+                put("resident 1C poisoned 8,256-row multi-chunk prefill + 4 spec steps", ok,
+                    ok ? "np=" + std::to_string(np) : (err.empty() ? eng.error() : err));
+            } else {
+                put("resident 1C dry engine init", false, err);
+            }
+        }
+    }
+    // 3. Synthetic non-zero parity: TP2 vs Resident-1C (q8 KV, sparse draft, prefill + append + 8 spec steps)
+    std::vector<float>   tp_pre, r1_pre, tp_dec, r1_dec;
+    std::vector<int32_t> tp_toks, r1_toks;
+    uint64_t             tp_ph[7] = {}, r1_ph[7] = {}, tp_dh[7] = {}, r1_dh[7] = {};
+    int64_t              tp_ar1 = 0, r1_ar1 = 0;
+    const bool           tp_ok =
+        run_parity_arm(dev0, dev1, model_path, draft_path, false, tp_pre, tp_toks, tp_dec, tp_ph, tp_dh, tp_ar1);
+    const bool r1_ok =
+        run_parity_arm(dev0, dev1, model_path, draft_path, true, r1_pre, r1_toks, r1_dec, r1_ph, r1_dh, r1_ar1);
+    if (tp_ok && r1_ok) {
+        auto check_logits = [](const std::vector<float> & a, const std::vector<float> & b, double & max_d,
+                               int32_t & arg_a, int32_t & arg_b) {
+            max_d = 0.0;
+            arg_a = arg_b = 0;
+            bool fin = a.size() == b.size() && !a.empty();
+            for (size_t i = 0; i < a.size() && fin; ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                    fin = false;
+                    break;
+                }
+                max_d = std::max(max_d, std::fabs(double(a[i]) - double(b[i])));
+                if (a[i] > a[size_t(arg_a)]) {
+                    arg_a = int32_t(i);
+                }
+                if (b[i] > b[size_t(arg_b)]) {
+                    arg_b = int32_t(i);
+                }
+            }
+            return fin;
+        };
+        double  pre_diff = 0.0, dec_diff = 0.0;
+        int32_t pre_ta = 0, pre_tb = 0, dec_ta = 0, dec_tb = 0;
+        const bool fin_pre = check_logits(tp_pre, r1_pre, pre_diff, pre_ta, pre_tb);
+        const bool fin_dec = check_logits(tp_dec, r1_dec, dec_diff, dec_ta, dec_tb);
+        int32_t    ph_eq = 0, dh_eq = 0;
+        for (int32_t i = 0; i < 7; ++i) {
+            ph_eq += tp_ph[i] == r1_ph[i] ? 1 : 0;
+            dh_eq += tp_dh[i] == r1_dh[i] ? 1 : 0;
+        }
+        const bool toks_eq = tp_toks == r1_toks && !tp_toks.empty();
+        char       msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "pre max_diff=%.3g top1=%d/%d, dec max_diff=%.3g top1=%d/%d, toks=%zu match=%d, "
+                      "pre_h=%d/7 dec_h=%d/7",
+                      pre_diff, pre_ta, pre_tb, dec_diff, dec_ta, dec_tb, tp_toks.size(), toks_eq ? 1 : 0, ph_eq,
+                      dh_eq);
+        put("TP2 vs Resident-1C q8 parity (prefill + append + 8 spec steps)",
+            fin_pre && fin_dec && pre_ta == pre_tb && dec_ta == dec_tb && toks_eq && pre_diff < 5e-2 &&
+                dec_diff < 5e-2,
+            msg);
+    } else {
+        put("TP2 vs Resident-1C q8 parity", false, std::string("tp=") + (tp_ok ? "ok" : "fail") +
+                                                         ", r1=" + (r1_ok ? "ok" : "fail"));
+    }
+    printf("resident-1c-test: %s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }

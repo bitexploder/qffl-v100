@@ -85,7 +85,8 @@ int main(int argc, char ** argv) {
         return t::run_kernels(std::atoi(argv[2]));
     }
     if (cmd == "encoder" && argc >= 6) {
-        return t::run_encoder(argv[2], rest(argc, argv, 5), argv[3], std::atoi(argv[4]), 8, false);
+        return t::run_encoder(argv[2], rest(argc, argv, 5), argv[3], std::atoi(argv[4]), 8,
+                              std::getenv("FNFL_VISION_FP64") != nullptr);
     }
     if (cmd == "cap" && argc >= 5) {
         return t::run_cap(argv[2], argv[4], std::atoi(argv[3]));

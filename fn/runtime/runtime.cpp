@@ -101,7 +101,8 @@ bool extend_ledger(target & t, const int32_t * tokens, int32_t n, std::string & 
 }
 
 bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> & eog, step_info & s,
-          std::string & err, const after_draft_fn * after_draft, const fn::think::tracker * think) {
+          std::string & err, const after_draft_fn * after_draft, const fn::think::tracker * think,
+          int32_t cascade_token, const draft_subst_fn * subst, const chain_propose_fn * chain) {
     s = step_info();
     const auto t0 = clk::now();
     s.n_before = t.slot().n;
@@ -133,7 +134,7 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
         s.waits = 1;
         s.to_one_s = after(t0, r.t_done_s);
     } else {
-        if (!step_propose(t, budget, d_max, t0, s, err, after_draft)) {
+        if (!step_propose(t, budget, d_max, t0, s, err, after_draft, cascade_token, subst, chain)) {
             return false;
         }
         if (think != nullptr) {
@@ -147,9 +148,21 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
 }
 
 bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady_clock::time_point t0, step_info & s,
-                  std::string & err, const after_draft_fn * after_draft) {
+                  std::string & err, const after_draft_fn * after_draft, int32_t cascade_token,
+                  const draft_subst_fn * subst, const chain_propose_fn * chain) {
     round_result r;
     const int32_t d = std::min(d_max, budget - 1);
+    if (chain != nullptr) {
+        const int32_t k = (*chain)(t, d, s.prop);
+        if (k >= 1) {
+            s.kind          = 2;
+            s.d             = k;
+            s.cascade       = true;
+            s.chain_k       = k;
+            s.chain_avoided = d;
+            return true;
+        }
+    }
     if (!t.draft_step(d, r, err)) {
         return false;
     }
@@ -161,6 +174,14 @@ bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady
     s.d = d;
     for (int32_t j = 0; j < d; ++j) {
         s.prop[j] = r.argmax[0][j];
+    }
+    if (cascade_token >= 0 && d < std::min(max_spec_d, budget - 1)) {
+        s.prop[d] = cascade_token;
+        ++s.d;
+        s.cascade = true;
+    }
+    if (subst != nullptr) {
+        (*subst)(t, s);
     }
     return true;
 }
@@ -315,17 +336,18 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     c_ = c;
     c_.draft.on = true; // speculation is the served path; there is no draft-less mode
     const int32_t n = m_->n_slots;
-    // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
-    const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
-    // TTTS1: a split stage serves up to 8 slots (resident TP on its window); one box up to 4
-    const int32_t max_n    = c_.stage != 0 ? max_split_slots : 4;
+    // MU1: 2..8 slots on resident TP; QFFL15: 2..4 on one card resident; MXMU1: 2 on one card with expert cache + host KV
+    const bool one_card     = m_->single && m_->kv_host && c_.experts != nullptr;
+    const bool one_card_res = m_->single && !m_->kv_host && c_.experts == nullptr;
+    // TTTS1/QFFL10/QFFL11: a split stage serves up to 16 slots (resident TP on its window); one box up to 8
+    const int32_t max_n    = c_.stage != 0 ? max_split_slots : 8;
     if (c_.stage != 0 && (int32_t(c_.stage_buf.size()) < n || c_.experts != nullptr || m_->single || m_->kv_host)) {
         return fail(err, "engine: a split stage needs every slot's boundary buffers, resident TP, no expert cache");
     }
-    if (n < 1 || n > max_n || (n > 1 && !one_card && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
-        (one_card && n > 2)) {
+    if (n < 1 || n > max_n || (n > 1 && !one_card && !one_card_res && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
+        (one_card && n > 2) || (one_card_res && n > 4)) {
         return fail(err, "engine: " + std::to_string(n) +
-                             " slots (1 .. 4 on resident TP, MU1; 1 .. 2 on one card with the host-backed KV, MXMU1)");
+                             " slots (1 .. 8 on resident TP; 1 .. 4 on 1-card resident; 1 .. 2 on one card with host KV)");
     }
     target_options o;
     o.model_path = c_.model_path;
@@ -366,6 +388,30 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     }
     s_.clear();
     s_.resize(size_t(n));
+    for (slot_rt & x : s_) {
+        x.casc.order           = c_.cascade_ngram;
+        x.casc.cap             = c_.cascade_cap;
+        x.casc.subst_min_order = c_.cascade_min_order;
+        x.casc.subst_lead      = c_.cascade_lead;
+        x.casc.reset();
+        x.casc_cursor     = 0;
+        x.casc_widened    = 0;
+        x.casc_hit        = 0;
+        x.casc_sub        = 0;
+        x.casc_sub_hit    = 0;
+        fnfl_arm_cascade_chain(x.chain, c_.cascade_ngram, c_.cascade_mode, c_.cascade_chain, c_.cascade_min_order,
+                               c_.cascade_lead, c_.cascade_chain_min_gen);
+        x.chain_steps     = 0;
+        x.chain_committed = 0;
+        x.chain_avoided   = 0;
+        x.chain_gated_out = 0;
+        x.chain_first_gen = -1;
+        for (auto & v : x.chain_hist) {
+            v = 0;
+        }
+        fnfl_arm_adaptive(x.adapt_d, x.adapt_c, c_.adaptive_d, c_.adaptive_window, c_.adaptive_cooldown,
+                          c_.adaptive_margin, c_.cascade_adaptive);
+    }
     for (int32_t i = 0; i < n; ++i) {
         o.slot = i;
         if (c_.stage != 0) {
@@ -422,12 +468,11 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     if (ex_ != nullptr && (!pf_->set_options(c_.short_read, c_.prompt_chunk, err) || !pf_->loan_check(err))) {
         return false;
     }
-    // VIS1 Stage B: on the split's front with a projector the vision work class is the other-reader arena (the
-    // split reads in lane 0 only): no lane there
+    // VIS1 Stage B / QFFL11b: on the split (stage != 0), reads run in lane 0 only, so skip dead 32 MiB lane_host_.
     const model::reserved_class * vwork = m_->state_class("vision work (VIS1)");
     const model::reserved_class * arena = m_->state_class("other-reader arena (MU1)");
     const bool lent = vwork != nullptr && arena != nullptr && vwork->buf[0].data() == arena->buf[0].data();
-    if (n > 1 && m_->pool != nullptr && !lent && !pf_->init_lane(*t0, err)) {  // MXMU1: one card has no lane
+    if (n > 1 && m_->pool != nullptr && !lent && c_.stage == 0 && !m_->single && !pf_->init_lane(*t0, err)) {
         return false;
     }
     if (!c_.mmproj.empty() || c_.test_image_rows || c_.image_planes) {
@@ -438,14 +483,15 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
             return fail(err, "engine: images on a box that does not embed, or planes only on one that does");
         }
         vs_           = std::make_unique<vision_service>();
-        const bool vi = !c_.mmproj.empty() ? vs_->init(*m_, c_.mmproj, err) :
+        const bool vi = !c_.mmproj.empty() ?
+                            vs_->init(*m_, c_.mmproj, err, c_.mmproj_host, c_.vision_chunk, c_.mmproj_host_stream) :
                         c_.test_image_rows ? vs_->init_synthetic(*m_, c_.test_image_rows, err) :
                                              vs_->init_planes(*m_, err);
         // one box drafts over the rows it supplies: the image token's row for the draft there (the front drafts none)
         if (!vi || !vs_->token_row(*t0, embeds && t0->draft_on(), err)) {
             return false;
         }
-        if (vs_->lanes() < (m_->pool != nullptr && n > 1 && !lent ? 2 : 1)) {
+        if (vs_->lanes() < (m_->pool != nullptr && n > 1 && !lent && !m_->single ? 2 : 1)) {
             return fail(err, "engine: the vision class has fewer read lanes than the prefiller");
         }
         pf_->set_images(vs_.get());
@@ -474,20 +520,33 @@ std::string engine::settings() const {
         eog += (i ? "," : "") + std::to_string(c_.eog[i]);
     }
     const target * t = s_.empty() ? nullptr : s_[0].t.get();
-    char buf[1536];
+    char buf[1920];
+    char casc_txt[192];
+    if (c_.cascade_mode == 3) {
+        snprintf(casc_txt, sizeof(casc_txt), "mode chain, chain length %d (gate order >= %d, lead >= %d), min-gen %d",
+                 c_.cascade_chain, c_.cascade_min_order, c_.cascade_lead, c_.cascade_chain_min_gen);
+    } else {
+        snprintf(casc_txt, sizeof(casc_txt), "mode %s, substitute gate order >= %d, lead >= %d",
+                 c_.cascade_mode == 2 ? "substitute" : c_.cascade_mode == 1 ? "append" : "off", c_.cascade_min_order,
+                 c_.cascade_lead);
+    }
     snprintf(buf, sizeof(buf),
              "FNFL settings: slots %d; cells %d; draft on, attention %s (SP2's switch), d %d, subset %s; "
              "end-of-generation IDs [%s]; launch sampler T %.2f top-k %d top-p %.2f min-p %.2f (per request: "
              "fnfl_set_sampling); decision variants captured: 2 (the second: %d graphs, %.3f s, %.1f / %.1f MiB on "
              "cards 0 / 1); test-fail-step %d (SV1 test switch, 0 off); step log %s (SV1 test switch); executor %s "
-             "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1)",
+             "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1); draft chain %s (order %d, cap %d/order; %s); "
+             "adaptive depth %s (window %d, cooldown %d, margin %d per-mille), gate coupling %s",
              n_slots(), c_.n_ctx_slot, c_.draft.attention.c_str(), c_.spec_d, c_.draft.subset.c_str(), eog.c_str(),
              s_.empty() ? 0.0 : double(s_[0].req.sampling.temp), s_.empty() ? 0 : s_[0].req.sampling.top_k,
              s_.empty() ? 0.0 : double(s_[0].req.sampling.top_p), s_.empty() ? 0.0 : double(s_[0].req.sampling.min_p),
              t ? t->variant_captures() : 0, t ? t->variant_capture_s() : 0.0,
              t ? double(t->variant_bytes(0)) / 1048576.0 : 0.0, t ? double(t->variant_bytes(1)) / 1048576.0 : 0.0,
              c_.test_fail_step, c_.log_steps ? "on" : "off", t && t->graph_executor() ? "graph" : "eager",
-             t ? double(t->graph_bytes(0)) / 1048576.0 : 0.0, t ? double(t->graph_bytes(1)) / 1048576.0 : 0.0);
+             t ? double(t->graph_bytes(0)) / 1048576.0 : 0.0, t ? double(t->graph_bytes(1)) / 1048576.0 : 0.0,
+             c_.cascade_ngram > 0 && c_.cascade_mode != 0 ? "on" : "off", c_.cascade_ngram, c_.cascade_cap, casc_txt,
+             c_.adaptive_d ? "on" : "off", c_.adaptive_window, c_.adaptive_cooldown, c_.adaptive_margin,
+             c_.cascade_adaptive ? "on" : "off");
     std::string out = buf;
     if (n_slots() > 1) {
         // MU1: each slot's graphs (captured against its own frame)
@@ -540,6 +599,99 @@ const std::vector<int32_t> & engine::eog(int32_t slot) const {
     return slot_ok(slot) && s_[size_t(slot)].req.ignore_eos ? none : c_.eog;
 }
 
+void engine::cascade_sync(slot_rt & x) {
+    if (x.casc.order <= 0) {
+        return;
+    }
+    const ledger & l  = x.t->slot();
+    const int64_t  to = int64_t(l.tok.size());
+    if (x.casc_cursor > to) {
+        x.casc_cursor = 0;
+    }
+    if (to <= x.casc_cursor) {
+        return;
+    }
+    const int64_t from = std::max(x.casc_cursor, int64_t(1));
+    const int64_t upto = std::min(to, from + 20000);
+    x.casc.observe(l.tok.data(), from, upto, c_.eog);
+    x.casc_cursor = upto;
+}
+
+void engine::cascade_subst(slot_rt & x, target & t, step_info & s) {
+    if (s.d < 2 || x.casc.order <= 0) {
+        return;
+    }
+    x.casc.subst_min_order = x.adapt_c.order_or(c_.cascade_min_order);
+    cascade_sync(x);
+    const ledger & l = t.slot();
+    if (l.pending < 0 || l.tok.empty()) {
+        return;
+    }
+    std::vector<int32_t> tail;
+    tail.reserve(size_t(c_.cascade_ngram) + size_t(s.d));
+    const int32_t nled = std::min(c_.cascade_ngram, int32_t(l.tok.size()));
+    for (int32_t j = 0; j < nled; ++j) {
+        tail.push_back(l.tok[size_t(l.tok.size() - size_t(nled) + size_t(j))]);
+    }
+    for (int32_t j = 0; j + 1 < s.d; ++j) {
+        tail.push_back(s.prop[j]);
+    }
+    int32_t order = 0, lead = 0;
+    const int32_t tok = x.casc.lookup_subst(tail.data(), int32_t(tail.size()), &order, &lead);
+    if (tok >= 0) {
+        s.prop[s.d - 1] = tok;
+        s.cascade       = true;
+        s.cascade_order = order;
+        s.cascade_lead  = lead;
+    }
+}
+
+int32_t engine::cascade_chain_step(slot_rt & x, target & t, int32_t cap, int32_t * links, int32_t * gate_refused) {
+    fnfl_arm_cascade_chain(x.chain, c_.cascade_ngram, c_.cascade_mode, c_.cascade_chain, c_.cascade_min_order,
+                           c_.cascade_lead, c_.cascade_chain_min_gen);
+    if (x.chain.dark() || x.casc.order <= 0 || cap < 1) {
+        return 0;
+    }
+    if (!cascade_chain_gate_open(x.n_gen, x.chain.min_gen)) {
+        ++x.chain_gated_out;
+        if (gate_refused != nullptr) {
+            *gate_refused = 1;
+        }
+        x.chain.last_order = 0;
+        x.chain.last_lead  = 0;
+        return 0;
+    }
+    x.casc.subst_min_order = x.adapt_c.order_or(c_.cascade_min_order);
+    cascade_sync(x);
+    const ledger & l = t.slot();
+    if (l.pending < 0 || l.tok.empty()) {
+        x.chain.last_order = 0;
+        x.chain.last_lead  = 0;
+        return 0;
+    }
+    std::vector<int32_t> tail;
+    tail.reserve(size_t(c_.cascade_ngram) + size_t(x.chain.cap));
+    const int32_t nled = std::min(c_.cascade_ngram, int32_t(l.tok.size()));
+    for (int32_t j = 0; j < nled; ++j) {
+        tail.push_back(l.tok[size_t(l.tok.size() - size_t(nled) + size_t(j))]);
+    }
+    const cascade_chain_out cr =
+        cascade_chain_build(tail.data(), int32_t(tail.size()), x.chain.cap, cap,
+                            [&x](const int32_t * key_tail, int32_t n_tail, int32_t * order_out, int32_t * lead_out) {
+                                return x.casc.lookup_subst(key_tail, n_tail, order_out, lead_out);
+                            });
+    x.chain.last_order = cr.first_order;
+    x.chain.last_lead  = cr.first_lead;
+    const int32_t k    = std::min(cr.k, max_spec_d);
+    for (int32_t j = 0; j < k; ++j) {
+        links[j] = cr.links[size_t(j)];
+    }
+    if (k >= 1 && x.chain_first_gen < 0) {
+        x.chain_first_gen = x.n_gen;
+    }
+    return k;
+}
+
 int32_t engine::budget(const slot_rt & x) const {
     const ledger & l = x.t->slot();
     const int64_t n_ctx = x.req.n_ctx > 0 ? std::min(x.req.n_ctx, c_.n_ctx_slot) : c_.n_ctx_slot;
@@ -590,6 +742,66 @@ void engine::finish(slot_rt & x, const char * ended) {
         }
     }
     x.unchecked = false;
+    if (c_.cascade_ngram > 0 && c_.cascade_mode != 0 && c_.cascade_mode != 3 && (x.casc_widened > 0 || x.casc_sub > 0)) {
+        int32_t spec_steps = 0;
+        for (const step_info & st : x.steps) {
+            spec_steps += st.kind == 2 ? 1 : 0;
+        }
+        const char * band = x.n_gen < 300 ? "short" : x.n_gen < 800 ? "mid" : x.n_gen < 1500 ? "deep" : "xdeep";
+        fprintf(stderr,
+                "FNFL cascade: mode %s; band %s; order %d; spec_d %d; %s steps %d of %d speculative; cascade tokens "
+                "accepted %d; table entries %lld of %d a order; table bytes ~%zu KiB\n",
+                c_.cascade_mode == 2 ? "substitute" : "append", band, c_.cascade_ngram, c_.spec_d,
+                c_.cascade_mode == 2 ? "substituted" : "widened",
+                c_.cascade_mode == 2 ? x.casc_sub : x.casc_widened, std::max(spec_steps, 1),
+                c_.cascade_mode == 2 ? x.casc_sub_hit : x.casc_hit,
+                static_cast<long long>(x.casc.entries()), c_.cascade_cap, x.casc.bytes() / 1024);
+        fflush(stderr);
+    }
+    x.casc_widened = 0;
+    x.casc_hit     = 0;
+    x.casc_sub     = 0;
+    x.casc_sub_hit = 0;
+    if (c_.cascade_ngram > 0 && c_.cascade_mode == 3 && (x.chain_steps > 0 || x.chain_gated_out > 0)) {
+        fprintf(stderr,
+                "FNFL chain: steps %lld, links 1:%lld 2:%lld 3:%lld 4:%lld; committed %lld; mtp passes avoided "
+                "%lld; gate N_gen %lld; gated-out steps %lld\n",
+                static_cast<long long>(x.chain_steps), static_cast<long long>(x.chain_hist[1]),
+                static_cast<long long>(x.chain_hist[2]), static_cast<long long>(x.chain_hist[3]),
+                static_cast<long long>(x.chain_hist[4]), static_cast<long long>(x.chain_committed),
+                static_cast<long long>(x.chain_avoided), static_cast<long long>(x.chain_first_gen),
+                static_cast<long long>(x.chain_gated_out));
+        fflush(stderr);
+    }
+    x.chain_steps     = 0;
+    x.chain_committed = 0;
+    x.chain_avoided   = 0;
+    x.chain_gated_out = 0;
+    x.chain_first_gen = -1;
+    for (int32_t j = 1; j <= cascade_chain_max; ++j) {
+        x.chain_hist[j] = 0;
+    }
+    if (c_.adaptive_d) {
+        int32_t adapt_spec = 0;
+        for (const step_info & st : x.steps) {
+            adapt_spec += st.kind == 2 ? 1 : 0;
+        }
+        if (adapt_spec > 0) {
+            fprintf(stderr,
+                    "FNFL adaptive: policy window %d, cooldown %d, margin %d per-mille; d used, speculative "
+                    "steps 1:%lld 2:%lld 3:%lld 4:%lld; policy changes: spec_d %lld, cascade gate %lld\n",
+                    c_.adaptive_window, c_.adaptive_cooldown, c_.adaptive_margin,
+                    static_cast<long long>(x.adapt_d.d_used[1]), static_cast<long long>(x.adapt_d.d_used[2]),
+                    static_cast<long long>(x.adapt_d.d_used[3]), static_cast<long long>(x.adapt_d.d_used[4]),
+                    static_cast<long long>(x.adapt_d.changes), static_cast<long long>(x.adapt_c.changes));
+            fflush(stderr);
+        }
+    }
+    x.adapt_d.changes = 0;
+    x.adapt_c.changes = 0;
+    for (int32_t j = 1; j <= 4; ++j) {
+        x.adapt_d.d_used[j] = 0;
+    }
     request_summary s;
     s.ended = ended;
     std::vector<double> wall, ph[4];
@@ -1038,7 +1250,8 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
     return run_status::ok;
 }
 
-run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end) {
+run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out, int32_t * a_out,
+                        int32_t * chain_out, int32_t * chain_committed_out, int32_t * chain_gated_out) {
     n_out = 0;
     end = false;
     const double     t0 = pace::clock_ms();
@@ -1050,9 +1263,53 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         return rs;
     }
     step_info s;
-    const bool ran = runtime::step(*s_[size_t(slot)].t, b, c_.spec_d, eog(slot), s, err_, nullptr,
-                                   &s_[size_t(slot)].think);
-    const run_status st   = step_leave(slot, ran, s, out, n_out, end);
+    slot_rt & x = s_[size_t(slot)];
+    if (x.adapt_d.on != c_.adaptive_d || x.adapt_d.window != c_.adaptive_window ||
+        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin ||
+        x.adapt_c.on != c_.cascade_adaptive || x.adapt_c.window != c_.adaptive_window ||
+        x.adapt_c.cooldown != c_.adaptive_cooldown) {
+        fnfl_arm_adaptive(x.adapt_d, x.adapt_c, c_.adaptive_d, c_.adaptive_window, c_.adaptive_cooldown,
+                          c_.adaptive_margin, c_.cascade_adaptive);
+    }
+    const int32_t spec_d        = x.adapt_d.depth_or(c_.spec_d);
+    int32_t       cascade_token = -1;
+    if (c_.cascade_ngram > 0 && c_.cascade_mode != 0) {
+        if (x.casc.order != c_.cascade_ngram) {
+            x.casc.order           = c_.cascade_ngram;
+            x.casc.cap             = c_.cascade_cap;
+            x.casc.subst_min_order = c_.cascade_min_order;
+            x.casc.subst_lead      = c_.cascade_lead;
+            x.casc.reset();
+            x.casc_cursor = 0;
+        }
+        cascade_sync(x);
+        if (c_.cascade_mode == 1 && std::min(max_spec_d, b - 1) > std::min(spec_d, b - 1)) {
+            const ledger & l = x.t->slot();
+            if (l.pending >= 0 && !l.tok.empty()) {
+                const int32_t k = std::min(c_.cascade_ngram, int32_t(l.tok.size()));
+                cascade_token   = x.casc.lookup(l.tok.data() + l.tok.size() - size_t(k), k);
+            }
+        }
+    }
+    draft_subst_fn subst;
+    if (c_.cascade_ngram > 0 && c_.cascade_mode == 2) {
+        subst = [this, &x](target & t, step_info & st) { cascade_subst(x, t, st); };
+    }
+    chain_propose_fn chain;
+    if (c_.cascade_ngram > 0 && c_.cascade_mode == 3) {
+        chain = [this, &x, &s](target & t, int32_t cap, int32_t * links) {
+            const int32_t k = cascade_chain_step(x, t, cap, links, &s.chain_gated);
+            if (k >= 1) {
+                s.cascade_order = x.chain.last_order;
+                s.cascade_lead  = x.chain.last_lead;
+            }
+            return k;
+        };
+    }
+    const bool ran = runtime::step(*x.t, b, spec_d, eog(slot), s, err_, nullptr, &x.think, cascade_token,
+                                   subst ? &subst : nullptr, chain ? &chain : nullptr);
+    const run_status st = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, chain_out, chain_committed_out,
+                                     chain_gated_out);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
     return st;
@@ -1096,12 +1353,29 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
     }
 }
 
-run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end) {
+run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
+                              int32_t * d_out, int32_t * a_out, int32_t * chain_out, int32_t * chain_committed_out,
+                              int32_t * chain_gated_out) {
     slot_rt & x = s_[size_t(slot)];
     x.think_forced = 0;
     for (int32_t j = 0; j < max_step_tokens; ++j) {
         x.think_add[j] = 0;
         x.think_extra[j] = 0;
+    }
+    if (d_out != nullptr) {
+        *d_out = 0;
+    }
+    if (a_out != nullptr) {
+        *a_out = 0;
+    }
+    if (chain_out != nullptr) {
+        *chain_out = 0;
+    }
+    if (chain_committed_out != nullptr) {
+        *chain_committed_out = 0;
+    }
+    if (chain_gated_out != nullptr) {
+        *chain_gated_out = s.chain_gated;
     }
     if (!ran) {
         const std::string what = "step: " + err_;
@@ -1126,6 +1400,48 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         x.think_add[j] = x.think.observe(s.out[j]);
         x.think_extra[j] = x.think.extra_n() - e0;
     }
+    if (s.kind == 2) {
+        if (d_out != nullptr) {
+            *d_out = s.d;
+        }
+        if (a_out != nullptr) {
+            *a_out = s.a;
+        }
+    }
+    if (s.chain_k > 0) {
+        ++x.chain_steps;
+        if (s.chain_k <= cascade_chain_max) {
+            ++x.chain_hist[s.chain_k];
+        }
+        const int32_t committed = cascade_chain_committed(s.chain_k, s.a, s.n_out);
+        x.chain_committed += committed;
+        x.chain_avoided   += s.chain_avoided;
+        if (chain_out != nullptr) {
+            *chain_out = s.chain_k;
+        }
+        if (chain_committed_out != nullptr) {
+            *chain_committed_out = committed;
+        }
+    } else if (s.cascade) {
+        if (c_.cascade_mode == 2) {
+            ++x.casc_sub;
+            if (s.a >= s.d && (!s.cut || s.n_out > s.d)) {
+                ++x.casc_sub_hit;
+            }
+        } else {
+            ++x.casc_widened;
+            if (s.a >= s.d) {
+                ++x.casc_hit;
+            }
+        }
+    }
+    if (s.kind == 2 && c_.adaptive_d) {
+        x.adapt_d.observe(c_.spec_d, s.d, s.a, s.wall_s * 1e3);
+    }
+    if (s.kind == 2 && c_.cascade_adaptive) {
+        const bool committed = s.cascade && s.a >= s.d && (!s.cut || s.n_out > s.d);
+        x.adapt_c.observe(c_.cascade_min_order, s.cascade, committed);
+    }
     if (c_.record_hash && !x.t->stage_front()) {
         // TTTS1: the step's decision hash (spec run's records; a front stage's comes from the back)
         uint64_t    h = 0;
@@ -1149,8 +1465,8 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         for (int32_t j = 0; j < s.n_out; ++j) {
             fprintf(stderr, " %d", s.out[j]);
         }
-        fprintf(stderr, "%s%s; waits %d; %.3f ms\n", s.cut ? " (cut at end of generation)" : "", s.end ? " END" : "",
-                s.waits, s.wall_s * 1e3);
+        fprintf(stderr, "%s%s%s; waits %d; %.3f ms\n", s.cut ? " (cut at end of generation)" : "", s.end ? " END" : "",
+                s.cascade ? " cascade" : "", s.waits, s.wall_s * 1e3);
         fflush(stderr);
     }
     if (s.end) {
@@ -1169,7 +1485,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     }
     if (slots == nullptr || n < 1 || n > fn::xchg::max_lanes) {
         for (int32_t k = 0; k < n; ++k) {
-            res[k].st = failed(run_status::bad_request, "step_joint: 1 .. 4 slots");
+            res[k].st = failed(run_status::bad_request, "step_joint: 1 .. 8 slots");
             res[k].why = err_;
         }
         return;
@@ -1192,10 +1508,11 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             res[k].why = err_;
             continue;
         }
-        const target & t = *s_[size_t(slots[k])].t;
+        const target & t  = *s_[size_t(slots[k])].t;
+        const int32_t  dk = s_[size_t(slots[k])].adapt_d.depth_or(c_.spec_d);
         const bool     lane = joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
                               t.slot().u != 0 && b[k] >= 2 &&
-                              std::min(c_.spec_d, b[k] - 1) == c_.spec_d;  // FMS13: the round's full d, any d in 1 .. 4
+                              std::min(dk, b[k] - 1) == dk;  // FMS13: the round's full d, any d in 1 .. 4
         (lane ? mem : alone).push_back(k);
     }
     if (mem.size() < 2) {
@@ -1203,7 +1520,8 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         mem.clear();
     }
     const auto leave = [&](int32_t k, bool ran, const step_info & s) {
-        res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end);
+        res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end, &res[k].d, &res[k].a,
+                               &res[k].chain, &res[k].chain_committed, &res[k].chain_gated);
         res[k].why = res[k].st == run_status::ok ? std::string() : err_;
     };
     if (!mem.empty()) {
@@ -1217,19 +1535,49 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             dt[i] = s_[size_t(slots[mem[i]])].t.get();
             s[mem[i]].n_before = dt[i]->slot().n;
         }
-        const int32_t nm = static_cast<int32_t>(mem.size());
+        const int32_t nm         = static_cast<int32_t>(mem.size());
+        const bool    chain_mode = c_.cascade_ngram > 0 && c_.cascade_mode == 3;
+        // QFFL13 (multi-user U=2..8 fix): in chain mode, probe host-side chains first so hitting lanes skip GPU
+        // draft_step completely while all remaining miss/gated lanes STILL share one joint MTP draft round!
+        std::vector<int32_t> need_mem;
+        target *             need_dt[fn::xchg::max_lanes] = {};
+        int32_t              need_nm                      = 0;
+        for (int32_t i = 0; i < nm; ++i) {
+            const int32_t k = mem[size_t(i)];
+            slot_rt &     x = s_[size_t(slots[k])];
+            if (chain_mode) {
+                const int32_t dk = std::min(x.adapt_d.depth_or(c_.spec_d), b[k] - 1);
+                const int32_t kk = cascade_chain_step(x, *dt[i], dk, s[k].prop, &s[k].chain_gated);
+                if (kk >= 1) {
+                    s[k].kind          = 2;
+                    s[k].d             = kk;
+                    s[k].cascade       = true;
+                    s[k].cascade_order = x.chain.last_order;
+                    s[k].cascade_lead  = x.chain.last_lead;
+                    s[k].chain_k       = kk;
+                    s[k].chain_avoided = dk;
+                    go.push_back(k);
+                    continue;
+                }
+            }
+            need_dt[need_nm++] = dt[i];
+            need_mem.push_back(k);
+        }
         bool drafted = false;
-        if (joint_frame::draft_fits(dt, nm)) {
-            const int32_t dd = c_.spec_d;  // every member's min(spec_d, budget - 1) (FMS13: any d)
+        if (need_nm >= 2 && joint_frame::draft_fits(need_dt, need_nm)) {
+            int32_t dd = 4;
+            for (int32_t i = 0; i < need_nm; ++i) {
+                dd = std::min(dd, s_[size_t(slots[need_mem[size_t(i)]])].adapt_d.depth_or(c_.spec_d));
+            }
             round_result rr[fn::xchg::max_lanes];
             bool dok[fn::xchg::max_lanes] = {};
             std::string dwhy[fn::xchg::max_lanes], derr;
-            drafted = joint_->draft(dt, nm, dd, rr, dok, dwhy, derr);
+            drafted = joint_->draft(need_dt, need_nm, dd, rr, dok, dwhy, derr);
             if (!drafted) {
                 fprintf(stderr, "FNFL joint: %s; these slots draft alone\n", derr.c_str());
             }
-            for (int32_t i = 0; i < nm && drafted; ++i) {
-                const int32_t k = mem[size_t(i)];
+            for (int32_t i = 0; i < need_nm && drafted; ++i) {
+                const int32_t k = need_mem[size_t(i)];
                 if (!dok[i]) {
                     err_ = dwhy[i];
                     leave(k, false, s[k]);
@@ -1241,23 +1589,46 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
                 for (int32_t j = 0; j < dd; ++j) {
                     s[k].prop[j] = rr[i].argmax[0][j];
                 }
+                if (c_.cascade_ngram > 0 && c_.cascade_mode == 2) {
+                    cascade_subst(s_[size_t(slots[k])], *need_dt[i], s[k]);
+                }
                 go.push_back(k);
             }
         }
-        for (int32_t i = 0; i < nm && !drafted; ++i) {
-            const int32_t k = mem[size_t(i)];
-            if (!step_propose(*dt[i], b[k], c_.spec_d, t0, s[k], err_)) {
+        for (int32_t i = 0; i < need_nm && !drafted; ++i) {
+            const int32_t k = need_mem[size_t(i)];
+            draft_subst_fn subst;
+            if (c_.cascade_ngram > 0 && c_.cascade_mode == 2) {
+                subst = [this, k, slots](target & t, step_info & st) { cascade_subst(s_[size_t(slots[k])], t, st); };
+            }
+            const int32_t dk = s_[size_t(slots[k])].adapt_d.depth_or(c_.spec_d);
+            if (!step_propose(*need_dt[i], b[k], dk, t0, s[k], err_, nullptr, -1, subst ? &subst : nullptr)) {
                 leave(k, false, s[k]);
                 continue;
             }
             go.push_back(k);
         }
-        // GLFL16 thinking budget: a member whose proposals the budget cut finishes its step alone (the joint round
-        // takes one d)
-        for (size_t i = 0; i < go.size();) {
+        // GLFL16 thinking budget + QFFL13 mixed chain/adaptive depth: joint verify requires one shared depth d.
+        // Pick the depth shared by the most members in go (preferring c_.spec_d on ties); others finish alone.
+        int32_t d_cnt[max_spec_d + 1] = {};
+        for (size_t i = 0; i < go.size(); ++i) {
             const int32_t k = go[i];
             think_cut(s_[size_t(slots[k])].think, s[k]);
-            if (s[k].d == c_.spec_d) {
+            if (s[k].d >= 1 && s[k].d <= max_spec_d) {
+                ++d_cnt[s[k].d];
+            }
+        }
+        int32_t shared_d = c_.spec_d;
+        int32_t best_cnt = (shared_d >= 1 && shared_d <= max_spec_d) ? d_cnt[shared_d] : 0;
+        for (int32_t dd = 1; dd <= max_spec_d; ++dd) {
+            if (d_cnt[dd] > best_cnt) {
+                best_cnt = d_cnt[dd];
+                shared_d = dd;
+            }
+        }
+        for (size_t i = 0; i < go.size();) {
+            const int32_t k = go[i];
+            if (best_cnt >= 2 && s[k].d == shared_d) {
                 ++i;
                 continue;
             }
@@ -1352,8 +1723,25 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     }
     for (int32_t k : alone) {
         step_info s;
-        slot_rt &  x   = s_[size_t(slots[k])];
-        const bool ran = runtime::step(*x.t, b[k], c_.spec_d, eog(slots[k]), s, err_, nullptr, &x.think);
+        slot_rt & x = s_[size_t(slots[k])];
+        draft_subst_fn subst;
+        if (c_.cascade_ngram > 0 && c_.cascade_mode == 2) {
+            subst = [this, &x](target & t, step_info & st) { cascade_subst(x, t, st); };
+        }
+        chain_propose_fn chain;
+        if (c_.cascade_ngram > 0 && c_.cascade_mode == 3) {
+            chain = [this, &x, &s](target & t, int32_t cap, int32_t * links) {
+                const int32_t kk = cascade_chain_step(x, t, cap, links, &s.chain_gated);
+                if (kk >= 1) {
+                    s.cascade_order = x.chain.last_order;
+                    s.cascade_lead  = x.chain.last_lead;
+                }
+                return kk;
+            };
+        }
+        const int32_t dk  = x.adapt_d.depth_or(c_.spec_d);
+        const bool    ran = runtime::step(*x.t, b[k], dk, eog(slots[k]), s, err_, nullptr, &x.think, -1,
+                                          subst ? &subst : nullptr, chain ? &chain : nullptr);
         leave(k, ran, s);
     }
 }
@@ -1392,6 +1780,42 @@ int32_t engine::split_budget(int32_t slot) const {
     const int32_t   b = budget(x);
     // a request's first step (the bootstrap) always returns its token; GLFL16: the reasoning budget's limit
     return think_budget(x, b < 1 && x.steps.empty() ? 1 : b);
+}
+
+run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
+                               const std::vector<int32_t> & tokens) {
+    if (!slot_ok(slot) || blob == nullptr || bytes < 1 || tokens.empty()) {
+        return failed(run_status::bad_request, "state adopt: no such slot, blob or prefix");
+    }
+    slot_rt & x = s_[size_t(slot)];
+    if (x.job.live) {
+        return failed(run_status::bad_request,
+                      "state adopt: slot " + std::to_string(slot) + "'s read is in progress");
+    }
+    pace_leave(slot);
+    finish(x, "a state blob takes the slot");
+    int64_t     n = 0;
+    std::string e;
+    const auto  ensure_fn = [&](int64_t cells, std::string & eerr) -> bool {
+        if (m_->pool == nullptr) {
+            return true;
+        }
+        bool full = false;
+        if (!ensure_cells(slot, cells, full, eerr)) {
+            if (eerr.empty()) {
+                eerr = full ? "KV pool full while adopting state blob" : "KV pool ensure failed";
+            }
+            return false;
+        }
+        return true;
+    };
+    if (!pf_->state_adopt(*x.t, static_cast<const uint8_t *>(blob), bytes, tokens, n, e, ensure_fn)) {
+        return failed(run_status::error, "state adopt: " + e);
+    }
+    x.valid = false;
+    x.keep.assign(tokens.begin(), tokens.begin() + size_t(n));
+    x.ended = false;
+    return run_status::ok;
 }
 
 run_status engine::truncate(int32_t slot, int32_t n_keep) {
@@ -1591,6 +2015,10 @@ void engine::reclaim(int32_t slot, int32_t for_slot) {
         cudaSetDevice(m_->device[c]);
         cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])); // every consumer of its pages completed
     }
+    // QFFL12 (s1): snapshot idle victim's GPU state to RAM cache BEFORE pool->trim() unmaps its VMM pages.
+    if (reclaim_hook_ && had > 0) {
+        reclaim_hook_(slot);
+    }
     std::string e;
     if (!m_->pool->trim(slot, 0, e)) {
         fprintf(stderr, "FNFL KV pool: reclaiming slot %d: %s\n", slot, e.c_str());
@@ -1785,7 +2213,7 @@ int32_t engine::read_begin(int32_t                           slot,
     return 0;
 }
 
-int32_t engine::read_restart(int32_t slot, int32_t & n_processed) {
+int32_t engine::read_restart(int32_t slot, int32_t & n_processed, int32_t max_pos) {
     n_processed = 0;
     if (n_slots() < 2 || !slot_ok(slot)) {
         failed(run_status::bad_request, "read_restart: slot " + std::to_string(slot) + " (a multi-slot engine's)");
@@ -1802,20 +2230,32 @@ int32_t engine::read_restart(int32_t slot, int32_t & n_processed) {
     if (resident_tp()) {
         pf_->forget_job(j.id); // FMU1: its staging was planned from the old start
     }
-    pf_->drop_owner(slot);
-    if (!t.reset(err_)) {
-        t.drop_pixels();
-        j.live = false;
-        failed(run_status::error, "read_restart: " + err_);
-        return -1;
+    int64_t from = 0;
+    if (max_pos > 0) {
+        if (!pf_->begin(t, all, max_pos, from, err_)) {
+            t.drop_pixels();
+            j.live = false;
+            failed(run_status::error, "read_restart: " + err_);
+            return -1;
+        }
+        x.job_how = from > 0 ? "negotiated checkpoint" : "from token 0";
+    } else {
+        pf_->drop_owner(slot);
+        if (!t.reset(err_)) {
+            t.drop_pixels();
+            j.live = false;
+            failed(run_status::error, "read_restart: " + err_);
+            return -1;
+        }
+        t.set_prompt(all);
+        x.job_how = "from token 0";
     }
-    t.set_prompt(all);
     if (!t.images().empty()) {
-        t.set_pos_offset(t.images().offset_at(0)); // VIS1: the read's offset at its new start
+        t.set_pos_offset(t.images().offset_at(from)); // VIS1: the read's offset at its new start
     }
     j.id = next_job_++;
-    j.from = 0;
-    j.committed = 0;
+    j.from = from;
+    j.committed = from;
     j.plan.clear();
     pf_->job_plan(j.from, j.to, ex_ != nullptr, j.plan, j.short_read, t.images().any_image(j.from, j.to));
     j.stats = pf_run_stats();
@@ -1823,8 +2263,7 @@ int32_t engine::read_restart(int32_t slot, int32_t & n_processed) {
     j.stats.to = j.to;
     j.stats.bulk = true;
     j.stats.t0 = clk::now();
-    x.job_how = "from token 0";
-    n_processed = static_cast<int32_t>(j.to);
+    n_processed = static_cast<int32_t>(j.to - from);
     if (j.plan.empty()) {
         j.live = false;
         failed(run_status::error, "read_restart: no rows to read");

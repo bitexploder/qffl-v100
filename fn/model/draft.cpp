@@ -240,10 +240,15 @@ bool prepare(pass_card & p, draft_card & d, int32_t rows, int32_t row0, bool cat
     a.theta_scale = fn::qsa::attn::rope_theta_scale();
     a.k_cache = d.k_cache;
     a.v_cache = d.v_cache;
+    a.k_scale = d.k_scale;
+    a.v_scale = d.v_scale;
+    a.scale_stride = d.scale_stride;
     const int64_t * shift = nullptr;
     if (p.c.kv != nullptr) { // ME1: the host-backed KV's decode window (kv_tier.h)
         a.k_cache = p.c.kv->k(r, kv_tier::draft_attn);
         a.v_cache = p.c.kv->v(r, kv_tier::draft_attn);
+        a.k_scale = nullptr;
+        a.v_scale = nullptr;
         shift = p.c.kv->shift(r); // ME3: the graphs' window start (null for eager)
     }
     a.max_cells = d.max_cells;
@@ -277,11 +282,15 @@ bool draft_select(pass_card & p, draft_card & d, std::string & err) {
     sa.depth = d.sel_depth;
     sa.max_cells = d.max_cells;
     sa.rope = fn::qsa::model_rope();
-    sa.ws = fn::qsa::carve(p.c.qsa_ws);
+    sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
     sa.body = ws.sel_body;
     sa.offsets = ws.sel_off;
     sa.q_ahead = 1;
     sa.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
+    sa.f16_summaries = d.idx_f16;
+    if (d.idx_summ == nullptr || d.sel_depth == nullptr) {
+        return fail(err, "draft select: sparse draft index was not reserved");
+    }
     if (!fn::qsa::select(1, sa, p.c.stream)) {
         return fail(err, "draft select");
     }
@@ -312,6 +321,9 @@ bool attn_body(pass_card & p, draft_card & d, int32_t j, const use_counters & u,
     a.qfull = ws.qfull;
     a.k_cache = d.k_cache;
     a.v_cache = d.v_cache;
+    a.k_scale = d.k_scale;
+    a.v_scale = d.v_scale;
+    a.scale_stride = d.scale_stride;
     a.n_before = &p.desc->n_before;
     a.row0 = j;
     a.max_cells = d.max_cells;
@@ -326,6 +338,8 @@ bool attn_body(pass_card & p, draft_card & d, int32_t j, const use_counters & u,
         // ME1: the host-backed KV: step 0 gathers its selection's older blocks, the chain's later steps reuse them
         a.k_cache = p.c.kv->k(p.c.card, kv_tier::draft_attn);
         a.v_cache = p.c.kv->v(p.c.card, kv_tier::draft_attn);
+        a.k_scale = nullptr;
+        a.v_scale = nullptr;
         if (!d.sparse) {
             return fail(err, "the host-backed KV tier serves the sparse draft only");
         }
@@ -512,6 +526,12 @@ bool pick(pass_card & p, draft_card & d, int32_t j, bool decide, const use_count
 // SP2 (sparse catch-up): the rows' index keys into the draft index at cells n_before + t and the blocks they
 // complete pooled (the target's round form)
 bool index_update(pass_card & p, draft_card & d, int32_t rows, std::string & err) {
+    if (d.idx_skip_update) {
+        return true;  // QFFL-KVM1 K2: on single card 1 aliases card 0's ring & summaries
+    }
+    if (d.idx_keys == nullptr || d.idx_summ == nullptr) {
+        return fail(err, "draft summary_update: sparse draft index was not reserved");
+    }
     fn::qsa::round_update_args ua;
     ua.keys = d.idx_keys;
     ua.k_norm = d.iw.k_norm;
@@ -522,9 +542,12 @@ bool index_update(pass_card & p, draft_card & d, int32_t rows, std::string & err
     ua.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
     ua.rows = rows;
     ua.max_cells = d.max_cells;
+    ua.ring_mask = d.idx_ring_mask;
+    ua.f16_summaries = d.idx_f16;
     if (p.c.kv != nullptr) { // ME6: the host-backed tier's key window (kv_tier.h)
         ua.keys = p.c.kv->keys(p.c.card, kv_tier::draft_attn);
         ua.shift = p.c.kv->shift(p.c.card);
+        ua.ring_mask = 0u;
     }
     if (!fn::qsa::summary_update(ua, p.c.stream)) {
         return fail(err, "draft summary_update");
@@ -627,7 +650,7 @@ constexpr int32_t L = fn::xchg::max_lanes;
 constexpr int32_t IQ = fn::qsa::n_idx_head * fn::qsa::head_dim; // the index query's floats a row
 
 bool joint_check(const draft_joint & j, int32_t rows, std::string & err) {
-    if (j.lanes < 2 || j.lanes > L || rows < 1 || rows > draft_max_steps || j.tok == nullptr || j.carry == nullptr ||
+    if (j.lanes < 2 || j.lanes > 4 || rows < 1 || rows > draft_max_steps || j.tok == nullptr || j.carry == nullptr ||
         j.h == nullptr || j.one == nullptr) {
         return fail(err, "joint draft: lanes outside 2 .. 4, rows outside 1 .. 4, or its buffers missing");
     }
@@ -709,6 +732,9 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
         a.theta_scale = fn::qsa::attn::rope_theta_scale();
         a.k_cache = dk.k_cache;
         a.v_cache = dk.v_cache;
+        a.k_scale = dk.k_scale;
+        a.v_scale = dk.v_scale;
+        a.scale_stride = dk.scale_stride;
         a.max_cells = dk.max_cells;
         a.q16 = dk.q16;
         a.q_f32 = nullptr;
@@ -731,11 +757,15 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
             sa.depth = dk.sel_depth;
             sa.max_cells = dk.max_cells;
             sa.rope = fn::qsa::model_rope();
-            sa.ws = fn::qsa::carve(p.c.qsa_ws);
+            sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
             sa.body = J.sel_body[k];
             sa.offsets = J.sel_off[k];
             sa.q_ahead = 1;
             sa.rope_off  = &pk.desc->pos_off;  // MUP1 piece 5
+            sa.f16_summaries = dk.idx_f16;
+            if (dk.idx_summ == nullptr || dk.sel_depth == nullptr) {
+                return fail(err, "joint draft select: sparse draft index was not reserved");
+            }
             if (!fn::qsa::select(1, sa, p.c.stream)) {
                 return fail(err, "joint draft select");
             }
@@ -746,6 +776,9 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
         t.qfull = ws.qfull + int64_t(k) * QF;
         t.k_cache = dk.k_cache;
         t.v_cache = dk.v_cache;
+        t.k_scale = dk.k_scale;
+        t.v_scale = dk.v_scale;
+        t.scale_stride = dk.scale_stride;
         t.n_before = &pk.desc->n_before;
         t.row0 = j;
         t.max_cells = dk.max_cells;
@@ -978,7 +1011,7 @@ fn::dense::product_args catchup_kv(const catchup_joint & j) {
 
 bool catchup_check(const catchup_joint & j, std::string & err) {
     if (j.lanes < 2 || j.lanes > L || j.jr == nullptr || j.runs == nullptr) {
-        return fail(err, "joint catch-up: 2 .. 4 lanes on the joint frame");
+        return fail(err, "joint catch-up: 2 .. 8 lanes on the joint frame");
     }
     for (int32_t k = 0; k < j.lanes; ++k) {
         const pass_card & p = *j.p[k];
@@ -1104,6 +1137,9 @@ bool catchup_prepare(catchup_joint & j, const use_counters & u, std::string & er
         x.theta_scale = fn::qsa::attn::rope_theta_scale();
         x.k_cache = d.k_cache;
         x.v_cache = d.v_cache;
+        x.k_scale = d.k_scale;
+        x.v_scale = d.v_scale;
+        x.scale_stride = d.scale_stride;
         x.max_cells = d.max_cells;
         x.q16 = d.q16;
         x.q_f32 = nullptr;
@@ -1135,7 +1171,12 @@ bool catchup_index(catchup_joint & j, std::string & err) {
         x.rope_off                     = &p.desc->pos_off;  // MUP1 piece 5
         x.rows = fn::draft::max_rows;
         x.max_cells = d.max_cells;
+        x.ring_mask = d.idx_ring_mask;
+        x.f16_summaries = d.idx_f16;
         rows[k] = &p.desc->rows;
+        if (d.idx_keys == nullptr || d.idx_summ == nullptr) {
+            return fail(err, "draft summary_update_lanes: sparse draft index was not reserved");
+        }
     }
     if (!fn::qsa::summary_update_lanes(j.lanes, a, rows, j.p[0]->c.stream)) {
         return fail(err, "draft summary_update_lanes");
@@ -1217,28 +1258,44 @@ int64_t class_part_bytes(const model & m, const char * cls, const char * name, i
     return i < 0 ? 0 : rc->plan.parts[size_t(i)].bytes[card];
 }
 
-// SP2: the draft index's buffers on this card; card 1 copies the indexer's weights from card 0's regions
+// SP2 + QFFL-KVM1 K1/K2/K5: the draft index's buffers on this card; card 1 copies the indexer's weights from card 0's
+// regions into the non-slot engine class "draft index weights (SP2)" (0 B on single, which aliases card 0 directly).
 bool draft_index_init(model & m, int32_t card, draft_card & d, std::string & err) {
     const char * X = "draft index (SP2)";
-    // ME6: with the host-backed tier the keys' class is their host history
-    const char * XK = m.state_class("draft index keys (ME6)") != nullptr ? "draft index keys (ME6)" : X;
-    d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, XK, "L48 keys", card, err));
-    d.idx_summ = reinterpret_cast<float *>(class_part(m, X, "L48 summaries", card, err));
-    d.sel_depth = reinterpret_cast<int32_t *>(class_part(m, X, "select depth", card, err));
+    const int32_t src_card = m.single ? 0 : card;
+    d.idx_skip_update = m.single && card == 1;
+    d.idx_f16 = m.idx_f16;
+    if (m.state_class("draft index keys (ME6)") != nullptr) {
+        d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, "draft index keys (ME6)", "L48 keys", card, err));
+        d.idx_ring_mask = 0u;
+        if (d.idx_keys == nullptr ||
+            class_part_bytes(m, "draft index keys (ME6)", "L48 keys", card) <
+                int64_t(d.max_cells) * fn::qsa::head_dim * 2) {
+            return err.empty() ? fail(err, "draft index: ME6 keys smaller than draft KV") : false;
+        }
+    } else {
+        d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, "index key rings", "L48 key ring", src_card, err));
+        d.idx_ring_mask = fn::qsa::key_ring_mask;
+        if (d.idx_keys == nullptr ||
+            class_part_bytes(m, "index key rings", "L48 key ring", src_card) < fn::qsa::key_ring_bytes) {
+            return err.empty() ? fail(err, "draft index: L48 key ring missing or too small") : false;
+        }
+    }
+    d.idx_summ = reinterpret_cast<float *>(class_part(m, X, "L48 summaries", src_card, err));
+    d.sel_depth = reinterpret_cast<int32_t *>(class_part(m, "draft round (DR1)", "select depth", card, err));
     draft_index_weights w0;
-    if (d.idx_keys == nullptr || d.idx_summ == nullptr || d.sel_depth == nullptr ||
-        !resolve_draft_index_weights(m, w0, err)) {
+    if (d.idx_summ == nullptr || d.sel_depth == nullptr || !resolve_draft_index_weights(m, w0, err)) {
         return false;
     }
-    if (class_part_bytes(m, XK, "L48 keys", card) < int64_t(d.max_cells) * fn::qsa::head_dim * 2 ||
-        class_part_bytes(m, X, "L48 summaries", card) <
-            static_cast<int64_t>(fn::qsa::summary_bytes(fn::qsa::blocks_complete(d.max_cells)))) {
-        return fail(err, "draft index: keys or summaries smaller than the draft KV's cells");
+    if (class_part_bytes(m, X, "L48 summaries", src_card) <
+        static_cast<int64_t>(fn::qsa::summary_bytes(fn::qsa::blocks_complete(d.max_cells), m.idx_f16))) {
+        return fail(err, "draft index: summaries smaller than the draft KV's cells");
     }
-    if (card == 0) {
+    if (card == 0 || m.single) {
         d.iw = w0;
         return true;
     }
+    const char * W = "draft index weights (SP2)";
     const void * src[4] = {w0.q_proj, w0.k_proj, w0.q_norm, w0.k_norm};
     const char * names[4] = {"indexer q_proj copy", "indexer k_proj copy", "indexer q_norm copy",
                              "indexer k_norm copy"};
@@ -1247,8 +1304,8 @@ bool draft_index_init(model & m, int32_t card, draft_card & d, std::string & err
                               int64_t(fn::qsa::head_dim) * 4};
     uint8_t * dst[4] = {};
     for (int32_t i = 0; i < 4; ++i) {
-        dst[i] = class_part(m, X, names[i], card, err);
-        if (dst[i] == nullptr || class_part_bytes(m, X, names[i], card) != bytes[i]) {
+        dst[i] = class_part(m, W, names[i], card, err);
+        if (dst[i] == nullptr || class_part_bytes(m, W, names[i], card) != bytes[i]) {
             return err.empty() ? fail(err, std::string("draft index: ") + names[i] + " is not its weight's size")
                                : false;
         }
@@ -1371,13 +1428,32 @@ bool draft_init(model & m, const pass_card & p, draft_card & d, std::string & er
     d.head_q8        = oi >= 0 && std::strcmp(m.tp(oi).format, "Q8_0") == 0;  // TTTS2
     d.head_q6        = oi >= 0 && std::strcmp(m.tp(oi).format, "Q6_K") == 0;  // Q4-35B
     d.logits_work    = fn::head::logits_work_bytes(NV, d.head_q8, d.head_q6) > 0 ? work : nullptr;
-    if (!draft_index_init(m, card, d, err)) {
-        return false;
-    }
     const int64_t kb = class_part_bytes(m, "draft KV (F16)", "L48 K", card);
-    d.max_cells = static_cast<int32_t>(kb / (int64_t(HD) * 2));
+    const int64_t dk_elem = m.draft_kv_q8 ? 1 : 2;
+    d.max_cells = static_cast<int32_t>(kb / (int64_t(HD) * dk_elem));
     if (d.max_cells < 1 || class_part_bytes(m, "draft KV (F16)", "L48 V", card) != kb) {
         return fail(err, "draft KV: K and V parts differ or are empty");
+    }
+    if (m.draft_kv_q8) {
+        d.scale_stride = m.draft_scale_stride;
+        if (m.kv_q8) {
+            uint16_t * ks = reinterpret_cast<uint16_t *>(class_part(m, "target KV (K0)", "K scales", card, err));
+            uint16_t * vs = reinterpret_cast<uint16_t *>(class_part(m, "target KV (K0)", "V scales", card, err));
+            if (ks == nullptr || vs == nullptr) {
+                return false;
+            }
+            d.k_scale = ks + 4 * n_qsa_layers;
+            d.v_scale = vs + 4 * n_qsa_layers;
+        } else {
+            d.k_scale = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L48 K scales", card, err));
+            d.v_scale = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L48 V scales", card, err));
+            if (d.k_scale == nullptr || d.v_scale == nullptr) {
+                return false;
+            }
+        }
+    }
+    if (m.draft_sparse && !draft_index_init(m, card, d, err)) {
+        return false;
     }
     const reserved_class * rc = m.state_class(R);
     if (!cuda_ok(cudaSetDevice(p.c.device), "cudaSetDevice", err)) {

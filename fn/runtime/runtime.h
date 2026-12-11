@@ -20,6 +20,9 @@
 // with its message and forgets the checkpoints; the next prefill resets the slot (target::reset) and re-prefills.
 
 #include "fn/kernels/samp/samp.h"
+#include "fn/runtime/adaptive_depth.h"
+#include "fn/runtime/cascade_chain.h"
+#include "fn/runtime/cascade_ngram.h"
 #include "fn/runtime/joint.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prefill.h"
@@ -71,12 +74,20 @@ struct step_info {
     // catch-up; bootstrap and generate: their one round
     double to_draft_s = -1, to_verify_s = -1, to_catchup_s = -1, to_one_s = -1;
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
+    // QFFL13 (s6/s8): host n-gram substitution / chain telemetry
+    bool    cascade       = false;
+    int32_t cascade_order = 0, cascade_lead = 0;
+    int32_t chain_k       = 0, chain_avoided = 0;
+    int32_t chain_gated   = 0;
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)
     uint64_t hash  = 0;
 };
 
 // between a speculative step's draft step and its verify round (fnfl-drive spec's recorded rounds); r: the draft step's
-using after_draft_fn = std::function<bool(const round_result & r)>;
+using after_draft_fn   = std::function<bool(const round_result & r)>;
+// QFFL13 (s6/s8): host n-gram substitute & chain proposal hooks
+using draft_subst_fn   = std::function<void(target & t, step_info & s)>;
+using chain_propose_fn = std::function<int32_t(target & t, int32_t cap, int32_t * links)>;
 
 // a prompt from empty state: reset, then forced rounds over it at B <= 4 (the last the remainder), each followed by
 // the draft's catch-up of its rows
@@ -88,7 +99,9 @@ bool extend_ledger(target & t, const int32_t * tokens, int32_t n, std::string & 
 // one step of at most budget (>= 1) tokens (above); d: the drafts a speculative step proposes (SP2: 1..4);
 // eog: the end-of-generation IDs; think (GLFL16 thinking budget, null: none): the proposals cut by think_cut
 bool step(target & t, int32_t budget, int32_t d, const std::vector<int32_t> & eog, step_info & s, std::string & err,
-          const after_draft_fn * after_draft = nullptr, const fn::think::tracker * think = nullptr);
+          const after_draft_fn * after_draft = nullptr, const fn::think::tracker * think = nullptr,
+          int32_t cascade_token = -1, const draft_subst_fn * subst = nullptr,
+          const chain_propose_fn * chain = nullptr);
 // GLFL16 thinking budget. draft_level: the draft caught up to N when a generate round left it behind (a step of the
 // budget's boundary or its forced close; the next draft step drafts from N). think_cut: s.d cut so the verify round
 // emits no position the budget forces (fn::think::tracker::cap; 0: no proposal left). step_rest: the step after
@@ -103,7 +116,8 @@ bool step_rest(target & t, int32_t budget, const std::vector<int32_t> & eog, std
 // step's start t0); step_close, from the verify round's result rv the step's tokens, the end-of-generation cut and the
 // draft's catch-up
 bool step_propose(target & t, int32_t budget, int32_t d, std::chrono::steady_clock::time_point t0, step_info & s,
-                  std::string & err, const after_draft_fn * after_draft = nullptr);
+                  std::string & err, const after_draft_fn * after_draft = nullptr, int32_t cascade_token = -1,
+                  const draft_subst_fn * subst = nullptr, const chain_propose_fn * chain = nullptr);
 bool step_close(target & t, const std::vector<int32_t> & eog, const round_result & rv,
                 std::chrono::steady_clock::time_point t0, step_info & s, std::string & err);
 // step_close's halves (FMS2 build item 2: a joint catch-up's members take theirs in between): step_cut, the step's
@@ -130,6 +144,21 @@ struct engine_config {
     float top_p = 0.95f;
     float min_p = 0.05f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    // QFFL13 (s6/s8): gated host-built n-gram draft chain (default ON in fnfl_config / llama-server; 0 in raw
+    // engine_config so fnfl-drive internal tests run deterministic MTP rounds unless explicitly armed)
+    int32_t cascade_ngram         = 0;
+    int32_t cascade_cap           = 150000;
+    int32_t cascade_mode          = 3; // 0 off, 1 append, 2 substitute, 3 chain
+    int32_t cascade_chain         = 3;
+    int32_t cascade_chain_min_gen = 0;
+    int32_t cascade_lead          = 2;
+    int32_t cascade_min_order     = 2;
+    // QFFL13 (s7): adaptive draft depth controller + gate coupling (OFF by default)
+    bool    adaptive_d            = false;
+    int32_t adaptive_window       = 64;
+    int32_t adaptive_cooldown     = 64;
+    int32_t adaptive_margin       = 50;
+    bool    cascade_adaptive      = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -145,7 +174,7 @@ struct engine_config {
     // joint_cache, the membership graph pairs kept (1 .. 8); joint_x16 (FMS2 item 7): the joint rounds' X-A and X-F in
     // 16 bits (FP16, judged by joint-kl; off: every lane bitwise its lone round)
     bool joint = true;
-    int32_t joint_cache = 2;
+    int32_t joint_cache = 4;
     bool    joint_x16       = false;  // off: FMS2 load 1's joint-kl missed its top-1 line (335 vs the yardstick's 295)
     // joint_router_tc (FMS5): the joint rounds' router launch on the tensor cores (fn::dense joint_args::router_tc:
     // each logit within 2^-14 of FP64's sum |w x|, judged by joint-kl); off: the joint product, bitwise the lone round
@@ -170,13 +199,17 @@ struct engine_config {
     // VIS1 Stage B: the vision projector's file (empty: none). The engine loads it into the vision classes the load
     // reserved for it (loader::load_params::mmproj, on the box that embeds) and reads images with it
     std::string                           mmproj;
+    // VIS1B (Route B, --fnfl-mmproj-host / --fnfl-mmproj-host-stream / --fnfl-mmproj-host-chunk)
+    bool                                  mmproj_host        = false;
+    bool                                  mmproj_host_stream = false;
+    int32_t                               vision_chunk       = 0;
     // VIS1 Stage B: the split's back with images on the front: the planes only (loader::load_params::image_planes)
     bool                                  image_planes = false;
     // TEST (split-test's image case): synthetic image rows in place of the encoder (vision_service::init_synthetic)
     vision_service::synthetic_rows        test_image_rows;
 };
 
-constexpr int32_t max_split_slots = 8;  // TTTS1: the split's slots (one box: 4)
+constexpr int32_t max_split_slots = 16; // TTTS1/QFFL10: the split's slots (one box: 4)
 
 // FMU2: one slot's step in step_joint
 struct joint_step_out {
@@ -190,6 +223,9 @@ struct joint_step_out {
     uint32_t think_forced = 0;
     run_status st = run_status::ok;
     std::string why; // the failure's reason (the engine's error() for this slot)
+    // QFFL13 (s6/s8): draft & chain telemetry (0 on non-speculative steps)
+    int32_t d = 0, a = 0;
+    int32_t chain = 0, chain_committed = 0, chain_gated = 0;
 };
 
 // a request's options (fnfl_set_sampling)
@@ -323,12 +359,20 @@ class engine {
                                      const std::vector<prompt_image> * images   = nullptr);
     // out holds max_step_tokens tokens. MU1: the slot's next cells mapped first (the KV pool; an idle slot reclaimed
     // when the pool is full; no_context when it stays full)
-    run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end);
+    run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out = nullptr,
+                    int32_t * a_out = nullptr, int32_t * chain_out = nullptr, int32_t * chain_committed_out = nullptr,
+                    int32_t * chain_gated_out = nullptr);
     // FMU2: one step of each of n distinct slots (1..4), as step each: the slots whose step is a speculative one at
     // d = 4 take their verify rounds as one joint round (fn/runtime/joint.h) when two or more do, between their own
     // draft steps and catch-ups; every other slot's step runs alone. res[k] is slots[k]'s (step's outputs and status)
     void step_joint(const int32_t * slots, int32_t n, joint_step_out * res);
     run_status truncate(int32_t slot, int32_t n_keep);
+    // QFFL12 (s1, fixed): adopt a compact state blob (ensuring VMM kv_pool pages when pooled) and publish its depth
+    run_status state_adopt(int32_t slot, const void * blob, int64_t bytes, const std::vector<int32_t> & tokens);
+    // QFFL12 (s1, fixed): callback invoked inside engine::reclaim(victim) right BEFORE pool->trim(victim, 0) unmaps
+    // pages, allowing the server to snapshot evicted GPU state to RAM cache without stalling ordinary turn release().
+    void set_reclaim_hook(std::function<void(int32_t)> hook) { reclaim_hook_ = std::move(hook); }
+    const host_ram_budget & host_budget() const { return pf_->host_budget(); }
     // TTTS1: the split's truncate agreement. in_place: the slot's state matches its ledger (the cut kept it; false:
     // the next prefill restores a checkpoint or re-prefills). to_restore: an in-place slot restores at the next
     // prefill instead (its other box could not keep it), holding the same tokens
@@ -359,10 +403,10 @@ class engine {
                            int32_t                           n_reuse,
                            int32_t &                         n_processed,
                            const std::vector<prompt_image> * images = nullptr);
-    // BG3: the slot's prepared read (begun, no chunk started) reads from token 0 instead, the slot's checkpoints
-    // dropped: the split's stages' answer when their restore points differ (leader::read_begin). n_processed: the
-    // read's tokens. -1: no such read (err)
-    int32_t read_restart(int32_t slot, int32_t & n_processed);
+    // BG3 / QFFL11b: re-plan the slot's prepared read (begun, no chunk started). When max_pos > 0, attempts to restore
+    // the latest matching checkpoint at or before max_pos without dropping earlier checkpoints (split negotiation);
+    // when max_pos <= 0, drops the slot's checkpoints and reads from token 0. n_processed: remaining tokens to read.
+    int32_t read_restart(int32_t slot, int32_t & n_processed, int32_t max_pos = 0);
     // the job's next step: up to n_groups layer groups of its chunk in progress (or of its next chunk, started now in
     // the main arena when free, else in the other-reader lane when it fits), complete on both cards when it returns
     // FMU1: mode fixes a chunk's geometry when the step starts it (fn/runtime/prefill.h pf_mode)
@@ -510,6 +554,18 @@ class engine {
         double t_span_s = 0;                           // from it to the last step's end
         request_summary sum;
         std::string sum_line, cache_line;
+        // QFFL13 (s6/s7/s8): per-slot n-gram lookup, chain state, and adaptive controllers
+        cascade_lookup      casc;
+        int64_t             casc_cursor  = 0;
+        int32_t             casc_widened = 0, casc_hit = 0;
+        int32_t             casc_sub     = 0, casc_sub_hit = 0;
+        cascade_chain_state chain;
+        int64_t             chain_steps     = 0, chain_committed = 0, chain_avoided = 0;
+        int64_t             chain_hist[5]   = {0, 0, 0, 0, 0};
+        int64_t             chain_gated_out = 0;
+        int64_t             chain_first_gen = -1;
+        adaptive_depth      adapt_d;
+        adaptive_cascade    adapt_c;
         pf_run_stats pf_stats;
         std::string phase_line;
         // ME4: the target's submissions at the request's prefill entry and at decode-ready
@@ -534,9 +590,15 @@ class engine {
     run_status failed(run_status s, const std::string & what);
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);
-    run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end);
+    run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
+                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, int32_t * chain_out = nullptr,
+                          int32_t * chain_committed_out = nullptr, int32_t * chain_gated_out = nullptr);
     // the slot's open request's closing check and summary (ended: why it ended)
     void finish(slot_rt & x, const char * ended);
+    void cascade_sync(slot_rt & x);
+    void cascade_subst(slot_rt & x, target & t, step_info & s);
+    int32_t cascade_chain_step(slot_rt & x, target & t, int32_t cap, int32_t * links,
+                               int32_t * gate_refused = nullptr);
     int32_t budget(const slot_rt & x) const;
     // GLFL16 thinking budget: the step's token budget b limited by the slot's reasoning budget (1 when its first
     // token is forced; inside reasoning, no more than the positions before the boundary)
@@ -586,6 +648,7 @@ class engine {
     void                         pace_leave(int32_t slot);
     void                         step_joint_body(const int32_t * slots, int32_t n, joint_step_out * res);
     bool joint_off_ = false;             // FMU2: a joint capture failed; later steps take turns
+    std::function<void(int32_t)> reclaim_hook_;  // QFFL12 (s1): pre-trim eviction hook for kv_pool reclaim
 };
 
 } // namespace fn::runtime

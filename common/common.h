@@ -223,11 +223,11 @@ struct common_params_sampling {
     int32_t min_keep           = 0;      // 0 = disabled, otherwise samplers should return at least min_keep tokens
     int32_t top_k              = 20;     // <= 0 to use vocab size
     float   top_p              = 0.95f;  // 1.0 = disabled
-    float   min_p              = 0.05f;  // 0.0 = disabled
+    float   min_p              = 0.00f;  // 0.0 = disabled (QFFL-KVM1 K6)
     float   xtc_probability    = 0.00f;  // 0.0 = disabled
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
-    float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
+    float   temp               = 1.00f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities (QFFL-KVM1 K6)
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
     float   dynatemp_exponent  = 1.00f;  // controls how entropy maps to temperature in dynamic temperature sampler
     int32_t penalty_last_n     = 64;     // last n tokens to penalize (0 = disable penalty)
@@ -280,7 +280,7 @@ struct common_params_sampling {
 
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
-    int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
+    int32_t                   reasoning_budget_tokens   = 32768;  // -1 = disabled, >= 0 = token budget (QFFL-KVM1 K6)
     std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
@@ -448,6 +448,20 @@ struct common_params_fnfl {
     std::string          ple_table;              // lazy or full; empty: the engine's default (lazy)
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 3;     // QFFL3: default 3 drafts per speculative step, 1..4
+    // QFFL13 (s6/s8): gated host-built n-gram draft chain ON by default (--fnfl-draft-chain-mode off to disable)
+    int32_t              cascade_ngram         = 4;
+    int32_t              cascade_cap           = 150000;
+    int32_t              cascade_mode          = 3; // 0 off, 1 append, 2 substitute, 3 chain
+    int32_t              cascade_chain         = 3; // mode 3 max links (1..4)
+    int32_t              cascade_chain_min_gen = 0; // mode 3 band gate (0 = open)
+    int32_t              cascade_lead          = 2; // substitute/chain gate: argmax lead
+    int32_t              cascade_min_order     = 2; // substitute/chain gate: shortest key
+    // QFFL13 (s7): adaptive draft depth controller (OFF by default)
+    bool                 adaptive_d            = false;
+    int32_t              adaptive_window       = 64;
+    int32_t              adaptive_cooldown     = 64;
+    int32_t              adaptive_margin       = 50;
+    bool                 cascade_adaptive      = false;
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms
@@ -457,10 +471,15 @@ struct common_params_fnfl {
     std::vector<int32_t> test_eog;               // TEST: more end-of-generation IDs
     int32_t              test_fail_step = 0;     // TEST: step K of the next request fails once (0: off)
     int32_t              single_card     = -1;   // ME1: one device with the expert cache (-1: off)
+    int32_t              single_resident = -1;   // QFFL-1C: one device with all weights resident (-1: off)
     int32_t              expert_pool_mib = -1;   // ME1: the expert cache's GPU pool (-1: free less the reserve)
     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache
     bool                 kv_host         = false; // ME1: the host-backed KV tier (with single_card)
+    // VIS1B (Route B, --fnfl-mmproj-host / --fnfl-mmproj-host-chunk / --fnfl-mmproj-host-stream)
+    bool                 mmproj_host        = false;
+    int32_t              mmproj_host_chunk  = 0;
+    bool                 mmproj_host_stream = false;
     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)
     std::string          expert_profile;          // ME2: the expert cache's boot ranking (a STRP file)
     std::string          expert_profile_save;     // ME2: where the cache saves its learned ranking
@@ -469,7 +488,13 @@ struct common_params_fnfl {
     // cache's reserve (--fnfl-expert-reserve-mib)
     std::vector<std::pair<std::string, std::string>> settings;
     int32_t              expert_reserve_mib = 768;
-    std::string          kv_format;                // KV8: bf16 or q8; empty: the engine's default (bf16)
+    std::string          kv_format;                // KV8: bf16 or q8; empty: the engine's default
+    std::string          draft_kv_format;          // QFFL-KVM1 K4: auto|f16|q8; empty: auto
+    std::string          index_format;             // QFFL-KVM1 K5: f32|f16; empty: f32
+    int32_t              prompt_chunk = 8192;      // QFFL-KVM1 K3: 2048|4096|8192
+    // QFFL12 (s1, --fnfl-state-cache, default off): keep evicted (>= 1024-token) slot states in RAM bounded by
+    // min(cache_ram_mib, MemAvailable - ple_bytes - 2 GiB) and adopt on matching follow-up prompts
+    bool                 prompt_cache = false;
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest
     int32_t                                          split_layer = 0;

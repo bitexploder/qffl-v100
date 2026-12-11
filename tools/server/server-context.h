@@ -48,6 +48,10 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+    std::string fnfl_kv_format;
+    std::string fnfl_draft_kv_format;
+    std::string fnfl_index_format;
+    int32_t     fnfl_prompt_chunk = 8192;
 };
 
 enum server_state {

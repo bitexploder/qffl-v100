@@ -1063,7 +1063,7 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up2_kernel(const typename up2_
 // FMS2 (build item 2, the joint catch-up): the draft's Q8_0 sublayer of up to four lanes in one launch, block
 // (g, u) the lone launch's block g on lane u's arguments: the same body, so each lane's outputs are bitwise its lone
 // launch's at B. gridDim.x stays n_block, so the lone order masks (mz) hold.
-constexpr int32_t max_lanes = 4;
+constexpr int32_t max_lanes = fn::xchg::max_lanes;
 
 struct down2_q8_lanes_args {
     down2_q8_args a[max_lanes];

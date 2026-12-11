@@ -539,10 +539,11 @@ bool state_of(md::model & m, int32_t s, snapshot & snap, reader & rd, int32_t cu
             fprintf(stderr, "split-test: %s's KV parts\n", L.c_str());
             return false;
         }
-        part_hash("target index keys and summaries", L + " keys", L + " keys");
+        part_hash("index key rings", L + " key ring", L + " key ring");
         part_hash("target index keys and summaries", L + " summaries", L + " summaries");
         // the q8 scale rows hold every QSA layer's 4 groups a cell: this layer's columns only
         const md::reserved_class * kv = m.state_class("target KV (K0)");
+        const int32_t stride = m.kv_scale_stride > 0 ? m.kv_scale_stride : md::kv_q8_scale_stride;
         for (const char * sc : { "K scales", "V scales" }) {
             for (int32_t p = 0; kv != nullptr && p < (int32_t) kv->plan.parts.size(); ++p) {
                 if (kv->plan.parts[size_t(p)].name != sc) {
@@ -554,11 +555,11 @@ bool state_of(md::model & m, int32_t s, snapshot & snap, reader & rd, int32_t cu
                     if (n > 0 && !rd.read(m.device[c], kv->part_ptr(p, c), size_t(n), h)) {
                         return false;
                     }
-                    const int64_t        cells = n / (md::kv_q8_scale_stride * 2);
+                    const int64_t        cells = n / (stride * 2);
                     const int32_t        col   = 4 * (l / fn::full_attn_interval);
                     std::vector<uint8_t> cut(size_t(cells) * 8);
                     for (int64_t q = 0; q < cells; ++q) {
-                        std::memcpy(&cut[size_t(q) * 8], &rd.host[size_t(q * md::kv_q8_scale_stride * 2 + col * 2)], 8);
+                        std::memcpy(&cut[size_t(q) * 8], &rd.host[size_t(q * stride * 2 + col * 2)], 8);
                     }
                     snap.state[pre + L + " " + sc + " c" + std::to_string(c)] = hash_bytes(cut.data(), cut.size());
                 }

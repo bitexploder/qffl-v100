@@ -166,13 +166,14 @@ int64_t family_bytes(int64_t H) {
     return std::max({gdn, qsa, ffn, ple, drf, hc});
 }
 
-int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card) {
+int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card, bool single_resident) {
     const int64_t emb = al(emb_slot(rc));
     const int64_t gdn_c0 =
         al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * GH * 4) + al(H * GV * 2);
     const int64_t gdn_c1 = al(fn::gdn::prompt_wy_bytes(int32_t(H)));
-    const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * 512 * 4) + al(H * 128 * 4) +
-                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells))) + al(H * GV * 2);
+    const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * GV * 2) + al(H * 512 * 4) + al(H * 128 * 4) +
+                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
+    const int64_t qsa_c1 = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * GV * 2);
     const int64_t ffn_rt  = al(int64_t(H) * NE * 4) + al(int64_t(H) * 8 * 4) + 2 * al(int64_t(H) * 4) +
                             al(int64_t(H) * NU * 4) * 2 + al(int64_t(NE + 1) * 4) + 2 * al(int64_t(H) * NU * 4) +
                             al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(NE + 1) * 4) +
@@ -183,9 +184,14 @@ int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card) {
     const int64_t ple_c1 = al(H * 4 * D * 4);
     const int64_t drf = al(H * D * 2) + al(H * 4 * D * 2) + al(H * 4 * F * 4) + al(H * HL * 4) + 2 * al(H * 4 * 4) +
                         al(H * D * 2) + 2 * al(H * 256 * 4) + al(H * 128 * 4);
+    const int64_t drf_c1 = std::max(al(H * 4 * F * 4) + al(H * HL * 4) + 2 * al(H * 4 * 4),
+                                    al(H * D * 2) + 2 * al(H * 256 * 4) + al(H * 128 * 4));
     const int64_t hc_c0 = hc_base_bytes(H) + al(H * D * 4);
-    return card == 0 ? std::max({emb, gdn_c0, qsa, ffn_rt + ffn_bdy + ffn_sh, ple_c0, drf, hc_c0})
-                     : std::max({emb, gdn_c1, qsa, ffn_bdy, ple_c1, drf});
+    if (card == 0) {
+        return std::max({emb, gdn_c0, qsa, ffn_rt + ffn_bdy + ffn_sh, ple_c0, drf, hc_c0});
+    }
+    return single_resident ? std::max({emb, gdn_c1, qsa_c1, ple_c1, drf_c1})
+                           : std::max({emb, gdn_c1, qsa, ffn_bdy, ple_c1, drf});
 }
 
 // PB3's conversion region: a sublayer's FP16 weights (fn::hc::hct_convert's, then pd_convert's and
@@ -217,10 +223,14 @@ constexpr int64_t draft_wv_at = draft_wk_at + al(int64_t(256) * D * 2) / 2;
 constexpr int64_t draft_ik_at = draft_wv_at + al(int64_t(256) * D * 2) / 2;
 constexpr int64_t draft_ik_s_at = draft_ik_at + al(int64_t(128) * D * 2) / 2;
 constexpr int64_t draft_end = draft_ik_s_at + al(int64_t(128) * 4) / 2;
+// QFFL-PF1 (P2): Layer-1 PLE key [4*D][D] FP16 + column scales [4*D] F32 (fits inside gdn_end on Q4-35B)
+constexpr int64_t ple_key_s_at = al(int64_t(4) * D * D * 2) / 2;
+constexpr int64_t ple_val_s_at = al(int64_t(D) * D * 2) / 2;
+constexpr int64_t ple_end      = ple_key_s_at + al(int64_t(4) * D * 4) / 2;
 
 int64_t conv_bytes(bool single = false, int32_t card = 0) {
     return (single && card == 1 ? 0 : al(fn::hc::hct_weight_bytes())) +
-           std::max({gdn_end, qsa_end, ffn_end, draft_end}) * 2;
+           std::max({gdn_end, qsa_end, ffn_end, draft_end, ple_end}) * 2;
 }
 
 // APF2: the ladder's split-K workspace a card (fn/kernels/tc/ladder.h lad_ws): partials and one counter a tile; the
@@ -307,7 +317,7 @@ namespace {
 // MUP2: a P link a piece (its events and generations; its slot's place is the chunk's, p_msg)
 enum link_id : int32_t { lk_emb, lk_sel0, lk_sel1, lk_mom, lk_dmix, lk_p0, n_links = lk_p0 + prompt_max_pieces };
 
-int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
+int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card, bool single_resident) {
     if (!single) {
         int64_t n = 0;
         n += al(rc * 4 * D * 4) + al(rc * D * 4) + al(rc * 4) + al(rc * 4 * 4);
@@ -323,18 +333,21 @@ int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
         n += al(rc * 4 * D * 4) + al(rc * D * 4) + al(rc * 4) + al(rc * 4 * 4);
         n += al(rh * D * 2);
     }
-    n += al(p_region(rh)) + 2 * al(sel_slot) + al(mom_slot(rh)) + al(dmix_slot(rh));
+    n += al(p_region(rh)) + (card == 1 && single_resident ? 0 : 2 * al(sel_slot)) + al(mom_slot(rh)) +
+         al(dmix_slot(rh));
     if (card == 0) {
         n += al(int64_t(4) * D * 4) + 2 * al(int64_t(4) * D * 9 * 4);
     }
-    n += al(64) + al(family_bytes_single(rc, rh, card)) + al(conv_bytes(true, card)) + lad_ws_bytes;
+    const int64_t lws = card == 1 && single_resident ? 0 : lad_ws_bytes;
+    n += al(64) + al(family_bytes_single(rc, rh, card, single_resident)) + al(conv_bytes(true, card)) + lws;
     return n;
 }
 
 } // namespace
 
-int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, int32_t card) {
-    return arena_bytes_a(chunk_rows, half_rows, single, card);
+int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, int32_t card,
+                           bool single_resident) {
+    return arena_bytes_a(chunk_rows, half_rows, single, card, single_resident);
 }
 
 namespace {
@@ -823,7 +836,8 @@ uint8_t * class_part0(const model & m, const char * cls, int32_t card) {
 // the arena's row-dependent views for chunks of rc rows in halves of rh, from its base: every view the prompt writes
 // lies in [base, base + prompt_arena_bytes(rc, rh)) (ME3: a smaller layout is a prefix, so a loan sized to it covers
 // every write)
-bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int32_t card, std::string & err) {
+bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int32_t card, bool single_resident,
+                        std::string & err) {
     bump b{a.base};
     if (!single || card == 0) {
         a.S = b.take<float>(int64_t(rc) * 4 * D * 4);
@@ -847,7 +861,11 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
         a.emb_recv = b.take<uint8_t>(emb_slot(rc));
     }
     for (int32_t h = 0; h < 2; ++h) {
-        a.sel_send[h] = b.take<uint8_t>(sel_slot);
+        if (single && card == 1 && single_resident) {
+            a.sel_send[h] = nullptr;  // QFFL-KVM1 K3: aliased to a_[0].sel_send[h] in set_links()
+        } else {
+            a.sel_send[h] = b.take<uint8_t>(sel_slot);
+        }
         if (!single) {
             a.sel_recv[h] = b.take<uint8_t>(sel_slot);
         }
@@ -869,7 +887,7 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
         }
     }
     a.err = b.take<uint32_t>(64);
-    a.scratch = b.take<uint8_t>(single ? family_bytes_single(rc, rh, card) : family_bytes(rh));
+    a.scratch = b.take<uint8_t>(single ? family_bytes_single(rc, rh, card, single_resident) : family_bytes(rh));
     if (single) {
         a.emb_send = a.scratch;
         if (card == 0) {
@@ -884,12 +902,16 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
         a.hct = {};
         a.w16 = reinterpret_cast<uint16_t *>(cv);
     }
-    a.lws.part        = b.take<float>(lad_ws_floats * 4);
-    a.lws.part_floats = lad_ws_floats;
-    a.lws.count       = b.take<int32_t>(int64_t(lad_ws_counts) * 4);
-    a.lws.count_len   = lad_ws_counts;
-    if (b.off != prompt_arena_bytes(rc, rh, single, card) ||
-        b.off > prompt_arena_bytes(rc_max_, rh_max_, single, card)) {
+    if (single && card == 1 && single_resident) {
+        a.lws = {};
+    } else {
+        a.lws.part        = b.take<float>(lad_ws_floats * 4);
+        a.lws.part_floats = lad_ws_floats;
+        a.lws.count       = b.take<int32_t>(int64_t(lad_ws_counts) * 4);
+        a.lws.count_len   = lad_ws_counts;
+    }
+    if (b.off != prompt_arena_bytes(rc, rh, single, card, single_resident) ||
+        b.off > prompt_arena_bytes(rc_max_, rh_max_, single, card, single_resident)) {
         return fail(err, "prompt: the arena's carve disagrees with its size");
     }
     return true;
@@ -897,6 +919,13 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
 
 void prompt_path::set_links() {
     if (m_ != nullptr && m_->single) {
+        const bool single_res = !m_->expert_cache && !m_->kv_host;
+        if (single_res) {
+            a_[1].lws = a_[0].lws;
+            for (int32_t h = 0; h < 2; ++h) {
+                a_[1].sel_send[h] = a_[0].sel_send[h];
+            }
+        }
         a_[1].S = a_[0].S;
         a_[1].E = a_[0].E;
         a_[1].tok = a_[0].tok;
@@ -939,8 +968,9 @@ bool prompt_path::layout(int32_t rc, int32_t rh, std::string & err) {
     if (rc < 1 || rc > rc_max_ || rh < 1 || rh > rh_max_ || (held_ && !held_whole_)) {
         return fail(err, "prompt: a layout outside 1 .. 8,192 rows in halves of at most 4,096, or under a sized loan");
     }
+    const bool single_res = m_->single && !m_->expert_cache && !m_->kv_host;
     for (int32_t c = 0; c < 2; ++c) {
-        if (!carve(a_[size_t(c)], rc, rh, m_->single, c, err)) {
+        if (!carve(a_[size_t(c)], rc, rh, m_->single, c, single_res, err)) {
             return false;
         }
     }
@@ -958,8 +988,9 @@ void prompt_path::bind(pass_card * const p[2], draft_card * const d[2]) {
 }
 
 void prompt_path::arena_spans(std::vector<byte_span> & out) const {
+    const bool single_res = m_->single && !m_->expert_cache && !m_->kv_host;
     for (int32_t c = 0; c < 2; ++c) {
-        out.push_back({a_[size_t(c)].base, prompt_arena_bytes(rc_, rh_, m_->single, c)});
+        out.push_back({a_[size_t(c)].base, prompt_arena_bytes(rc_, rh_, m_->single, c, single_res)});
     }
 }
 
@@ -979,11 +1010,17 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
     // every route lookup (about a second a read)
     lad_on_ = dense_q8_of(m);
     a_.assign(2, card_arena());
+    if (std::strcmp(arena_class, "prefill arena (PB1)") == 0 && m.prompt_chunk_rows > 0 &&
+        rc_max > m.prompt_chunk_rows) {
+        rc_max = m.prompt_chunk_rows;
+        rh_max = m.prompt_chunk_rows / 2;
+    }
     if (rc_max < 1 || rc_max > RC || rh_max < 1 || rh_max > RH) {
         return fail(err, "prompt: an arena layout outside 8,192 rows in halves of 4,096");
     }
     rc_max_ = rc_max;
     rh_max_ = rh_max;
+    const bool single_res = m.single && !m.expert_cache && !m.kv_host;
     for (int32_t c = 0; c < 2; ++c) {
         p_[c]          = p[c];
         d_[c]          = d[c];
@@ -991,13 +1028,13 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         uint8_t * rep  = class_part0(m, "HC and PLE replicas (PB1)", c);
         const reserved_class * ac = m.state_class(arena_class);
         if (base == nullptr || rep == nullptr ||
-            ac->plan.parts[0].bytes[c] < prompt_arena_bytes(rc_max, rh_max, m.single, c)) {
+            ac->plan.parts[0].bytes[c] < prompt_arena_bytes(rc_max, rh_max, m.single, c, single_res)) {
             return fail(err, std::string("prompt: the arena (") + arena_class +
                                  ") or the replicas are not reserved at their size (PB1)");
         }
         card_arena & a = a_[size_t(c)];
         a.base = base;
-        if (!carve(a, rc_max, rh_max, m.single, c, err)) {
+        if (!carve(a, rc_max, rh_max, m.single, c, single_res, err)) {
             return false;
         }
         // the replicas' places (filled below): per layer and sublayer the peer's down, up and gamma, then PLE's, then the
@@ -1070,16 +1107,20 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         if (r.off > rpc->plan.parts[0].bytes[c]) {
             return fail(err, "prompt: the replicas' carve exceeds their reservation");
         }
-        void * th = nullptr;
-        if (!cuda_ok(cudaSetDevice(m.device[c]), "device", err) ||
-            !cuda_ok(cudaHostAlloc(&th, size_t(2) * RC * 4, cudaHostAllocPortable), "pinned tokens", err)) {
+        if (!cuda_ok(cudaSetDevice(m.device[c]), "device", err)) {
             return false;
         }
-        a.tok_host      = static_cast<int32_t *>(th);
+        if (!single_res || c == 0) {
+            void * th = nullptr;
+            if (!cuda_ok(cudaHostAlloc(&th, size_t(2) * RC * 4, cudaHostAllocPortable), "pinned tokens", err)) {
+                return false;
+            }
+            a.tok_host = static_cast<int32_t *>(th);
+        }
         // ME2b: a lent arena holds expert slots now (the pool's); its error words are cleared at each borrow (hold)
         const bool lent = p[0]->c.ex_service != nullptr && p[0]->c.ex_service->prompt_lent();
         cudaStream_t cs = nullptr;
-        if (!cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "copy stream", err) ||
+        if ((!single_res && !cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "copy stream", err)) ||
             (!lent && !cuda_ok(cudaMemset(a.err, 0, 64), "error words", err))) {
             return false;
         }
@@ -1089,17 +1130,19 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
     rh_ = rh_max;
     links_.assign(n_links, link());
     set_links();
-    for (int32_t c = 0; c < 2; ++c) {
-        if (!cuda_ok(cudaSetDevice(m.device[c]), "device", err)) {
-            return false;
-        }
-        for (link & l : links_) {
-            for (void ** e : { &l.prod[c], &l.copied[c], &l.freed[c] }) {
-                cudaEvent_t ev = nullptr;
-                if (!cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "event", err)) {
-                    return false;
+    if (!(m.single && !m.expert_cache && !m.kv_host)) {
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(m.device[c]), "device", err)) {
+                return false;
+            }
+            for (link & l : links_) {
+                for (void ** e : { &l.prod[c], &l.copied[c], &l.freed[c] }) {
+                    cudaEvent_t ev = nullptr;
+                    if (!cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "event", err)) {
+                        return false;
+                    }
+                    *e = ev;
                 }
-                *e = ev;
             }
         }
     }
@@ -1292,10 +1335,11 @@ bool prompt_path::test_poison(std::string & err) {
     if (!hold(true, err)) {
         return false;
     }
+    const bool single_res = m_->single && !m_->expert_cache && !m_->kv_host;
     for (int32_t c = 0; c < 2; ++c) {
         const card_arena & a = a_[size_t(c)];
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
-            !cuda_ok(cudaMemset(a.base, 0xff, size_t(prompt_arena_bytes(rc_max_, rh_max_, m_->single, c))), "poison",
+            !cuda_ok(cudaMemset(a.base, 0xff, size_t(prompt_arena_bytes(rc_max_, rh_max_, m_->single, c, single_res))), "poison",
                      err) ||
             !cuda_ok(cudaMemset(a.err, 0, 64), "poison", err) || !cuda_ok(cudaDeviceSynchronize(), "poison", err)) {
             return false;
@@ -1446,7 +1490,8 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
             return false;
         }
         // APF2: the split counters zero (the arena may have been lent since the last chunk)
-        if (!cuda_ok(cudaMemsetAsync(a.lws.count, 0, size_t(a.lws.count_len) * 4,
+        if ((!(m_->single && !m_->expert_cache && k == 1) && a.lws.count != nullptr) &&
+            !cuda_ok(cudaMemsetAsync(a.lws.count, 0, size_t(a.lws.count_len) * 4,
                                      static_cast<cudaStream_t>(p_[k]->c.stream)),
                      "ladder counters", err)) {
             return false;
@@ -1558,7 +1603,18 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
 
 bool prompt_path::chunk_layers(const prompt_chunk & c, int32_t lo, int32_t hi, std::string & err) {
     if (lo < 0 || hi > fn::n_layer || lo > hi) {
-        return fail(err, "prompt: layers " + std::to_string(lo) + " .. " + std::to_string(hi) + " outside 0 .. 48");
+        return fail(err, "prompt: layers " + std::to_string(lo) + " .. " + std::to_string(hi) + " outside 0 .. " +
+                             std::to_string(fn::n_layer));
+    }
+    if (route_.graph) {
+        for (int32_t l = lo; l < hi;) {
+            const int32_t l_end = std::min(hi, (l / fn::full_attn_interval + 1) * fn::full_attn_interval);
+            if (!period_graph(c, l, l_end, err)) {
+                return false;
+            }
+            l = l_end;
+        }
+        return true;
     }
     const int32_t np = prompt_pieces(c);
     // the layers, sublayer-major in pieces (MUP2; the halves when the chunk names none)
@@ -1584,6 +1640,26 @@ bool prompt_path::chunk_piece(const prompt_chunk & c, int32_t l, int32_t sub, in
     }
     note(&route_counts::eager_units);
     return unit_eager(c, l, sub, j, err);
+}
+
+uint64_t prompt_path::period_key(const prompt_chunk & c, int32_t l0, int32_t l1) const {
+    uint64_t   h   = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 1099511628211ull;
+    };
+    mix(0x706572696f64ull);  // distinct domain from unit_key
+    mix(uint64_t(l0));
+    mix(uint64_t(l1));
+    const int32_t np = prompt_pieces(c);
+    mix(uint64_t(np));
+    for (int32_t i = 0; i < np; ++i) {
+        const int32_t r = prompt_piece_rows(c, i);
+        mix(static_cast<uint64_t>(fn::model::lad_rung_index(r)) + 1);
+        mix(uint64_t(r <= 64 ? 1 : (r >= 256 ? 3 : 2)));
+    }
+    mix(uint64_t(force_.dense) | uint64_t(force_.hc) << 4 | uint64_t(force_.expert) << 8);
+    mix(uint64_t(c.planes[0] != nullptr ? 1 : 0));
+    return h;
 }
 
 // APF2: a unit graph's key: the unit (layer, sublayer, piece), its rows' rung, and for piece 0 (whose conversions
@@ -1657,9 +1733,10 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
         !cuda_ok(cudaStreamWaitEvent(st[0], ev(1, 1), 0), "pre-join", err)) {
         return false;
     }
-    const std::vector<link>             links0 = links_;
-    const std::array<int64_t, n_psites> sites0 = sites_;
-    const route_counts                  rc0    = rcount_;
+    const std::vector<link>             links0    = links_;
+    const std::array<int64_t, n_psites> sites0    = sites_;
+    const route_counts                  rc0       = rcount_;
+    const int32_t                       hist_cur0 = hist_cur_;
     // the fork (events 1 of card 0 and the joins' events 2, 3 are recorded only inside the graph), the unit, the join
     const auto                          body   = [&]() {
         return cuda_ok(cudaEventRecord(ev(0, 1), st[0]), "fork", err) &&
@@ -1674,10 +1751,11 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
                cuda_ok(cudaStreamWaitEvent(st[0], ev(0, 2), 0), "join", err);
     };
     const auto restore = [&]() {
-        links_ = links0;
-        sites_ = sites0;
+        links_    = links0;
+        sites_    = sites0;
         undo_totals(rcount_, rc0);
-        rcount_ = rc0;
+        rcount_   = rc0;
+        hist_cur_ = hist_cur0;
         err.clear();
     };
     const uint64_t                    key = unit_key(c, l, sub, j);
@@ -1745,7 +1823,7 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
         x             = ne->exec;
         ugraphs_[key] = ne;
     }
-    if (!cuda_ok(cudaGraphLaunch(x, st[0]), "graph launch", err)) {
+    if (!dev(0) || !cuda_ok(cudaGraphLaunch(x, st[0]), "graph launch", err)) {
         return false;
     }
     // after the replay: the other streams wait for it; the unit's link events recorded again on their card
@@ -1766,6 +1844,166 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
         }
     }
     note(&route_counts::graph_units);
+    return true;
+}
+
+// QFFL-PF1 (P1): a multi-unit period graph covering layers [l0, l1) (all sublayers and pieces).
+// Forks st[1], cp[0], cp[1] from st[0] once at entry and joins once at exit; inside the captured graph,
+// only the existing ping-pong link events (lp.prod[k], lp.copied[k], lp.freed[k] on links_[lk_p0 + h])
+// synchronize compute and copy streams, so h=0's P2P copy overlaps h=1's compute and h=1's copy overlaps
+// the next sublayer's h=0 across the entire period.
+bool prompt_path::period_graph(const prompt_chunk & c, int32_t l0, int32_t l1, std::string & err) {
+    cudaStream_t st[2] = { static_cast<cudaStream_t>(p_[0]->c.stream), static_cast<cudaStream_t>(p_[1]->c.stream) };
+    cudaStream_t cp[2] = { static_cast<cudaStream_t>(copy_[0]), static_cast<cudaStream_t>(copy_[1]) };
+    const auto   ev    = [&](int32_t card, int32_t i) {
+        return static_cast<cudaEvent_t>(gj_[card][i]);
+    };
+    const auto dev = [&](int32_t card) {
+        return cuda_ok(cudaSetDevice(m_->device[card]), "device", err);
+    };
+    for (int32_t card = 0; card < 2; ++card) {
+        for (int32_t i = 0; i < 4; ++i) {
+            if (gj_[card][i] == nullptr) {
+                cudaEvent_t e = nullptr;
+                if (!dev(card) || !cuda_ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "graph event", err)) {
+                    return false;
+                }
+                gj_[card][i] = e;
+            }
+        }
+    }
+    if (!dev(1) || !cuda_ok(cudaEventRecord(ev(1, 0), st[1]), "pre-join", err) ||
+        !cuda_ok(cudaEventRecord(ev(1, 1), cp[1]), "pre-join", err) || !dev(0) ||
+        !cuda_ok(cudaEventRecord(ev(0, 0), cp[0]), "pre-join", err) ||
+        !cuda_ok(cudaStreamWaitEvent(st[0], ev(0, 0), 0), "pre-join", err) ||
+        !cuda_ok(cudaStreamWaitEvent(st[0], ev(1, 0), 0), "pre-join", err) ||
+        !cuda_ok(cudaStreamWaitEvent(st[0], ev(1, 1), 0), "pre-join", err)) {
+        return false;
+    }
+    const int32_t                       np        = prompt_pieces(c);
+    const int32_t                       n_units   = (l1 - l0) * 2 * np;
+    const std::vector<link>             links0    = links_;
+    const std::array<int64_t, n_psites> sites0    = sites_;
+    const route_counts                  rc0       = rcount_;
+    const int32_t                       hist_cur0 = hist_cur_;
+    const auto                          run_all   = [&]() {
+        for (int32_t l = l0; l < l1; ++l) {
+            for (int32_t sub = 0; sub < 2; ++sub) {
+                for (int32_t j = 0; j < np; ++j) {
+                    if (!unit_eager(c, l, sub, j, err)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    const auto body = [&]() {
+        return cuda_ok(cudaEventRecord(ev(0, 1), st[0]), "fork", err) &&
+               cuda_ok(cudaStreamWaitEvent(cp[0], ev(0, 1), 0), "fork", err) && dev(1) &&
+               cuda_ok(cudaStreamWaitEvent(st[1], ev(0, 1), 0), "fork", err) &&
+               cuda_ok(cudaStreamWaitEvent(cp[1], ev(0, 1), 0), "fork", err) && run_all() &&
+               dev(1) && cuda_ok(cudaEventRecord(ev(1, 2), st[1]), "join", err) &&
+               cuda_ok(cudaEventRecord(ev(1, 3), cp[1]), "join", err) && dev(0) &&
+               cuda_ok(cudaEventRecord(ev(0, 2), cp[0]), "join", err) &&
+               cuda_ok(cudaStreamWaitEvent(st[0], ev(1, 2), 0), "join", err) &&
+               cuda_ok(cudaStreamWaitEvent(st[0], ev(1, 3), 0), "join", err) &&
+               cuda_ok(cudaStreamWaitEvent(st[0], ev(0, 2), 0), "join", err);
+    };
+    const auto restore = [&]() {
+        links_    = links0;
+        sites_    = sites0;
+        undo_totals(rcount_, rc0);
+        rcount_   = rc0;
+        hist_cur_ = hist_cur0;
+        err.clear();
+    };
+    const uint64_t                    key = period_key(c, l0, l1);
+    std::shared_ptr<unit_graph_entry> ge;
+    if (const auto it = ugraphs_.find(key); it != ugraphs_.end()) {
+        ge = it->second;
+    }
+    cudaGraphExec_t x = nullptr;
+    if (ge != nullptr && ge->updatable) {
+        cap_rec_[0].clear();
+        cap_rec_[1].clear();
+        graph_rec rec;
+        rec.begin_update(&ge->ops, ge->exec);
+        capturing_       = true;
+        const bool ok    = body();
+        capturing_       = false;
+        const bool match = rec.end();
+        if (ok && match) {
+            x = ge->exec;
+            note(&route_counts::graph_updated);
+        } else {
+            restore();
+            ugraphs_.erase(key);
+            ge = nullptr;
+        }
+    }
+    if (x == nullptr) {
+        cap_rec_[0].clear();
+        cap_rec_[1].clear();
+        if (!dev(0) || !cuda_ok(cudaStreamBeginCapture(st[0], cudaStreamCaptureModeRelaxed), "capture", err)) {
+            return false;
+        }
+        auto      ne = std::make_shared<unit_graph_entry>();
+        graph_rec rec;
+        rec.begin_capture(&ne->ops);
+        capturing_           = true;
+        const bool ok        = body();
+        capturing_           = false;
+        ne->updatable        = rec.end();
+        cudaGraph_t       g  = nullptr;
+        const cudaError_t ce = (cudaSetDevice(m_->device[0]), cudaStreamEndCapture(st[0], &g));
+        if (!ok || ce != cudaSuccess || g == nullptr) {
+            if (g != nullptr) {
+                cudaGraphDestroy(g);
+            }
+            (void) cudaGetLastError();
+            fprintf(stderr,
+                    "prompt: layers %d..%d: period graph capture failed (%s%s%s); running eagerly\n", l0, l1 - 1,
+                    cudaGetErrorString(ce), ok ? "" : "; ", ok ? "" : err.c_str());
+            restore();
+            for (int32_t u = 0; u < n_units; ++u) {
+                note(&route_counts::eager_units);
+            }
+            return run_all();
+        }
+        ne->graph    = g;
+        size_t nodes = 0;
+        if (!cuda_ok(cudaGraphGetNodes(g, nullptr, &nodes), "graph nodes", err) ||
+            !cuda_ok(cudaGraphInstantiate(&ne->exec, g, 0), "graph instantiate", err)) {
+            return false;
+        }
+        graph_nodes_ += static_cast<int64_t>(nodes);
+        note(&route_counts::graph_captures);
+        x             = ne->exec;
+        ugraphs_[key] = ne;
+    }
+    if (!dev(0) || !cuda_ok(cudaGraphLaunch(x, st[0]), "graph launch", err)) {
+        return false;
+    }
+    if (!cuda_ok(cudaEventRecord(ev(0, 3), st[0]), "done", err) ||
+        !cuda_ok(cudaStreamWaitEvent(cp[0], ev(0, 3), 0), "done", err) || !dev(1) ||
+        !cuda_ok(cudaStreamWaitEvent(st[1], ev(0, 3), 0), "done", err) ||
+        !cuda_ok(cudaStreamWaitEvent(cp[1], ev(0, 3), 0), "done", err)) {
+        return false;
+    }
+    for (int32_t card = 0; card < 2; ++card) {
+        if (!dev(card)) {
+            return false;
+        }
+        for (void * e : cap_rec_[card]) {
+            if (!cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(e), st[card]), "link event", err)) {
+                return false;
+            }
+        }
+    }
+    for (int32_t u = 0; u < n_units; ++u) {
+        note(&route_counts::graph_units);
+    }
     return true;
 }
 
@@ -2079,7 +2317,38 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 pa.cur      = p.c.cur;
                 pa.v_out    = prompt_piece_v_out(h);
                 pa.card     = k;
-                if (!fn::dense::pd_bf16(kb, s) || !fn::dense::pd_bf16(vb, s) || !fn::ple::ple_prompt_stats(pa, s) ||
+                bool kv_ok = false;
+                if (p.ple_w.kv == fn::ple::kv_fmt::f32) {
+                    kv_ok = fn::dense::pd_bf16(kb, s) && fn::dense::pd_bf16(vb, s);
+                } else {
+                    // QFFL-PF1 (P2): Layer-1 BF16 / Q8_0 PLE key (2048->8192) & value (2048->2048) via 8-warp Volta TC.
+                    // Alias e16 [n][D] FP16 + e_s [n] F32 inside unused `x` [n][4*D] F32 before ple_prompt_x writes it.
+                    const bool q8   = p.ple_w.kv == fn::ple::kv_fmt::q8_0;
+                    uint16_t * e16  = reinterpret_cast<uint16_t *>(x);
+                    float *    e_s  = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(x) + al(int64_t(n) * D * 2));
+                    float *    ks   = reinterpret_cast<float *>(a.w16 + ple_key_s_at);
+                    float *    vs   = reinterpret_cast<float *>(a.w16 + ple_val_s_at);
+                    fn::dense::pt_args kt;
+                    kt.w         = a.w16;
+                    kt.n         = 4 * D;
+                    kt.k         = D;
+                    kt.rows      = n;
+                    kt.x         = act1(e16, D);
+                    kt.seg[0]    = { key, int64_t(4) * D, 4 * D };
+                    kt.n_seg     = 1;
+                    kt.row_scale = e_s;
+                    kt.col_scale = ks;
+                    fn::dense::pt_args vt = kt;
+                    vt.n         = D;
+                    vt.seg[0]    = { value, D, D };
+                    vt.col_scale = vs;
+                    kv_ok = fn::dense::pd_convert_f32_rows(c.e[k] + int64_t(r0) * D, D, n, D, e16, e_s, s) &&
+                            fn::dense::pd_convert_ple(a.ple_key[0], a.ple_key[1], D, F, 4 * D, D, q8, a.w16, ks, s) &&
+                            fn::dense::pd_tc(kt, s) &&
+                            fn::dense::pd_convert_ple(a.ple_value[0], a.ple_value[1], D, F, D, D, q8, a.w16, vs, s) &&
+                            fn::dense::pd_tc(vt, s);
+                }
+                if (!kv_ok || !fn::ple::ple_prompt_stats(pa, s) ||
                     !fn::ple::ple_prompt_x(pa, s) || !fn::ple::ple_prompt_update(pa, s) ||
                     !fn::ple::ple_prompt_hist(pa, s)) {
                     return fail(err, "prompt: PLE");
@@ -2176,9 +2445,10 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 pa.grids = p.c.dense_grids;
                 return !conv || fn::dense::pd_convert(pa, a.w16 + at, s);
             };
-            // whether the sublayer's piece 0 converts key's weights (some piece of the chunk takes the retained route)
+            // whether piece h converts key's weights (at h == 0, or on layer 1 sub 0 where PLE TC reuses a.w16)
+            const bool ple_reused_w16 = l == 1 && sub == 0 && p.ple_w.kv != fn::ple::kv_fmt::f32;
             const auto dconv = [&](const fn::model::lad_key & key, int32_t mul = 1) {
-                return h == 0 && lad_retained_any(key, c, force_.dense, mul);
+                return (h == 0 || ple_reused_w16) && lad_retained_any(key, c, force_.dense, mul);
             };
             // a ladder product: pl_tc on the route's tile and split count, noted
             const auto ltc = [&](const fn::dense::pq_args & q, const fn::model::lad_cfg & cfg) {
@@ -2400,10 +2670,12 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 float *   qfull = b.take<float>(int64_t(n) * QF * 4);
                 float *   kk    = b.take<float>(int64_t(n) * 256 * 4);
                 float *   vv    = b.take<float>(int64_t(n) * 256 * 4);
-                float *   iq    = b.take<float>(int64_t(n) * 512 * 4);
-                float *   ik    = b.take<float>(int64_t(n) * 128 * 4);
-                uint8_t * wsb   = b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
                 (void) b.take<uint16_t>(int64_t(n) * GV * 2);  // the attention's output (phase 2)
+                const bool qsa_share0 = m_->single && !m_->expert_cache && !m_->kv_host && k == 1;
+                bump       bi{ qsa_share0 ? a_[0].scratch : sc, b.off };
+                float *    iq  = bi.take<float>(int64_t(n) * 512 * 4);
+                float *    ik  = bi.take<float>(int64_t(n) * 128 * 4);
+                uint8_t *  wsb = bi.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
                 if (w.wq.n_out != QF || w.wk.n_out != 256 || w.wv.n_out != 256 || w.wo.n_out != D || w.wo.k != GV) {
                     return fail(err, "prompt: QSA weight shapes");
                 }
@@ -2435,33 +2707,46 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                         keys = kt->stage_keys_ptr(k);
                     }
                     fn::qsa::update_args ua;
-                    ua.keys      = keys;
-                    ua.k_norm    = w.idx_k_norm;
-                    ua.summaries = st.idx_summaries;
-                    ua.first     = b0;
-                    ua.count     = b1 - b0;
-                    ua.rope      = fn::qsa::model_rope();
-                    ua.rope_off  = c.rope_off;  // MUP1 piece 5
+                    ua.keys          = keys;
+                    ua.k_norm        = w.idx_k_norm;
+                    ua.summaries     = st.idx_summaries;
+                    ua.first         = b0;
+                    ua.count         = b1 - b0;
+                    ua.rope          = fn::qsa::model_rope();
+                    ua.rope_off      = c.rope_off;  // MUP1 piece 5
                     // VIS1: each block at its first row's planes, each query at its row's
-                    ua.planes = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
+                    ua.planes        = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
+                    ua.f16_summaries = st.idx_f16;
+                    const bool ring_mode = kt == nullptr && st.idx_ring_mask != 0u;
+                    if (ring_mode) {
+                        ua.ring_mask = st.idx_ring_mask;
+                        ua.ik        = ik;
+                        ua.new_first = static_cast<int32_t>(pos0);
+                        ua.n_new     = n;
+                    }
                     fn::qsa::qsp_index_args ia;
-                    ia.summaries = st.idx_summaries;
-                    ia.iq        = iq;
-                    ia.q_norm    = w.idx_q_norm;
-                    ia.rope      = fn::qsa::model_rope();
-                    ia.rows      = n;
-                    ia.pos0      = static_cast<int32_t>(pos0);
-                    ia.rope_off  = c.rope_off;
-                    ia.planes    = c.planes[k] != nullptr ? c.planes[k] + 4 * (pos0 - c.start) : nullptr;
-                    ia.max_cells = st.n_cells;
-                    ia.ws        = fn::qsa::prompt_carve(wsb, st.n_cells);
-                    ia.ws.error  = a.err + 1;
-                    ia.body      = reinterpret_cast<uint32_t *>(a.sel_send[sh] + fn::xchg::pmsg_payload_at);
-                    ia.offsets   = reinterpret_cast<int32_t *>(ia.body + fn::qsa::prompt_body_words);
-                    if (!fn::qsa::qsp_keys(n, static_cast<int32_t>(pos0), ik, keys, st.n_cells, s) ||
-                        (ua.count > 0 && !fn::qsa::summary_update(ua, s)) ||
-                        (kt != nullptr && !kt->write_back_keys(k, st.kv_attn, pos0, n, s, err)) ||
-                        !fn::qsa::qsp_select(ia, s) ||
+                    ia.summaries     = st.idx_summaries;
+                    ia.iq            = iq;
+                    ia.q_norm        = w.idx_q_norm;
+                    ia.rope          = fn::qsa::model_rope();
+                    ia.rows          = n;
+                    ia.pos0          = static_cast<int32_t>(pos0);
+                    ia.rope_off      = c.rope_off;
+                    ia.planes        = c.planes[k] != nullptr ? c.planes[k] + 4 * (pos0 - c.start) : nullptr;
+                    ia.max_cells     = st.n_cells;
+                    ia.ws            = fn::qsa::prompt_carve(wsb, st.n_cells);
+                    ia.ws.error      = a.err + 1;
+                    ia.body          = reinterpret_cast<uint32_t *>(a.sel_send[sh] + fn::xchg::pmsg_payload_at);
+                    ia.offsets       = reinterpret_cast<int32_t *>(ia.body + fn::qsa::prompt_body_words);
+                    ia.f16_summaries = st.idx_f16;
+                    // QFFL-KVM1 K1: in ring mode, run summary_update strictly BEFORE qsp_tail_keys (zero WAR hazard)
+                    const bool idx_ok =
+                        ring_mode ? ((ua.count == 0 || fn::qsa::summary_update(ua, s)) &&
+                                     fn::qsa::qsp_tail_keys(n, static_cast<int32_t>(pos0), ik, keys, st.idx_ring_mask, s))
+                                  : (fn::qsa::qsp_keys(n, static_cast<int32_t>(pos0), ik, keys, st.n_cells, s) &&
+                                     (ua.count == 0 || fn::qsa::summary_update(ua, s)) &&
+                                     (kt == nullptr || kt->write_back_keys(k, st.kv_attn, pos0, n, s, err)));
+                    if (!idx_ok || !fn::qsa::qsp_select(ia, s) ||
                         !fn::xchg::pstamp(a.sel_send[sh], gen_sel, n, fn::xchg::pkind::sel, s) ||
                         (!m_->single && !ev_record(ls.prod[k], k, s, err, "sel produced"))) {
                         return err.empty() ? fail(err, "prompt: QSA index") : false;
@@ -2488,11 +2773,13 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 fn::experts::ep_lists lists;  // APF2: the grouped task lists (gate/up's tile, down's)
                 int32_t * const       ltasks[2] = { b0.take<int32_t>(int64_t(fn::experts::ep_max_ltasks) * 16),
                                                     b0.take<int32_t>(int64_t(fn::experts::ep_max_ltasks) * 16) };
-                bump b{sc, !m_->single || k == 0 ? b0.off : 0};
+                const bool ffn_share0 = m_->single && !m_->expert_cache && !m_->kv_host && k == 1;
+                bump b{ffn_share0 ? a_[0].scratch : sc, ffn_share0 || !m_->single || k == 0 ? b0.off : 0};
                 uint16_t * glu = b.take<uint16_t>(int64_t(n) * NU * FFS * 2);
                 uint16_t * part16 = b.take<uint16_t>(int64_t(n) * NU * D * 2); // PB3: the partials FP16
                 float * shared = b.take<float>(int64_t(n) * D * 4);
-                bump bs{m_->single ? a_[0].scratch : sc, m_->single && k == 1 ? b0.off + b.off : b.off};
+                bump bs{m_->single ? a_[0].scratch : sc,
+                        ffn_share0 || !m_->single || k == 0 ? b.off : b0.off + b.off};
                 float * sh_g = bs.take<float>(int64_t(n) * FFS * 4);
                 float * sh_u = bs.take<float>(int64_t(n) * FFS * 4);
                 uint16_t * sh_glu = bs.take<uint16_t>(int64_t(n) * FFS * 2);
@@ -2669,14 +2956,11 @@ bool prompt_path::layer_half(const prompt_chunk & c,
             const layer_weights & w  = p.w[l];
             const layer_state &   st = p.s[l];
             if (sub == 0 && !gdn) {
-                bump    b{ a.scratch };
-                float * qfull = b.take<float>(int64_t(n) * QF * 4);
-                float * kk    = b.take<float>(int64_t(n) * 256 * 4);
-                float * vv    = b.take<float>(int64_t(n) * 256 * 4);
-                (void) b.take<float>(int64_t(n) * 512 * 4);
-                (void) b.take<float>(int64_t(n) * 128 * 4);
-                (void) b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
-                uint16_t *      att16 = b.take<uint16_t>(int64_t(n) * GV * 2);
+                bump       b{ a.scratch };
+                float *    qfull = b.take<float>(int64_t(n) * QF * 4);
+                float *    kk    = b.take<float>(int64_t(n) * 256 * 4);
+                float *    vv    = b.take<float>(int64_t(n) * 256 * 4);
+                uint16_t * att16 = b.take<uint16_t>(int64_t(n) * GV * 2);
                 const bool      owner = k == w.index_owner;
                 const uint8_t * sel   = owner ? a.sel_send[sh] : a.sel_recv[sh];
                 // ME1 (the host-backed KV, kv_tier.h): the layer's history below the chunk staged into the card's
@@ -2705,6 +2989,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 ka.v_cache = vc;
                 ka.k_scale = st.k_scale; // KV8: set in q8 (never with the host-backed tier)
                 ka.v_scale = st.v_scale;
+                ka.scale_stride = st.scale_stride;
                 if (!fn::qsa::qsp_kv(ka, s)) {
                     return fail(err, "prompt: QSA K/V");
                 }
@@ -2730,6 +3015,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 aa.v_cache   = vc;
                 aa.k_scale = st.k_scale;
                 aa.v_scale = st.v_scale;
+                aa.scale_stride = st.scale_stride;
                 aa.rows      = n;
                 aa.pos0      = static_cast<int32_t>(pos0);
                 aa.rope_off  = ka.rope_off;
@@ -2955,16 +3241,22 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
         const auto dcv = [&](const fn::model::lad_key & key, int32_t mul) {
             return h == 0 && lad_retained_any(key, c, force_.dense, mul);
         };
-        uint16_t *       e16     = b.take<uint16_t>(int64_t(n) * D * 2);
-        uint16_t *       h16     = b.take<uint16_t>(int64_t(n) * 4 * D * 2);
+        const bool       drf_share0 = m_->single && !m_->expert_cache && !m_->kv_host && k == 1;
+        bump             b0{ drf_share0 ? a_[0].scratch : a.scratch };
+        uint16_t *       e16     = b0.take<uint16_t>(int64_t(n) * D * 2);
+        uint16_t *       h16     = b0.take<uint16_t>(int64_t(n) * 4 * D * 2);
+        if (!drf_share0) {
+            b.off = b0.off;
+        }
         float *          eh      = b.take<float>(int64_t(n) * 4 * F * 4);
         float *          low     = b.take<float>(int64_t(n) * HL * 4);
         float *          rinv    = b.take<float>(int64_t(n) * 4 * 4);
         float *          inj     = b.take<float>(int64_t(n) * 4 * 4);
-        uint16_t *       mixed16 = b.take<uint16_t>(int64_t(n) * D * 2);
-        float *          kk      = b.take<float>(int64_t(n) * 256 * 4);
-        float *          vv      = b.take<float>(int64_t(n) * 256 * 4);
-        float *          ik      = b.take<float>(int64_t(n) * 128 * 4); // SP2 (sparse): the index key
+        bump             b4{ a.scratch, drf_share0 ? 0 : b.off };
+        uint16_t *       mixed16 = b4.take<uint16_t>(int64_t(n) * D * 2);
+        float *          kk      = b4.take<float>(int64_t(n) * 256 * 4);
+        float *          vv      = b4.take<float>(int64_t(n) * 256 * 4);
+        float *          ik      = b4.take<float>(int64_t(n) * 128 * 4); // SP2 (sparse): the index key
         fn::hc::hcp_args ha;
         ha.w.form      = fn::hc::hcp_form::split;
         ha.w.q8_down   = d.w.hc_attn.q8_down;
@@ -3035,7 +3327,7 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
                                                      "test hidden rows", err))) {
                 return err.empty() ? fail(err, "prompt: test hidden rows beyond the given rows") : false;
             }
-            if (!cv || !fn::draft::dcp_norm(na, s) || !dtc(pt, &d.w.eh) || !fn::hc::hcp_down(ha, s) ||
+            if (!cv || (!drf_share0 && !fn::draft::dcp_norm(na, s)) || !dtc(pt, &d.w.eh) || !fn::hc::hcp_down(ha, s) ||
                 !fn::xchg::pstamp(a.mom_send, gmom, n, fn::xchg::pkind::mom, s) ||
                 (!m_->single &&
                  !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(lm.prod[k]), s), "mom produced", err))) {
@@ -3099,9 +3391,12 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
             kp.kv_k        = kk;
             kp.kv_v        = vv;
             kp.k_norm      = d.w.k_norm;
-            kp.k_cache = d.k_cache;
-            kp.v_cache = d.v_cache;
-            kp.theta_scale = fn::qsa::attn::rope_theta_scale();
+            kp.k_cache      = d.k_cache;
+            kp.v_cache      = d.v_cache;
+            kp.k_scale      = d.k_scale;
+            kp.v_scale      = d.v_scale;
+            kp.scale_stride = d.scale_stride;
+            kp.theta_scale  = fn::qsa::attn::rope_theta_scale();
             kp.rope_off    = c.rope_off;  // MUP1 piece 5
             kp.planes      = c.planes[k] != nullptr ? c.planes[k] + 4 * (pos0 - c.start) : nullptr;
             if ((!m_->single &&
@@ -3121,7 +3416,7 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
                           "test mixed rows", err))) {
                 return err.empty() ? fail(err, "prompt: test mixed rows beyond the given rows") : false;
             }
-            if (d.sparse) {
+            if (d.sparse && !d.idx_skip_update) {
                 // SP2 (sparse draft attention): the chunk's index keys (the BF16 product on tensor cores, as the
                 // target's prompt index) into the draft index, and the blocks the chunk completes pooled
                 fn::dense::pt_args pt;
@@ -3145,17 +3440,29 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
                     keys = kt->stage_keys_ptr(k);
                 }
                 fn::qsa::update_args ua;
-                ua.keys      = keys;
-                ua.k_norm    = d.iw.k_norm;
-                ua.summaries = d.idx_summ;
-                ua.first     = b0;
-                ua.count     = b1 - b0;
-                ua.rope      = fn::qsa::model_rope();
-                ua.rope_off  = c.rope_off;  // MUP1 piece 5
-                ua.planes    = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
-                if (!dtc(pt, nullptr) || !fn::qsa::qsp_keys(n, static_cast<int32_t>(pos0), ik, keys, d.max_cells, s) ||
-                    (ua.count > 0 && !fn::qsa::summary_update(ua, s)) ||
-                    (kt != nullptr && !kt->write_back_keys(k, kv_tier::draft_attn, pos0, n, s, err))) {
+                ua.keys          = keys;
+                ua.k_norm        = d.iw.k_norm;
+                ua.summaries     = d.idx_summ;
+                ua.first         = b0;
+                ua.count         = b1 - b0;
+                ua.rope          = fn::qsa::model_rope();
+                ua.rope_off      = c.rope_off;  // MUP1 piece 5
+                ua.planes        = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
+                ua.f16_summaries = d.idx_f16;
+                const bool ring_mode = kt == nullptr && d.idx_ring_mask != 0u;
+                if (ring_mode) {
+                    ua.ring_mask = d.idx_ring_mask;
+                    ua.ik        = ik;
+                    ua.new_first = static_cast<int32_t>(pos0);
+                    ua.n_new     = n;
+                }
+                const bool idx_ok =
+                    ring_mode ? ((ua.count == 0 || fn::qsa::summary_update(ua, s)) &&
+                                 fn::qsa::qsp_tail_keys(n, static_cast<int32_t>(pos0), ik, keys, d.idx_ring_mask, s))
+                              : (fn::qsa::qsp_keys(n, static_cast<int32_t>(pos0), ik, keys, d.max_cells, s) &&
+                                 (ua.count == 0 || fn::qsa::summary_update(ua, s)) &&
+                                 (kt == nullptr || kt->write_back_keys(k, kv_tier::draft_attn, pos0, n, s, err)));
+                if (!dtc(pt, nullptr) || !idx_ok) {
                     return err.empty() ? fail(err, "prompt: draft index") : false;
                 }
             }

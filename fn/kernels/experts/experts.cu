@@ -541,11 +541,12 @@ struct down_lane_karg {
     uint32_t * peer;
 };
 
-struct down_lanes_kargs {
-    down_lane_karg s[max_lanes];
+template <int N> struct down_lanes_kargs_n {
+    down_lane_karg s[N];
     int32_t peer_half;  // the half the peer rows hold
     uint32_t * x16_err; // FMS2 item 7: non-null, the peer rows take FP16 halves (x16_bits) and this the range flag
 };
+using down_lanes_kargs = down_lanes_kargs_n<max_lanes>;
 
 // FMU2 (build item 1, experts.h down_lanes): a joint round's lanes in one launch, the resident walk at B = 5 (TTTS3
 // item 4: the routed format's codec's walk and threads, as down_kernel's: fixed at 544, or strided at 512 for Q8_0). Block i runs lane k = i / NB on its arguments p.s[k] (read in place: __grid_constant__) and, in it, the lone
@@ -555,7 +556,7 @@ struct down_lanes_kargs {
 // ends each vb before the next one's items write the partials.
 template <fmt F, fmt FS, int B, int DEPTH, int NB>
 __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
-    const __grid_constant__ down_lanes_kargs p) {
+    const __grid_constant__ down_lanes_kargs_n<4> p) {
     constexpr int32_t NT = dn_codec<F>::threads;
     constexpr int32_t L = n_sm / NB;
     static_assert(L * NB == n_sm && L >= 2 && L <= max_lanes, "the lanes share the 72 blocks evenly");
@@ -726,17 +727,38 @@ template <fmt F, int U, int LR> struct dn_group_smem {
     int32_t lane_n_slots[U];
 };
 
+// QFFL11: P = 1 per-warp-expert shared memory for U = 5..8 (1 warp owns all 4 j5 chunks of each unique expert in
+// order 0..3 -> 4x smaller part[], 43.0 KiB at 8u LR=4 Q8_0, 65.0 KiB at 8u LR=5 Q5_K, bitwise identical sum order).
+template <fmt F, int U, int LR> struct dn_group_smem_p1 {
+    static constexpr int32_t SL        = (n_used + 1) * LR;
+    static constexpr int32_t GS        = U * SL;
+    static constexpr bool    need_asum = (F == fmt::q5_k);
+    float   da[GS][n_group];
+    int32_t asum[need_asum ? GS : 1][n_group];
+    float   part[GS][max_rows_block];
+    float   wts[U * LR * n_used];
+    float   sg[U * LR];
+    uint8_t row_slot[U * LR][n_used];
+    int32_t lane_n_slots[U];
+};
+
+template <fmt F, int U, int LR>
+using dn_group_smem_t = std::conditional_t<(U >= 5), dn_group_smem_p1<F, U, LR>, dn_group_smem<F, U, LR>>;
+
 template <fmt F, fmt FS, int U, int LR, int DEPTH>
 __global__ void __launch_bounds__(512, 1)
-    down_group_kernel(const __grid_constant__ down_lanes_kargs p, const uint8_t * group_meta_ptr) {
+    down_group_kernel(const __grid_constant__ down_lanes_kargs_n<(U <= 4 ? 4 : max_lanes)> p,
+                      const uint8_t * group_meta_ptr) {
     static_assert(F == fmt::q5_k || F == fmt::q6_k || F == fmt::q8_0, "QFFL2/QFFL6 grouped down supports Q5_K, Q6_K and Q8_0");
     static_assert(FS == fmt::q8_0, "QFFL2 grouped down supports Q8_0 shared expert");
     static_assert(DEPTH == 2 && n_item_k == 4, "2-deep ping-pong ring over 4 j5 chunks");
+    constexpr bool    P1 = (U >= 5);
     constexpr int32_t NT = 512;
     constexpr int32_t SL = (n_used + 1) * LR;
     constexpr int32_t GS = U * SL;
     constexpr int32_t hw = fn::xchg::words_half;
-    static_assert(sizeof(dn_group_smem<F, U, LR>) <= 96 * 1024, "grouped down fits 96 KB smem");
+    using smem_t         = dn_group_smem_t<F, U, LR>;
+    static_assert(sizeof(smem_t) <= 96 * 1024, "grouped down fits 96 KB smem");
 
     const group_meta * const gm = reinterpret_cast<const group_meta *>(group_meta_ptr);
     const int32_t            blk = static_cast<int32_t>(blockIdx.x);
@@ -770,7 +792,7 @@ __global__ void __launch_bounds__(512, 1)
     }
 
     extern __shared__ uint4 smem_u4[];
-    dn_group_smem<F, U, LR> & s = *reinterpret_cast<dn_group_smem<F, U, LR> *>(smem_u4);
+    smem_t & s = *reinterpret_cast<smem_t *>(smem_u4);
 
     const int32_t  w        = tid >> 5;
     const int32_t  lane     = tid & 31;
@@ -779,12 +801,28 @@ __global__ void __launch_bounds__(512, 1)
     const int32_t  n_e      = __ldg(&gm->n_e);
 
     const int32_t n_items = n_item_k * n_e;
-    const auto item_at = [&](int32_t k) -> int32_t {
-        return 16 * k + ((k & 1) != 0 ? (15 - w) : w);
+    const auto item_ge_j5 = [&](int32_t k, int32_t & ge, int32_t & j5) {
+        if constexpr (P1) {
+            const int32_t ek = k >> 2;
+            j5               = k & 3;
+            ge               = 16 * ek + ((ek & 1) != 0 ? (15 - w) : w);
+        } else {
+            const int32_t idx = 16 * k + ((k & 1) != 0 ? (15 - w) : w);
+            ge                = idx >> 2;
+            j5                = idx & 3;
+        }
     };
     int32_t n_my = 0;
-    while (item_at(n_my) < n_items) {
-        ++n_my;
+    if constexpr (P1) {
+        int32_t n_my_e = 0;
+        while ((16 * n_my_e + ((n_my_e & 1) != 0 ? (15 - w) : w)) < n_e) {
+            ++n_my_e;
+        }
+        n_my = n_item_k * n_my_e;
+    } else {
+        while ((16 * n_my + ((n_my & 1) != 0 ? (15 - w) : w)) < n_items) {
+            ++n_my;
+        }
     }
 
     const uint8_t * const w_base = p.s[0].a.w;
@@ -792,10 +830,9 @@ __global__ void __launch_bounds__(512, 1)
         return dn_codec<F>::load(ew + dn_code_off<F>(j5, n0 + lane), ew + dn_d_off<F>(j5, n0 + lane), z);
     };
     const auto load_item = [&](int32_t k, uint32_t z) -> dn_slot<F> {
-        const int32_t         idx = item_at(min(k, n_my - 1));
-        const int32_t         ge  = idx >> 2;
-        const int32_t         j5  = idx & 3;
-        const uint8_t * const ew  = w_base + int64_t(__ldg(&gm->dn_e[ge])) * dn_codec<F>::expert_bytes;
+        int32_t ge = 0, j5 = 0;
+        item_ge_j5(min(k, n_my - 1), ge, j5);
+        const uint8_t * const ew = w_base + int64_t(__ldg(&gm->dn_e[ge])) * dn_codec<F>::expert_bytes;
         return load_dn(ew, j5, z);
     };
 
@@ -848,21 +885,24 @@ __global__ void __launch_bounds__(512, 1)
     }
     __syncthreads();
 
-    // Routed experts: 4 * n_e fine-grained (ge, j5) items across 16 warps with continuous DEPTH = 2 ring prefetch.
+    // Routed experts: fine-grained (ge, j5) items across 16 warps with continuous DEPTH = 2 ring prefetch.
     const auto run_item = [&](int32_t k, int32_t slot_id) {
         const dn_slot<F> v = rg[slot_id];
         const uint32_t   z = order_after(v.c[0].x, mz);
         rg[slot_id]        = load_item(k + 2, z);
-        const int32_t  idx = item_at(k);
-        const int32_t  ge  = idx >> 2;
-        const int32_t  j5  = idx & 3;
-        const uint32_t mask = __ldg(&gm->dn_mask[ge]);
-        uint8_t        sb[U];
+        int32_t ge = 0, j5 = 0;
+        item_ge_j5(k, ge, j5);
+        const group_mask_t<U> mask = load_group_mask<U>(&gm->dn_mask[ge]);
+        if constexpr (P1) {
+            dn_codec<F>::template item_group<U, LR, true>(s, p, v, j5, lane, mask, gm->dn_lane_sb[ge], SL);
+        } else {
+            uint8_t sb[U];
 #pragma unroll
-        for (int32_t ln = 0; ln < U; ++ln) {
-            sb[ln] = __ldg(&gm->dn_lane_sb[ge][ln]);
+            for (int32_t ln = 0; ln < U; ++ln) {
+                sb[ln] = __ldg(&gm->dn_lane_sb[ge][ln]);
+            }
+            dn_codec<F>::template item_group<U, LR, false>(s, p, v, j5, lane, mask, sb, SL);
         }
-        dn_codec<F>::template item_group<U, LR>(s, p, v, j5, lane, mask, sb, SL);
     };
     if (active_n) {
 #pragma unroll 1
@@ -874,18 +914,34 @@ __global__ void __launch_bounds__(512, 1)
         }
     }
 
-    // Shared expert (Q8_0): 4 * U distinct warps (8, 12, or 16) run (ln, j5) items in parallel via __ldg (L1-cached).
-    const int32_t w_base_sh = ((n_items >> 4) & 1) != 0 ? 0 : (n_items & 15);
-    const int32_t my_sh     = (w - w_base_sh + 16) & 15;
-    if (my_sh < n_item_k * U && active_n) {
-        const uint8_t * const sh_w   = p.s[0].a.sh_w;
-        const int32_t         sh_ln  = my_sh >> 2;
-        const int32_t         j5     = my_sh & 3;
-        const int32_t         lslot0 = s.lane_n_slots[sh_ln];
-        const int32_t         gslot0 = sh_ln * SL + lslot0;
-        const dn_slot<FS>     v =
-            dn_codec<FS>::load_ldg(sh_w + dn_code_off<FS>(j5, n0 + lane), sh_w + dn_d_off<FS>(j5, n0 + lane), 0u);
-        dn_codec<FS>::template item_group_sh<LR>(s, v, j5, lane, gslot0, p.s[sh_ln].a.glu.codes, lslot0);
+    // Shared expert (Q8_0): P = 4 uses 4 * U warps (U <= 4); P = 1 uses U warps (U = 5..8), each streaming j5 = 0..3.
+    if constexpr (P1) {
+        const int32_t w_base_sh = ((n_e >> 4) & 1) != 0 ? 0 : (n_e & 15);
+        const int32_t sh_ln     = (w - w_base_sh + 16) & 15;
+        if (sh_ln < U && active_n) {
+            const uint8_t * const sh_w   = p.s[0].a.sh_w;
+            const int32_t         lslot0 = s.lane_n_slots[sh_ln];
+            const int32_t         gslot0 = sh_ln * SL + lslot0;
+#pragma unroll
+            for (int32_t j5 = 0; j5 < n_item_k; ++j5) {
+                const dn_slot<FS> v =
+                    dn_codec<FS>::load_ldg(sh_w + dn_code_off<FS>(j5, n0 + lane), sh_w + dn_d_off<FS>(j5, n0 + lane), 0u);
+                dn_codec<FS>::template item_group_sh<LR, true>(s, v, j5, lane, gslot0, p.s[sh_ln].a.glu.codes, lslot0);
+            }
+        }
+    } else {
+        const int32_t w_base_sh = ((n_items >> 4) & 1) != 0 ? 0 : (n_items & 15);
+        const int32_t my_sh     = (w - w_base_sh + 16) & 15;
+        if (my_sh < n_item_k * U && active_n) {
+            const uint8_t * const sh_w   = p.s[0].a.sh_w;
+            const int32_t         sh_ln  = my_sh >> 2;
+            const int32_t         j5     = my_sh & 3;
+            const int32_t         lslot0 = s.lane_n_slots[sh_ln];
+            const int32_t         gslot0 = sh_ln * SL + lslot0;
+            const dn_slot<FS>     v =
+                dn_codec<FS>::load_ldg(sh_w + dn_code_off<FS>(j5, n0 + lane), sh_w + dn_d_off<FS>(j5, n0 + lane), 0u);
+            dn_codec<FS>::template item_group_sh<LR, false>(s, v, j5, lane, gslot0, p.s[sh_ln].a.glu.codes, lslot0);
+        }
     }
     __syncthreads();
 
@@ -901,18 +957,28 @@ __global__ void __launch_bounds__(512, 1)
 #pragma unroll
         for (int32_t k = 0; k < n_used; ++k) {
             const int32_t sl = lb + static_cast<int32_t>(s.row_slot[row][k]);
-            float         ds = s.part[sl][0][n];
+            float         ds;
+            if constexpr (P1) {
+                ds = s.part[sl][n];
+            } else {
+                ds = s.part[sl][0][n];
 #pragma unroll
-            for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
-                ds += s.part[sl][j5][n];
+                for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
+                    ds += s.part[sl][j5][n];
+                }
             }
             acc = fmaf(s.wts[row * n_used + k], ds, acc);
         }
-        const int32_t ss  = lb + s.lane_n_slots[ln] + b;
-        float         dsh = s.part[ss][0][n];
+        const int32_t ss = lb + s.lane_n_slots[ln] + b;
+        float         dsh;
+        if constexpr (P1) {
+            dsh = s.part[ss][n];
+        } else {
+            dsh = s.part[ss][0][n];
 #pragma unroll
-        for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
-            dsh += s.part[ss][j5][n];
+            for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
+                dsh += s.part[ss][j5][n];
+            }
         }
         const float y = fmaf(s.sg[row], dsh, acc);
         p.s[ln].a.out[b * D + n0 + n] = y;
@@ -1530,7 +1596,8 @@ bool gate_up_lanes_supported(fmt                        f,
     const int32_t body_b = gu_body_b(f);
     const bool iq2 = f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;  // SP4 H2: the IQ2 body also under map 2
     if (body_b == 0 || lanes < 2 || lanes > max_lanes || rows < std::max(body_b, 2) || rows > max_rows ||
-        !compiled_gu(f, fg, fu) || !null_or_aligned(a.group_meta, 16)) {
+        !compiled_gu(f, fg, fu) || !null_or_aligned(a.group_meta, 16) ||
+        (lanes > 4 && a.group_meta == nullptr)) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {
@@ -1718,12 +1785,18 @@ namespace {
 template <fmt F, fmt FS, int B, int NB> bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
     constexpr int32_t            depth = dn_codec<F>::depth;
     constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
+    down_lanes_kargs_n<4> kp{};
+    for (int32_t i = 0; i < 4; ++i) {
+        kp.s[i] = a.s[i];
+    }
+    kp.peer_half = a.peer_half;
+    kp.x16_err   = a.x16_err;
     static std::atomic<uint32_t> attr_done{0u};
     if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, NB>),
                                 smem)) {
         return false;
     }
-    down_kernel_lanes<F, FS, B, depth, NB><<<n_sm, dn_codec<F>::threads, smem, st>>>(a);
+    down_kernel_lanes<F, FS, B, depth, NB><<<n_sm, dn_codec<F>::threads, smem, st>>>(kp);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1742,14 +1815,21 @@ template <fmt F, fmt FS, int B> bool down_lanes_b(int32_t lanes, const down_lane
 
 template <fmt F, fmt FS, int U, int LR>
 bool launch_down_group(const down_lanes_kargs & a, const uint8_t * group_meta_ptr, cudaStream_t st) {
-    constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_group_smem<F, U, LR>));
+    constexpr int32_t N    = (U <= 4 ? 4 : max_lanes);
+    constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_group_smem_t<F, U, LR>));
     static_assert(smem <= 96 * 1024, "grouped down smem");
+    down_lanes_kargs_n<N> kp{};
+    for (int32_t i = 0; i < U; ++i) {
+        kp.s[i] = a.s[i];
+    }
+    kp.peer_half = a.peer_half;
+    kp.x16_err   = a.x16_err;
     static std::atomic<uint32_t> attr_done{0u};
     const void * const k = reinterpret_cast<const void *>(down_group_kernel<F, FS, U, LR, dn_codec<F>::depth>);
     if (!detail::smem_attr_once(attr_done, k, smem)) {
         return false;
     }
-    down_group_kernel<F, FS, U, LR, dn_codec<F>::depth><<<n_sm, 512, smem, st>>>(a, group_meta_ptr);
+    down_group_kernel<F, FS, U, LR, dn_codec<F>::depth><<<n_sm, 512, smem, st>>>(kp, group_meta_ptr);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1762,6 +1842,14 @@ bool down_group_u(int32_t lanes, const down_lanes_kargs & a, const uint8_t * gro
             return launch_down_group<F, FS, 3, LR>(a, group_meta_ptr, st);
         case 4:
             return launch_down_group<F, FS, 4, LR>(a, group_meta_ptr, st);
+        case 5:
+            return launch_down_group<F, FS, 5, LR>(a, group_meta_ptr, st);
+        case 6:
+            return launch_down_group<F, FS, 6, LR>(a, group_meta_ptr, st);
+        case 7:
+            return launch_down_group<F, FS, 7, LR>(a, group_meta_ptr, st);
+        case 8:
+            return launch_down_group<F, FS, 8, LR>(a, group_meta_ptr, st);
         default:
             return false;
     }
@@ -1817,7 +1905,7 @@ bool resident_down(fmt f, fmt fs) {
 
 bool down_lanes_supported(fmt f, fmt fs, int32_t lanes, int32_t rows, const down_lanes_args & a) {
     if (lanes < 2 || lanes > max_lanes || rows < 2 || rows > max_rows || !resident_down(f, fs) ||
-        !null_or_aligned(a.group_meta, 16)) {
+        !null_or_aligned(a.group_meta, 16) || (lanes > 4 && a.group_meta == nullptr)) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {

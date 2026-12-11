@@ -126,6 +126,7 @@ struct args {
     // scales, cell c's group g at [c * kv8::scale_stride + g] (cells depth .. depth + B - 1 written); both null: BF16
     uint16_t * k_scale = nullptr;
     uint16_t * v_scale = nullptr;
+    int32_t scale_stride = 64; // QFFL-KVM1 K3: FP16 scales per cell (40/44 single-slot, 64 pooled)
 };
 
 float rope_theta_scale();

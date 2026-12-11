@@ -370,7 +370,7 @@ int64_t rings_card_bytes();
 // joint products (X-A, X-F) run once over all lanes' rows on the joint slots (n_slot each, joint_rows rows, the R2
 // protocol and slot rule unchanged). Error words: one a lane ring (its pieces') and the joint word (X-A, X-F); a joint
 // round's commit on every lane checks its lane's word and the joint word, so a joint error fails every lane's round.
-constexpr int32_t max_lanes = 4;
+constexpr int32_t max_lanes = 8;
 constexpr int32_t joint_rows = max_lanes * max_rows;
 
 class joint_rings {

@@ -32,8 +32,8 @@
 
 namespace fn::runtime::pipe {
 
-constexpr int32_t max_writers = 8;
-constexpr int32_t max_group   = 4;
+constexpr int32_t max_writers = 16;
+constexpr int32_t max_group   = 8;
 
 enum class act : int32_t {
     none  = 0,  // nothing to do now (no writer, no front read work)
@@ -95,6 +95,7 @@ class core {
     std::vector<int32_t> readers_;
     std::vector<int32_t> small_;                // MUP1: the readers whose reads are small
     size_t               next_reader_ = 0;      // the readers take the leader's read turns in rotation
+    size_t               rr_          = 0;      // round-robin cursor when more than 8 writers share the two 4-lane groups
     bool                 read_turn_   = false;  // a front read group is due before the next group action
     int32_t              groups_      = 2;
 };

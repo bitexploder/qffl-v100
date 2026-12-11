@@ -74,15 +74,15 @@ __device__ void norm_rope_pos(float (&y)[8],
 }
 
 // KV8: a row's 8 values quantized (kv8::quantize8, every lane of the warp) to the row's codes and its group's scale
-__device__ __forceinline__ void put_q8(const float (&x)[8], uint16_t * cache, uint16_t * scale, int64_t cell,
-                                       int32_t lane) {
+__device__ __forceinline__ void put_q8(const float (&x)[8], uint16_t * cache, uint16_t * scale, int32_t scale_stride,
+                                       int64_t cell, int32_t lane) {
     uint2 codes;
     uint16_t sbits = 0;
     kv8::quantize8(x, codes, sbits);
     // reason: in q8 the cache array holds int8 codes [cell][256]
     reinterpret_cast<uint2 *>(reinterpret_cast<int8_t *>(cache) + cell * HD)[lane] = codes;
     if ((lane & 7) == 0) {
-        scale[cell * kv8::scale_stride + lane / 8] = sbits;
+        scale[cell * scale_stride + lane / 8] = sbits;
     }
 }
 
@@ -98,11 +98,11 @@ template <bool Q8> __global__ void __launch_bounds__(256) kv_kernel(const qsp_kv
     norm_rope_pos(y, a.kv_k + int64_t(t) * HD, a.k_norm, prompt_rope_pos(a.planes, a.pos0 + a.rope_off, t, lane),
                   theta_scale, lane);
     if constexpr (Q8) {
-        put_q8(y, a.k_cache, a.k_scale, cell, lane);
+        put_q8(y, a.k_cache, a.k_scale, a.scale_stride, cell, lane);
         const float4 v0 = __ldg(reinterpret_cast<const float4 *>(a.kv_v + int64_t(t) * HD) + 2 * lane);
         const float4 v1 = __ldg(reinterpret_cast<const float4 *>(a.kv_v + int64_t(t) * HD) + 2 * lane + 1);
         const float vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-        put_q8(vv, a.v_cache, a.v_scale, cell, lane);
+        put_q8(vv, a.v_cache, a.v_scale, a.scale_stride, cell, lane);
     } else {
         uint32_t w[4];
 #pragma unroll
@@ -171,39 +171,6 @@ __device__ __forceinline__ int32_t c_col(int32_t lane, int32_t i) {
 // 4 BF16 values (8 bytes of the cache) to 4 FP16: widened exactly, rounded once to nearest even
 __device__ __forceinline__ uint2 bf4_h4(uint2 w) {
     return make_uint2(fn::tc::pack2(bf_lo(w.x), bf_hi(w.x)), fn::tc::pack2(bf_lo(w.y), bf_hi(w.y)));
-}
-
-// KV8: a word's two halves as a half2 and back (the bits unchanged)
-__device__ __forceinline__ __half2 h2_of(uint32_t u) {
-    __half2 h;
-    static_assert(sizeof(h) == 4, "half2 is a word");
-    memcpy(&h, &u, 4);
-    return h;
-}
-
-__device__ __forceinline__ uint32_t u32_of(__half2 h) {
-    uint32_t u = 0;
-    memcpy(&u, &h, 4);
-    return u;
-}
-
-// KV8: one FP16 scale (the low 16 bits of s) in both halves
-__device__ __forceinline__ uint32_t dup_lo(uint32_t s) {
-    return __byte_perm(s, 0u, 0x1010u);
-}
-
-// KV8: 4 codes (one word of the cache, value i in byte i) times their group's FP16 scale s2 (in both halves), in FP16
-// pairs: a biased byte under FP16's exponent byte 0x64 (a PRMT) is 1152 + code exactly; less 1152 (HSUB2) the code
-// exactly (|code| <= 127); times s (HMUL2) code x s rounded once to nearest even. The product is exact before that
-// rounding (8 x 11 significant bits), so this is bit for bit the F32 path's exact float(code) * s rounded once by
-// F2F.F16.F32 (be1aa909's form), subnormal results and overflow to inf alike. No F2F.
-__device__ __forceinline__ uint2 q4_h4(uint32_t w, uint32_t s2) {
-    const uint32_t b = w ^ 0x80808080u;
-    const __half2 bias = h2_of(0x64806480u); // 1152 in both halves
-    const __half2 s = h2_of(s2);
-    const __half2 lo = __hmul2_rn(__hsub2_rn(h2_of(__byte_perm(b, 0x64u, 0x4140u)), bias), s);
-    const __half2 hi = __hmul2_rn(__hsub2_rn(h2_of(__byte_perm(b, 0x64u, 0x4342u)), bias), s);
-    return make_uint2(u32_of(lo), u32_of(hi));
 }
 
 struct tc_smem {
@@ -276,8 +243,8 @@ __global__ void __launch_bounds__(at_threads, 2) attend_kernel(const qsp_attend_
                 // KV8: the cell's scales once a tile (8 bytes each), read by the fragments from shared memory
                 uint2 kz = make_uint2(0u, 0u), vz = make_uint2(0u, 0u);
                 if (cell >= 0) {
-                    kz = __ldg(reinterpret_cast<const uint2 *>(a.k_scale + int64_t(cell) * kv8::scale_stride));
-                    vz = __ldg(reinterpret_cast<const uint2 *>(a.v_scale + int64_t(cell) * kv8::scale_stride));
+                    kz = __ldg(reinterpret_cast<const uint2 *>(a.k_scale + int64_t(cell) * a.scale_stride));
+                    vz = __ldg(reinterpret_cast<const uint2 *>(a.v_scale + int64_t(cell) * a.scale_stride));
                 }
                 sm.ks[tid] = kz;
                 sm.vs[tid] = vz;
@@ -296,11 +263,12 @@ __global__ void __launch_bounds__(at_threads, 2) attend_kernel(const qsp_attend_
             const int8_t * kq = reinterpret_cast<const int8_t *>(a.k_cache);
             const int8_t * vq = reinterpret_cast<const int8_t *>(a.v_cache);
             const uint2 sw = sm.ks[8 * warp + fr];
-            const uint32_t ks[kv8::row_groups] = {dup_lo(sw.x), dup_lo(sw.x >> 16), dup_lo(sw.y), dup_lo(sw.y >> 16)};
+            const uint32_t ks[kv8::row_groups] = {kv8::dup_lo(sw.x), kv8::dup_lo(sw.x >> 16), kv8::dup_lo(sw.y),
+                                                  kv8::dup_lo(sw.y >> 16)};
             const uint32_t * kp = reinterpret_cast<const uint32_t *>(kq + int64_t(max(kcell, 0)) * HD);
 #pragma unroll
             for (int32_t j = 0; j < 16; ++j) {
-                kb[j] = kcell >= 0 ? q4_h4(__ldg(kp + 4 * j + qp), ks[j / 4]) : make_uint2(0u, 0u);
+                kb[j] = kcell >= 0 ? kv8::q4_h4(__ldg(kp + 4 * j + qp), ks[j / 4]) : make_uint2(0u, 0u);
             }
             const int32_t vg = warp / 2;
 #pragma unroll
@@ -309,8 +277,8 @@ __global__ void __launch_bounds__(at_threads, 2) attend_kernel(const qsp_attend_
                 const int32_t vcell = sm.cell[slot];
                 // reason: the staged scales as their 4 halves
                 const uint32_t vs = reinterpret_cast<const uint16_t *>(&sm.vs[slot])[vg];
-                vb[kc] = vcell >= 0 ? q4_h4(__ldg(reinterpret_cast<const uint32_t *>(vq + int64_t(vcell) * HD + d0)),
-                                            dup_lo(vs))
+                vb[kc] = vcell >= 0 ? kv8::q4_h4(__ldg(reinterpret_cast<const uint32_t *>(vq + int64_t(vcell) * HD + d0)),
+                                                 kv8::dup_lo(vs))
                                     : make_uint2(0u, 0u);
             }
         } else {
@@ -440,7 +408,7 @@ __global__ void __launch_bounds__(at_threads, 2) attend_kernel(const qsp_attend_
 bool qsp_kv(const qsp_kv_args & a, void * stream) {
     if (a.rows < 1 || a.rows > prompt_max_rows || a.pos0 < 0 || a.pos0 + a.rows > a.max_cells || a.kv_k == nullptr ||
         a.kv_v == nullptr || a.k_norm == nullptr || a.k_cache == nullptr || a.v_cache == nullptr || stream == nullptr ||
-        (a.k_scale == nullptr) != (a.v_scale == nullptr)) {
+        (a.k_scale == nullptr) != (a.v_scale == nullptr) || (a.k_scale != nullptr && a.scale_stride < 4)) {
         fprintf(stderr, "qsp_kv: rejected\n");
         return false;
     }
@@ -457,7 +425,7 @@ bool qsp_attend(const qsp_attend_args & a, void * stream) {
     if (a.rows < 1 || a.rows > prompt_max_rows || a.pos0 < 0 || a.pos0 + a.rows > a.max_cells || a.qfull == nullptr ||
         a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr || a.k_cache == nullptr ||
         a.v_cache == nullptr || a.out16 == nullptr || stream == nullptr ||
-        (a.k_scale == nullptr) != (a.v_scale == nullptr)) {
+        (a.k_scale == nullptr) != (a.v_scale == nullptr) || (a.k_scale != nullptr && a.scale_stride < 4)) {
         fprintf(stderr, "qsp_attend: rejected\n");
         return false;
     }

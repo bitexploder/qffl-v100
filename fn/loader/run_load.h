@@ -22,6 +22,7 @@ struct run_load_report {
     double total_s = 0;   // open to ready (steady_clock)
     int64_t free_after[2] = {0, 0}; // cudaMemGetInfo once ready
     int64_t host_state_bytes = 0;   // ME1: state classes held in pinned host memory (one device: the checkpoints)
+    int64_t vision_host_bytes = 0;  // VIS1B: pinned host bytes for "vision host weights (VIS1B)" (0 when resident)
     // PN1: the PLE table's residency, the bytes pinned (the page-aligned range; 0 when lazy) and the loader's times
     runtime::ple_residency ple_table = runtime::ple_residency::lazy;
     uint64_t ple_pinned_bytes = 0;

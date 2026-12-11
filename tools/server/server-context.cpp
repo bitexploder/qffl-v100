@@ -113,6 +113,16 @@ struct server_slot {
 
     server_slot_stats stats;
 
+    // QFFL13 (s6/s7/s8): per-slot draft, adaptive depth, and host-built chain telemetry (flushed on reset)
+    std::vector<uint64_t> n_accepted_per_pos;
+    uint64_t adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t adaptive_changes   = 0;
+    int32_t  adaptive_prev_d    = 0;
+    uint64_t chain_steps        = 0;
+    uint64_t chain_len_hist[5]  = {0, 0, 0, 0, 0};
+    uint64_t chain_committed    = 0;
+    uint64_t chain_gated        = 0;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -140,6 +150,18 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        n_accepted_per_pos.clear();
+        for (auto & v : adaptive_d_hist) {
+            v = 0;
+        }
+        adaptive_changes = 0;
+        adaptive_prev_d  = 0;
+        chain_steps      = 0;
+        for (auto & v : chain_len_hist) {
+            v = 0;
+        }
+        chain_committed = 0;
+        chain_gated     = 0;
 
         n_predict_max = -1;
     }
@@ -396,6 +418,202 @@ private:
     bool tu_resident = false;
     int32_t tu_version = 1; // +1 per accepted POST /props
 
+    // QFFL12 (s1, fixed): eviction-only RAM state cache bounded by unified host_ram_budget
+    // (min(cache_ram_mib, MemAvailable - ple_bytes - 2 GiB + cur_bytes)).
+    // Never dumps on idle turn release(); dumps only on kv_pool reclaim or diverged slot overwrite with held >= 1024.
+    struct fnfl_pc_entry {
+        std::vector<uint8_t>       blob;
+        llama_tokens               tokens;
+        std::vector<server_answer> answers;
+        int64_t                    t_last = 0;
+        int32_t                    pins   = 0;
+    };
+    std::vector<std::shared_ptr<fnfl_pc_entry>> fnfl_pc;
+    int64_t                                     fnfl_pc_bytes = 0;
+
+    int64_t fnfl_pc_user_cap_bytes() const {
+        return params_base.cache_ram_mib < 0 ? -1 : int64_t(params_base.cache_ram_mib) * 1024 * 1024;
+    }
+
+    bool fnfl_pc_make_room(int64_t want_bytes, const char * why) {
+        const int64_t cap = fnfl_state_cache_budget_bytes(engine, fnfl_pc_user_cap_bytes(), fnfl_pc_bytes);
+        if (want_bytes > cap) {
+            return false;
+        }
+        while (fnfl_pc_bytes + want_bytes > cap) {
+            size_t victim = fnfl_pc.size();
+            for (size_t i = 0; i < fnfl_pc.size(); ++i) {
+                if (!fnfl_pc[i] || fnfl_pc[i]->pins > 0) {
+                    continue;
+                }
+                if (victim == fnfl_pc.size() || fnfl_pc[i]->t_last < fnfl_pc[victim]->t_last) {
+                    victim = i;
+                }
+            }
+            if (victim == fnfl_pc.size()) {
+                return false;
+            }
+            const int64_t drop_b   = int64_t(fnfl_pc[victim]->blob.size());
+            const size_t  drop_tok = fnfl_pc[victim]->tokens.size();
+            fnfl_pc_bytes -= drop_b;
+            fnfl_pc.erase(fnfl_pc.begin() + static_cast<ptrdiff_t>(victim));
+            SRV_INF("fnfl-pc (%s): RAM budget cap %.1f MiB, LRU-evicted %zu-token entry (%.1f MiB); held %.1f MiB\n",
+                    why, cap / (1024.0 * 1024.0), drop_tok, drop_b / (1024.0 * 1024.0),
+                    fnfl_pc_bytes / (1024.0 * 1024.0));
+        }
+        return fnfl_pc_bytes + want_bytes <= cap;
+    }
+
+    void fnfl_pc_dump(const server_slot & slot, const char * why) {
+        if (!params_base.fnfl.prompt_cache || engine == nullptr) {
+            return;
+        }
+        const int32_t held = fnfl_slot_held(engine, slot.id);
+        if (held < 1024) {
+            return;
+        }
+        const llama_tokens & full_toks = slot.prompt.tokens.get_tokens();
+        if (full_toks.size() < size_t(held)) {
+            return;
+        }
+        llama_tokens pfx(full_toks.begin(), full_toks.begin() + held);
+        // Skip if another live GPU slot already holds [0..held)
+        for (const auto & other : slots) {
+            if (other.id == slot.id) {
+                continue;
+            }
+            if (fnfl_slot_held(engine, other.id) >= held) {
+                const llama_tokens & ot = other.prompt.tokens.get_tokens();
+                if (ot.size() >= pfx.size() && std::equal(pfx.begin(), pfx.end(), ot.begin())) {
+                    return;
+                }
+            }
+        }
+        // Skip if identical prefix is already cached in RAM
+        for (const auto & x : fnfl_pc) {
+            if (x && x->tokens == pfx) {
+                x->t_last = ggml_time_us();
+                return;
+            }
+        }
+        std::string   err;
+        const int64_t bytes = fnfl_state_bytes(engine, slot.id, err);
+        if (bytes < 0) {
+            SRV_INF("fnfl-pc (%s, slot %d): skip dump (%s)\n", why, slot.id, err.c_str());
+            return;
+        }
+        if (!fnfl_pc_make_room(bytes, why)) {
+            SRV_INF("fnfl-pc (%s, slot %d): %.1f MiB exceeds PLE-safe host RAM budget; skipped\n", why, slot.id,
+                    bytes / (1024.0 * 1024.0));
+            return;
+        }
+        auto entry = std::make_shared<fnfl_pc_entry>();
+        entry->blob.resize(size_t(bytes));
+        const int64_t t0 = ggml_time_us();
+        if (fnfl_state_dump(engine, slot.id, entry->blob.data(), bytes, err) != FNFL_OK) {
+            SRV_INF("fnfl-pc (%s, slot %d): dump failed (%s)\n", why, slot.id, err.c_str());
+            return;
+        }
+        entry->tokens  = std::move(pfx);
+        entry->answers = slot.answers;
+        server_answers_keep_first(entry->answers, entry->tokens.size());
+        entry->t_last  = ggml_time_us();
+        fnfl_pc_bytes += bytes;
+        fnfl_pc.push_back(std::move(entry));
+        SRV_INF("fnfl-pc (%s, slot %d): cached %d tokens (%.1f MiB) in %.1f ms; %zu entries, %.1f MiB held\n", why,
+                slot.id, held, bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, fnfl_pc.size(),
+                fnfl_pc_bytes / (1024.0 * 1024.0));
+    }
+
+    void fnfl_pc_adopt(server_slot & slot, server_task & task) {
+        if (!params_base.fnfl.prompt_cache || engine == nullptr || !task.params.cache_prompt) {
+            return;
+        }
+        const llama_tokens & task_tokens = task.tokens.get_tokens();
+        if (task_tokens.empty()) {
+            return;
+        }
+        const size_t n_slot_held = slot.prompt.tokens.get_common_prefix(task.tokens);
+        const common_chat_parser_params & parser = task.params.chat_parser_params;
+        const server_answer_same          same   = [this, &parser](const llama_tokens & gen, const llama_tokens & ren) {
+            const std::string gen_text = common_detokenize(vocab, gen, true);
+            const std::string ren_text = common_detokenize(vocab, ren, true);
+            if (gen_text == ren_text) {
+                return true;
+            }
+            try {
+                const common_chat_msg a = common_chat_parse(gen_text, false, parser);
+                const common_chat_msg b = common_chat_parse(ren_text, false, parser);
+                return !a.empty() && a.to_json_oaicompat().dump() == b.to_json_oaicompat().dump();
+            } catch (const std::exception &) {
+                return false;
+            }
+        };
+
+        std::shared_ptr<fnfl_pc_entry>   pick;
+        llama_tokens                     pick_spliced;
+        std::vector<server_splice_shift> pick_shifts;
+        for (const auto & e : fnfl_pc) {
+            if (!e || e->tokens.empty() || e->tokens.size() <= n_slot_held) {
+                continue;
+            }
+            if (pick && e->tokens.size() <= pick->tokens.size()) {
+                continue;
+            }
+            if (e->tokens.size() < task_tokens.size() &&
+                server_common_prefix(e->tokens, task_tokens) == e->tokens.size()) {
+                pick = e;
+                pick_spliced.clear();
+                pick_shifts.clear();
+                continue;
+            }
+            if (!e->answers.empty() && server_common_prefix(e->tokens, task_tokens) >= e->answers.front().start) {
+                std::vector<server_splice_step>  steps;
+                std::vector<server_splice_shift> shifts;
+                llama_tokens                     out =
+                    server_splice_answers(e->tokens, task_tokens, e->answers, same, steps, &shifts);
+                if (e->tokens.size() < out.size() && server_common_prefix(e->tokens, out) == e->tokens.size()) {
+                    pick         = e;
+                    pick_spliced = std::move(out);
+                    pick_shifts  = std::move(shifts);
+                }
+            }
+        }
+        if (!pick) {
+            return;
+        }
+        // Pin entry across fnfl_state_adopt (adopt may trigger kv_pool reclaim -> fnfl_pc_dump -> LRU eviction).
+        struct pin_guard {
+            std::shared_ptr<fnfl_pc_entry> e;
+            explicit pin_guard(std::shared_ptr<fnfl_pc_entry> x) : e(std::move(x)) { ++e->pins; }
+            ~pin_guard() { --e->pins; }
+        } guard(pick);
+
+        std::string   err;
+        const int64_t t0 = ggml_time_us();
+        if (fnfl_state_adopt(engine, slot.id, pick->blob.data(), int64_t(pick->blob.size()), pick->tokens.data(),
+                             int64_t(pick->tokens.size()), err) != FNFL_OK) {
+            SRV_INF("fnfl-pc (slot %d): adopting %zu tokens failed (%s); full prefill follows\n", slot.id,
+                    pick->tokens.size(), err.c_str());
+            return;
+        }
+        pick->t_last = ggml_time_us();
+        if (!pick_spliced.empty()) {
+            if (!pick_shifts.empty() && !task.images.empty()) {
+                for (auto & im : task.images) {
+                    im.first = server_apply_splice_shifts(im.first, pick_shifts);
+                }
+            }
+            task.tokens = server_tokens(pick_spliced);
+        }
+        slot.prompt.tokens = server_tokens(pick->tokens);
+        slot.answers       = pick->answers;
+        SRV_INF("fnfl-pc (slot %d): adopted %zu of %zu task tokens in %.1f ms (%.1f MiB uploaded); "
+                "the engine resumes from there\n",
+                slot.id, pick->tokens.size(), task.tokens.size(), (ggml_time_us() - t0) / 1000.0,
+                pick->blob.size() / (1024.0 * 1024.0));
+    }
+
     mutable std::mutex tu_props_mutex;
     json               tu_props = json::object(); // the effective values (tu_publish)
 
@@ -550,13 +768,26 @@ private:
         lp.config.draft_subset   = params_base.fnfl.draft_subset;
         lp.config.ple_table      = params_base.fnfl.ple_table;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
-        lp.config.spec_d         = params_base.fnfl.spec_d;
+        lp.config.spec_d                = params_base.fnfl.spec_d;
+        lp.config.cascade_ngram         = params_base.fnfl.cascade_ngram;
+        lp.config.cascade_cap           = params_base.fnfl.cascade_cap;
+        lp.config.cascade_mode          = params_base.fnfl.cascade_mode;
+        lp.config.cascade_chain         = params_base.fnfl.cascade_chain;
+        lp.config.cascade_chain_min_gen = params_base.fnfl.cascade_chain_min_gen;
+        lp.config.cascade_lead          = params_base.fnfl.cascade_lead;
+        lp.config.cascade_min_order     = params_base.fnfl.cascade_min_order;
+        lp.config.adaptive_d            = params_base.fnfl.adaptive_d;
+        lp.config.adaptive_window       = params_base.fnfl.adaptive_window;
+        lp.config.adaptive_cooldown     = params_base.fnfl.adaptive_cooldown;
+        lp.config.adaptive_margin       = params_base.fnfl.adaptive_margin;
+        lp.config.cascade_adaptive      = params_base.fnfl.cascade_adaptive;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
         lp.config.check_state    = params_base.fnfl.check_state;
         lp.config.test_eog       = params_base.fnfl.test_eog;
         lp.config.test_fail_step = params_base.fnfl.test_fail_step;
         lp.config.single_card     = params_base.fnfl.single_card;
+        lp.config.single_resident = params_base.fnfl.single_resident;
         lp.config.expert_pool_mib = params_base.fnfl.expert_pool_mib;
         lp.config.expert_cpu      = params_base.fnfl.expert_cpu;
         lp.config.cached_tp       = params_base.fnfl.cached_tp;
@@ -568,12 +799,18 @@ private:
         lp.config.settings            = params_base.fnfl.settings; // ME3
         lp.config.expert_reserve_mib  = params_base.fnfl.expert_reserve_mib;
         lp.config.kv_format           = params_base.fnfl.kv_format; // KV8
+        lp.config.draft_kv_format     = params_base.fnfl.draft_kv_format; // QFFL-KVM1
+        lp.config.index_format        = params_base.fnfl.index_format;
+        lp.config.prompt_chunk        = params_base.fnfl.prompt_chunk;
         lp.config.split_layer         = params_base.fnfl.split_layer;  // TTTS1
         lp.config.split_addr          = params_base.fnfl.split_addr;
         lp.config.split_port          = params_base.fnfl.split_port;
         lp.config.split_commit        = params_base.fnfl.split_commit;
         lp.config.split_digest        = params_base.fnfl.split_digest;
         lp.config.mmproj              = params_base.mmproj.path;  // VIS1 Stage B
+        lp.config.mmproj_host         = params_base.fnfl.mmproj_host;
+        lp.config.mmproj_host_chunk   = params_base.fnfl.mmproj_host_chunk;
+        lp.config.mmproj_host_stream  = params_base.fnfl.mmproj_host_stream;
         SRV_INF("FNFL end-of-generation IDs: %s\n", eog_list.c_str());
 
         std::string err;
@@ -626,6 +863,20 @@ private:
             };
 
             slot.reset();
+        }
+
+        if (params_base.fnfl.prompt_cache) {
+            fnfl_set_reclaim_hook(
+                engine,
+                [](int32_t slot_id, void * user) {
+                    auto * self = static_cast<server_context_impl *>(user);
+                    if (slot_id >= 0 && size_t(slot_id) < self->slots.size()) {
+                        self->fnfl_pc_dump(self->slots[size_t(slot_id)], "kv_reclaim");
+                    }
+                },
+                this);
+            SRV_INF("fnfl-pc: eviction-only RAM state cache enabled (user cap %d MiB; PLE-safe host budget active)\n",
+                    params_base.cache_ram_mib);
         }
 
         // (MU1) two-user scheduling: engaged with more than one slot; the engine's group is the policy's
@@ -1121,6 +1372,16 @@ private:
 
         splice_answers(slot, task);
 
+        // QFFL12 (s1): if this task diverges from a >= 1024-token live GPU slot, snapshot the evicted slot state to
+        // RAM before adopt/prefill wipes it; then try adopting a deeper cached prefix for the incoming task.
+        if (params_base.fnfl.prompt_cache && engine != nullptr) {
+            const int32_t held = fnfl_slot_held(engine, slot.id);
+            if (held >= 1024 && slot.prompt.tokens.get_common_prefix(task.tokens) < size_t(held)) {
+                fnfl_pc_dump(slot, "evict");
+            }
+            fnfl_pc_adopt(slot, task);
+        }
+
         slot.task  = std::make_unique<const server_task>(std::move(task));
         slot.state = SLOT_STATE_STARTED;
         // (ticket TU2, Amendment 1) the prefix its read will reuse, once per task; no turn yet
@@ -1177,8 +1438,9 @@ private:
                 return false;
             }
         };
-        std::vector<server_splice_step> steps;
-        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps);
+        std::vector<server_splice_step>  steps;
+        std::vector<server_splice_shift> shifts;
+        const llama_tokens               out = server_splice_answers(held, next, slot.answers, same, steps, &shifts);
         for (const server_splice_step & st : steps) {
             const server_answer & a    = slot.answers[st.index];
             std::string           what = "the prompt's copy differs from it; not spliced";
@@ -1197,8 +1459,30 @@ private:
         SLT_INF(slot, "BG2: %zu of %zu recorded answers reached; the prompt (%zu -> %zu tokens) %s at %zu of %zu\n",
                 steps.size(), slot.answers.size(), next.size(), out.size(),
                 lcp_out >= held.size() ? "extends the slot" : "leaves the slot", lcp_out, held.size());
+        if (!shifts.empty() && !task.images.empty()) {
+            // Issue #4: task.tokens is about to be replaced by `out`, so shift every image cell with the cumulative
+            // splice deltas (each shift's `at` is in `next`'s original coordinates).
+            for (auto & im : task.images) {
+                im.first = server_apply_splice_shifts(im.first, shifts);
+            }
+            SLT_INF(slot, "BG2: %zu splice(s) moved the prompt's %zu image(s); first image now at cell %lld\n",
+                    shifts.size(), task.images.size(),
+                    task.images.empty() ? -1LL : static_cast<long long>(task.images.front().first));
+        }
         if (out != next) {
             task.tokens = server_tokens(out);
+        }
+        // Issue #4: verify every image cell still points at fnfl_image_token() after any splice.
+        for (const auto & im : task.images) {
+            const int64_t cell = im.first;
+            if (cell < 0 || cell >= static_cast<int64_t>(out.size()) ||
+                out[static_cast<size_t>(cell)] != fnfl_image_token()) {
+                SLT_ERR(slot, "BG2: after %zu splice(s) the prompt has %zu tokens and image %lld's cell %lld %s\n",
+                        shifts.size(), out.size(), static_cast<long long>(&im - task.images.data()),
+                        static_cast<long long>(cell),
+                        cell < 0 || cell >= static_cast<int64_t>(out.size()) ? "is past the prompt"
+                                                                             : "does not hold the image token");
+            }
         }
     }
 
@@ -1675,7 +1959,7 @@ private:
                         json js = slot.to_json(slots_debug == 0);
                         if (engine != nullptr) {
                             js["fnfl_held"] = fnfl_slot_held(engine, slot.id);
-                            if (have_pool && slot.id >= 0 && slot.id < 4) {
+                            if (have_pool && slot.id >= 0 && slot.id < 16) {
                                 js["fnfl_pool_cells"] = (int64_t) pool_rep.mapped[slot.id] * pool_rep.page_cells;
                             }
                         }
@@ -1922,6 +2206,36 @@ private:
         if (r.n_tokens < 1) {
             engine_failed(slot, FNFL_ERROR);
             return;
+        }
+
+        // QFFL13 (s6/s7/s8): draft, adaptive depth, and chain telemetry from engine step record
+        if (r.d > 0) {
+            slot.stats.n_draft_tokens      += (uint64_t) r.d;
+            slot.stats.n_draft_accepted    += (uint64_t) r.a;
+            slot.stats.n_draft_verif_steps += (uint64_t) (r.a < r.d ? r.a + 1 : r.d);
+            if (slot.n_accepted_per_pos.size() < (size_t) r.d) {
+                slot.n_accepted_per_pos.resize((size_t) r.d, 0);
+            }
+            for (int32_t j = 0; j < r.d; ++j) {
+                slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
+            }
+            if (params_base.fnfl.adaptive_d && r.d <= 4) {
+                slot.adaptive_d_hist[(size_t) r.d]++;
+                if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
+                    slot.adaptive_changes++;
+                }
+                slot.adaptive_prev_d = r.d;
+            }
+            if (params_base.fnfl.cascade_ngram > 0 && params_base.fnfl.cascade_mode == 3) {
+                if (r.chain > 0 && r.chain <= 4) {
+                    ++slot.chain_steps;
+                    slot.chain_len_hist[(size_t) r.chain]++;
+                    slot.chain_committed += (uint64_t) r.chain_committed;
+                }
+                if (r.chain_gated > 0) {
+                    ++slot.chain_gated;
+                }
+            }
         }
 
         // the engine state now holds every token but the last of this step, which the next step feeds
@@ -2230,12 +2544,12 @@ private:
         // TTTS1: the split's two pipelined groups, one turn a call (each idle group begins, the older one ends); a
         // slot whose group stays in flight has no result this iteration
         if (fnfl_is_split(engine) && !gen.empty()) {
-            int32_t          ids[8] = {};
-            fnfl_step_result res[8];
-            fnfl_status      st[8] = {};
-            std::string      why[8];
-            bool             done[8] = {};
-            const int32_t    ng      = int32_t(std::min<size_t>(gen.size(), 8));
+            int32_t          ids[16] = {};
+            fnfl_step_result res[16];
+            fnfl_status      st[16] = {};
+            std::string      why[16];
+            bool             done[16] = {};
+            const int32_t    ng       = int32_t(std::min<size_t>(gen.size(), 16));
             for (int32_t k = 0; k < ng; ++k) {
                 ids[k] = gen[k]->id;
             }
@@ -2262,11 +2576,11 @@ private:
             }
             gen.clear();
         }
-        if (gen.size() >= 2 && gen.size() <= 4) {
-            int32_t ids[4] = {};
-            fnfl_step_result res[4];
-            fnfl_status st[4] = {};
-            std::string why[4];
+        if (gen.size() >= 2 && gen.size() <= 8) {
+            int32_t ids[8] = {};
+            fnfl_step_result res[8];
+            fnfl_status st[8] = {};
+            std::string why[8];
             for (size_t k = 0; k < gen.size(); ++k) {
                 ids[k] = gen[k]->id;
                 metrics_on_step();
@@ -2873,6 +3187,25 @@ private:
         metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
         metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
         metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+        if (!slot.n_accepted_per_pos.empty()) {
+            if (metrics.n_accepted_per_pos.size() < slot.n_accepted_per_pos.size()) {
+                metrics.n_accepted_per_pos.resize(slot.n_accepted_per_pos.size(), 0);
+            }
+            for (size_t i = 0; i < slot.n_accepted_per_pos.size(); ++i) {
+                metrics.n_accepted_per_pos[i] += slot.n_accepted_per_pos[i];
+            }
+        }
+        for (int i = 1; i <= 4; ++i) {
+            metrics.fnfl_adaptive_d_hist[i] += slot.adaptive_d_hist[i];
+        }
+        metrics.fnfl_adaptive_changes += slot.adaptive_changes;
+        metrics.fnfl_chain_steps      += slot.chain_steps;
+        for (int i = 1; i <= 4; ++i) {
+            metrics.fnfl_chain_len_hist[i] += slot.chain_len_hist[i];
+        }
+        metrics.fnfl_chain_hits         += slot.chain_committed;
+        metrics.fnfl_chain_gated        += slot.chain_gated;
+        metrics.fnfl_chain_gate_min_gen  = (uint64_t) std::max(0, params_base.fnfl.cascade_chain_min_gen);
     }
 };
 
@@ -2938,6 +3271,10 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params         */ mm.n_params,
         /* model_size             */ mm.size,
         /* model_ftype            */ mm.format_name,
+        /* fnfl_kv_format         */ mm.kv_format,
+        /* fnfl_draft_kv_format   */ mm.draft_kv_format,
+        /* fnfl_index_format      */ mm.index_format,
+        /* fnfl_prompt_chunk      */ mm.prompt_chunk,
     };
 }
 
@@ -3375,6 +3712,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "tu",                          tu }, // (ticket TU2; MU1) two-user scheduling, the effective values
     };
     props["prompt_graphs"] = fnfl_prompt_graphs();  // APF2: the prompt path's unit graphs switch
+    props["fnfl"] = json {
+        { "kv_format",       meta.fnfl_kv_format       },
+        { "draft_kv_format", meta.fnfl_draft_kv_format },
+        { "index_format",    meta.fnfl_index_format    },
+        { "prompt_chunk",    meta.fnfl_prompt_chunk    },
+    };
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;

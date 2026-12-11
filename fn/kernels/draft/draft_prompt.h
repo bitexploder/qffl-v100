@@ -54,6 +54,10 @@ struct kvp_args {
     // plane pos0 + rope_off + t (text: the slot's offset); its cell stays pos0 + t
     int32_t         rope_off = 0;
     const int32_t * planes   = nullptr;
+    // QFFL-KVM1 K4: Q8 draft KV: both set -> k_cache/v_cache hold int8 codes [cells][256] and these hold FP16 scales
+    uint16_t *      k_scale      = nullptr;
+    uint16_t *      v_scale      = nullptr;
+    int32_t         scale_stride = 64;
 };
 
 bool dcp_prepare(const kvp_args & a, void * stream);

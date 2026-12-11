@@ -115,6 +115,13 @@ bool pd_tc(const pt_args & a, void * stream);
 // power of two that brings its largest magnitude into [2^14, 2^15) (the range check: no row overflows or flushes for
 // its range), col_s[row] = 2^-e for pd_tc's col_scale (e = 0 for a zero row). A warp a row.
 bool pd_convert_bf16(const uint16_t * w, int32_t n, int32_t k, uint16_t * wt, float * col_s, void * stream);
+// QFFL-PF1 (P2): convert F32 activation rows [rows][ldx] -> scaled FP16 [rows][k] + row_s[rows] (2^-e), and
+// convert period-interleaved BF16 or raw GGUF Q8_0 PLE weights (w_lo/w_hi) -> scaled FP16 [n][k] + col_s[n] (2^-e)
+// so Layer-1 PLE key/value run on 8-warp Volta Tensor Cores (pd_tc) instead of SIMT FP32 pb_kernel.
+bool pd_convert_f32_rows(const float * x, int64_t ldx, int32_t rows, int32_t k, uint16_t * x16, float * row_s,
+                         void * stream);
+bool pd_convert_ple(const uint16_t * w_lo, const uint16_t * w_hi, int32_t period, int32_t half, int32_t n, int32_t k,
+                    bool q8, uint16_t * wt, float * col_s, void * stream);
 // APF1: pd_convert_bf16's col_s alone (the same exponent rule), for pq_tc's BF16 rows prepared once at load
 bool pd_bf16_scales(const uint16_t * w, int32_t n, int32_t k, float * col_s, void * stream);
 

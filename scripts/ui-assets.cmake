@@ -136,6 +136,17 @@ function(ui_validate_assets files in_dir)
         foreach(m ${missing})
             string(APPEND missing_list "    ${m}\n")
         endforeach()
+        # PR #7: a tree that fails validation is only fatal when an embedded UI was actually asked for.
+        if(NOT BUILD_UI)
+            message(WARNING
+                "UI: provisioned assets do not match what this build validates:\n${listing}"
+                "UI: missing required asset(s):\n${missing_list}"
+                "UI: no embedded UI was requested (LLAMA_BUILD_UI=OFF), so building without one. "
+                "Delete ${in_dir} to retry provisioning, or configure with -DLLAMA_USE_PREBUILT_UI=OFF "
+                "to skip provisioning.")
+            set(UI_ASSETS_UNUSABLE TRUE PARENT_SCOPE)
+            return()
+        endif()
         message(FATAL_ERROR
             "UI: current asset files:\n${listing}"
             "UI: missing required asset(s):\n${missing_list}"
@@ -196,6 +207,10 @@ function(emit_files dist_dir)
     file(REMOVE "${EMBED_STAMP}")
 
     ui_validate_assets("${assets}" "${dist_dir}")
+    if(UI_ASSETS_UNUSABLE)
+        # validation downgraded to a warning (no embedded UI requested): emit an empty table
+        set(assets "")
+    endif()
 
     set(embed_dir "${dist_dir}")
     set(use_gzip FALSE)

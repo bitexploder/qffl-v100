@@ -78,11 +78,17 @@ constexpr int32_t ratio = 4;        // cells a block (compress ratio of the QSA 
 constexpr int32_t top_blocks = 512; // indexer_top_k / ratio
 constexpr int32_t n_tail = ratio - 1;
 constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
-constexpr int32_t max_cells = 262144;
+constexpr int32_t max_cells = 1048576; // QFFL15: 1M single-slot context (18-bit block IDs)
 constexpr int32_t max_blocks = max_cells / ratio;
-constexpr int32_t tile_blocks = 32;            // blocks a tile: one warp, one lane a block
-constexpr int32_t n_chunk = head_dim * 4 / 16; // 16-byte chunks of a summary (F32)
-constexpr int32_t n_rot = 64;                  // rope.dimension_count; the rest of a row passes through
+constexpr int32_t default_ws_cells = 262144; // QFFL15: default dynamic workspace size (0 regression at 262K)
+constexpr int32_t tile_blocks = 32;               // blocks a tile: one warp, one lane a block
+constexpr int32_t n_chunk = head_dim * 4 / 16;    // 16-byte chunks of a summary (F32: 32)
+constexpr int32_t n_chunk_f16 = head_dim * 2 / 16;  // 16-byte chunks of a summary (F16: 16)
+constexpr int32_t key_ring_cells = 16;            // QFFL-KVM1 K1: 16-cell BF16 raw index key ring (3+5=8 < 16)
+constexpr uint32_t key_ring_mask = key_ring_cells - 1;
+constexpr int32_t key_ring_bytes = key_ring_cells * head_dim * 2;  // 4,096 B/layer
+constexpr int32_t tail_keys_bytes = n_tail * head_dim * 2;         // 768 B/layer (BG3/state_blob tail keys)
+constexpr int32_t n_rot = 64;                     // rope.dimension_count; the rest of a row passes through
 constexpr float rope_freq_base = 10000000.0f;
 
 // The rope of the indexer (IMROPE, sections 11, 11, 10, 0, all positions equal for text). theta_scale is
@@ -100,7 +106,7 @@ constexpr int32_t max_row_words = 2 + top_blocks + n_tail; // the longest row bo
 int32_t row_words(int32_t q);                              // the body of the row at position q: 2 + K + tail words
 int32_t body_offset(int32_t depth, int32_t t);             // row t's byte offset (t = B: the total bytes)
 int32_t body_words(int32_t depth, int32_t rows);           // the whole body, at most max_rows * max_row_words
-size_t summary_bytes(int32_t n_blocks);                    // whole tiles
+size_t summary_bytes(int32_t n_blocks, bool f16 = false);  // whole tiles (16,384 B F32 or 8,192 B F16)
 
 // Which blocks hold a valid summary: blocks 0 .. n_valid - 1. A rollback marks blocks from first on stale; the runtime
 // then recomputes them with summary_update before they are scored again.
@@ -125,6 +131,14 @@ struct update_args {
     // its summary is roped at them (each rotation pair its IMROPE plane, fn/kernels/qsa/imrope.cuh) instead of at
     // 4b + rope_off; text planes are that position in every plane, so text's bits are unchanged (null: text)
     const int32_t * planes = nullptr;
+    // QFFL-KVM1 K1: nonzero ring_mask indexes keys at (c & ring_mask) * head_dim; optional ik/new_first/n_new feeds
+    // prompt cells >= new_first directly from bf16_rn(ik) without a full-history raw key buffer
+    uint32_t ring_mask = 0;
+    const float * ik = nullptr;
+    int32_t new_first = 0;
+    int32_t n_new = 0;
+    // QFFL-KVM1 K5: store summaries as tiled FP16 (8,192 B/tile) instead of tiled F32 (16,384 B/tile)
+    bool f16_summaries = false;
 };
 bool summary_update(const update_args & a, void * stream);
 
@@ -151,6 +165,10 @@ struct round_update_args {
     // MUP1 piece 5: optional device word (the round descriptor's pos_off), read on the device: the slot's rotary
     // position offset, block b roped at 4b + *rope_off (null: 0)
     const int32_t * rope_off = nullptr;
+    // QFFL-KVM1 K1: nonzero ring_mask indexes keys at (c & ring_mask) * head_dim (0: full-history for ME6/tests)
+    uint32_t ring_mask = 0;
+    // QFFL-KVM1 K5: store summaries as tiled FP16 (8,192 B/tile)
+    bool f16_summaries = false;
 };
 bool summary_update(const round_update_args & a, void * stream);
 // FMS2 (build item 2, the joint catch-up): the round form of lanes 2 .. 4 in one launch, lane u on a[u] with *rows[u]
@@ -160,20 +178,24 @@ bool summary_update(const round_update_args & a, void * stream);
 // joint verify round's R = d + 1, 1 .. max_rows; FMS13), on the grid of max_rows (warps past a lane's cells exit).
 bool summary_update_lanes(int32_t lanes, const round_update_args * a, const int32_t * const * rows, void * stream);
 
-// Scratch of select(), reused across layers and rounds; carve() lays it out in one allocation of workspace_bytes().
+// Scratch of select(), reused across layers and rounds; carve() lays it out in one allocation of workspace_bytes(n_cells).
 struct workspace {
-    uint32_t * keys;  // [max_rows][max_blocks] the selection key of every block
-    uint32_t * best1; // [max_rows][tiles] each tile's best key
-    uint32_t * best2; // [max_rows][tiles] its second
-    uint16_t * lanes; // [max_rows][tiles] their lanes (low byte best, high byte second; 0xff: none)
-    uint32_t * error; // [1] nonzero after a failed self-check; cleared by the caller
-    uint32_t * stats; // [max_rows][n_stats] each row's selection path in the last select() (tests and benches)
+    uint32_t * keys = nullptr;   // [max_rows][ws_blocks] the selection key of every block
+    uint32_t * best1 = nullptr;  // [max_rows][ws_tiles] each tile's best key
+    uint32_t * best2 = nullptr;  // [max_rows][ws_tiles] its second
+    uint16_t * lanes = nullptr;  // [max_rows][ws_tiles] their lanes (low byte best, high byte second; 0xff: none)
+    uint32_t * error = nullptr;  // [1] nonzero after a failed self-check; cleared by the caller
+    uint32_t * stats = nullptr;  // [max_rows][n_stats] each row's selection path in the last select() (tests and benches)
+    int32_t ws_blocks = 0;       // stride of keys per row (multiple of tile_blocks, <= max_blocks)
+    int32_t ws_tiles = 0;        // stride of best1/best2/lanes per row (ws_blocks / tile_blocks)
 };
-// stats: listed blocks counted, T1's bin (or -1), failing tiles, 16-bit counts used (1/0), T2's bin count, 9-bit
+// stats: listed blocks counted, T1's bin (or -1), failing tiles, 32-bit counts used (1), T2's bin count, 9-bit
 // passes, the bin one warp finished (0 when a pass left one value), 1 when the row selected (more than 512 blocks)
 constexpr int32_t n_stats = 8;
-size_t workspace_bytes();
-workspace carve(void * base);
+int32_t ws_blocks_of(int32_t n_cells);
+int32_t ws_tiles_of(int32_t n_cells);
+size_t workspace_bytes(int32_t n_cells = default_ws_cells);
+workspace carve(void * base, int32_t n_cells = default_ws_cells);
 
 struct select_args {
     const float * summaries; // tiled F32: every block a row sees whole, (depth + B) / 4 of them, valid (the runtime's
@@ -193,6 +215,8 @@ struct select_args {
     // MUP1 piece 5: optional device word (the round descriptor's pos_off): row t's query is roped at depth + t +
     // q_ahead + *rope_off (null: 0); the visible blocks and tail stay on cells
     const int32_t * rope_off = nullptr;
+    // QFFL-KVM1 K5: read tiled FP16 summaries (half DRAM traffic)
+    bool f16_summaries = false;
 };
 // Both launches are always enqueued, so one captured pair serves every depth: launch 1 (score) returns at once when no
 // row sees more than 512 whole blocks, and its grid is sized for max_cells (a CTA past the depth's tiles exits). A

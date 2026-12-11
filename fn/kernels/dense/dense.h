@@ -232,7 +232,7 @@ bool product_gated(int32_t rows, const product_args & a, const int32_t * gate, i
 // (row b = R u + i), and the forms are keyed on U R: the integer step at up to 10 rows, FP16 (dense_f16) at 12 or more,
 // BF16's shared wide form at up to 15 and its per-lane form above.
 constexpr int32_t lane_rows = max_rows;
-constexpr int32_t max_lanes = 4;
+constexpr int32_t max_lanes = 8;
 constexpr int32_t max_joint_rows = lane_rows * max_lanes;
 constexpr int32_t max_lane_mats = 2; // matrices with lane outputs (joint_args::out)
 

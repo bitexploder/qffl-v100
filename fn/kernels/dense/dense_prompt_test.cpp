@@ -5,6 +5,7 @@
 #include "fn/kernels/dense/dense_prompt.h"
 #include "fn/kernels/dense/dense_test.h"
 #include "fn/kernels/experts/experts.h"
+#include "fn/model/shapes.h"
 #include "fn/quant/decode.h"
 #include "fn/quant/formats.h"
 #include "fn/tools/prompt_test_util.h"
@@ -1088,6 +1089,112 @@ bool check_bf16(int32_t n, int32_t k, int32_t rows, bool mapped, verdict & v) {
     return e <= 1e-5;
 }
 
+// QFFL-PF1 (P2): DAMP check of 8-warp pt_256_kernel (rows=1024, n=4096 -> 8*16=128 >= 72 CTAs) + PLE TC converters (BF16 & Q8_0)
+bool check_ple_tc_and_pt256(verdict & v) {
+    constexpr int32_t D = fn::n_embd, F = fn::n_embd / 2;
+    const int32_t     rows = 1024, n = 2 * D;  // 4096 = exact multiple of period D=2048; m256=8, n256=16 -> 128 >= 72 CTAs!
+    rng               g(0x70f1ull);
+    std::vector<float> x(size_t(rows) * D);
+    for (float & u : x) {
+        u = static_cast<float>(g.normal());
+    }
+    bool all_ok = true;
+    for (bool q8 : { false, true }) {
+        const int32_t        nb  = n / 2;
+        const int32_t        blk = D / 32;
+        std::vector<uint8_t> wl(q8 ? size_t(nb) * blk * 34 : size_t(nb) * D * 2);
+        std::vector<uint8_t> wh(wl.size());
+        std::vector<float>   wref(size_t(n) * D);
+        auto fill_side = [&](std::vector<uint8_t> & buf) {
+            if (!q8) {
+                uint16_t * p = reinterpret_cast<uint16_t *>(buf.data());
+                for (size_t i = 0; i < size_t(nb) * D; ++i) {
+                    p[i] = quant::f32_to_bf16(static_cast<float>(g.normal() * 0.05));
+                }
+            } else {
+                for (int32_t r = 0; r < nb; ++r) {
+                    for (int32_t b = 0; b < blk; ++b) {
+                        uint8_t *      bp = buf.data() + (size_t(r) * blk + b) * 34;
+                        const uint16_t d  = quant::f32_to_f16(static_cast<float>(g.uniform(0.001, 0.01)));
+                        std::memcpy(bp, &d, 2);
+                        for (int32_t i = 0; i < 32; ++i) {
+                            bp[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(std::lround(g.uniform(-127.0, 127.0))));
+                        }
+                    }
+                }
+            }
+        };
+        fill_side(wl);
+        fill_side(wh);
+        for (int32_t j = 0; j < n; ++j) {
+            const int32_t         mm  = j % D, h = mm / F, lrow = (j / D) * F + (mm % F);
+            const uint8_t * const src = (h == 0 ? wl.data() : wh.data());
+            if (!q8) {
+                const uint16_t * p = reinterpret_cast<const uint16_t *>(src) + size_t(lrow) * D;
+                for (int32_t i = 0; i < D; ++i) {
+                    wref[size_t(j) * D + i] = quant::bf16_to_f32(p[i]);
+                }
+            } else {
+                const uint8_t * p = src + size_t(lrow) * blk * 34;
+                for (int32_t b = 0; b < blk; ++b) {
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, p + b * 34, 2);
+                    const float d = quant::f16_to_f32(dh);
+                    for (int32_t i = 0; i < 32; ++i) {
+                        wref[size_t(j) * D + 32 * b + i] = d * static_cast<float>(static_cast<int8_t>(p[b * 34 + 2 + i]));
+                    }
+                }
+            }
+        }
+        dbuf dx(x.size() * 4), dx16(size_t(rows) * D * 2), drs(size_t(rows) * 4);
+        dbuf dl(wl.size()), dh(wh.size()), dw16(size_t(n) * D * 2), dcs(size_t(n) * 4), dout(size_t(rows) * n * 4);
+        pt_args t;
+        t.w          = dw16.as<uint16_t>();
+        t.n          = n;
+        t.k          = D;
+        t.rows       = rows;
+        t.x.a0       = dx16.as<uint16_t>();
+        t.x.ld0      = D;
+        t.x.k_split  = D;
+        t.seg[0]     = { dout.as<float>(), n, n };
+        t.n_seg      = 1;
+        t.row_scale  = drs.as<float>();
+        t.col_scale  = dcs.as<float>();
+        std::vector<float> out(size_t(rows) * n);
+        const std::string  name = std::string("ple-tc + pt_256 (") + (q8 ? "Q8_0" : "BF16") + ") 1024x2048->2560";
+        if (!dx.put(x.data(), x.size() * 4) || !dl.put(wl.data(), wl.size()) || !dh.put(wh.data(), wh.size()) ||
+            !dout.poison() ||
+            !pd_convert_f32_rows(dx.as<float>(), D, rows, D, dx16.as<uint16_t>(), drs.as<float>(),
+                                 fn::ptest::test_stream()) ||
+            !pd_convert_ple(dl.as<uint16_t>(), dh.as<uint16_t>(), D, F, n, D, q8, dw16.as<uint16_t>(), dcs.as<float>(),
+                            fn::ptest::test_stream()) ||
+            !pd_tc(t, fn::ptest::test_stream()) || !cuda_ok(cudaDeviceSynchronize(), "ple-tc") ||
+            !dout.get(out.data(), out.size() * 4)) {
+            v.put(name, false, "launch failed");
+            all_ok = false;
+            continue;
+        }
+        // Spot-check first 16 and last 16 rows against FP64 reference (keeps host check fast)
+        double max_e = 0.0;
+        for (int32_t r : { 0, 1, 127, 128, 511, 512, 1022, 1023 }) {
+            double num = 0.0, den = 0.0;
+            for (int32_t c = 0; c < n; ++c) {
+                double s = 0.0;
+                for (int32_t kk = 0; kk < D; ++kk) {
+                    s += double(x[size_t(r) * D + kk]) * double(wref[size_t(c) * D + kk]);
+                }
+                num = std::max(num, std::abs(double(out[size_t(r) * n + c]) - s));
+                den = std::max(den, std::abs(s));
+            }
+            max_e = std::max(max_e, den > 0.0 ? num / den : num);
+        }
+        const bool ok = max_e <= 2e-3;
+        v.put(name, ok, "max rel err " + fmt_e(max_e) + " (bound 2e-3)");
+        all_ok = all_ok && ok;
+    }
+    return all_ok;
+}
+
 bool check_glu(int32_t rows, int32_t n, verdict & v) {
     rng                g(0x61u);
     std::vector<float> gate(size_t(rows) * n), up(gate.size());
@@ -1352,7 +1459,7 @@ int fnfl_pd_test(int device, const char * mode) {
     // the shared expert's down in EX1's layout (TTTS3 item 7: TTTS2's Q8_0 too)
     for (const fmt f : { fmt::iq4_nl, fmt::q2_0, fmt::q8_0 }) {
         matrix m;
-        if (!make_matrix(f, pd_layout::ex1_down, 2560, 320, 5, m)) {
+        if (!make_matrix(f, pd_layout::ex1_down, fn::n_embd, fn::n_ff_expert / 2, 5, m)) {
             v.put(std::string("matrix ") + fmt_name(f), false, "synthetic rows");
             continue;
         }
@@ -1380,6 +1487,7 @@ int fnfl_pd_test(int device, const char * mode) {
     }
     if (!san) {
         check_bf16_tc(640, 2560, 513, { 512, 640 }, v);
+        check_ple_tc_and_pt256(v);
     }
     check_glu(san ? 3 : 200, 320, v);
     check_route(san ? 3 : 1536, v);

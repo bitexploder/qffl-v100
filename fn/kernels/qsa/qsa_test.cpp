@@ -1,6 +1,7 @@
 #include "fn/kernels/qsa/qsa_test.h"
 
 #include "fn/kernels/qsa/qsa.h"
+#include "fn/kernels/qsa/qsa_prompt.h"
 #include "fn/model/shapes.h"
 #include "fn/quant/formats.h"
 #include "fn/tools/test_cuda.h"
@@ -316,8 +317,12 @@ case_data make_synthetic(int32_t depth, int32_t rows) {
         n_super = 64, super0 = 100, n_tie = 600, tie0 = 200, tie_stride = 3, n_anti = 800;
     } else if (nb >= 8192 && nb < 32768) {
         n_super = 128, super0 = 5000, n_tie = 600, tie0 = 7, tie_stride = 27, n_anti = 4000;
-    } else if (nb >= 32768) {
+    } else if (nb >= 32768 && nb <= 65536) {
         n_super = 256, super0 = 30000, n_tie = 600, tie0 = 11, tie_stride = 80, n_anti = 10000;
+    } else if (nb > 65536) {
+        // QFFL15: place SUPER and TIE blocks strictly above 65,535 (up to 262,143) to exercise 18-bit IDs
+        n_super = 256, super0 = nb - 400, n_tie = 600, tie0 = 65540, tie_stride = std::max((nb - 66000) / 605, 1),
+        n_anti = 10000;
     }
     for (int32_t i = 0; i < n_super && super0 + i < nb; ++i) {
         kind[int64_t(super0) + i] = SUPER;
@@ -527,12 +532,12 @@ struct device_case {
         qv(c.qv.size()),
         k_norm(HD),
         q_norm(HD),
-        ws_mem(q::workspace_bytes()),
+        ws_mem(q::workspace_bytes(q::max_cells)),
         body(static_cast<size_t>(q::body_words(c.depth, c.rows))),
         offsets(static_cast<size_t>(c.rows) + 1),
         depth(1),
         off(1),
-        ws(q::carve(ws_mem.p)) {}
+        ws(q::carve(ws_mem.p, q::max_cells)) {}
 
     bool ready() const {
         return keys.p && summaries.p && qv.p && k_norm.p && q_norm.p && ws_mem.p && body.p && offsets.p && depth.p &&
@@ -542,17 +547,17 @@ struct device_case {
     bool upload() {
         return keys.put(cd.keys, st) && qv.put(cd.qv, st) && depth.put(std::vector<int32_t>{ cd.depth }, st) &&
                off.put(std::vector<int32_t>{ cd.off }, st) && k_norm.put(cd.k_norm, st) && q_norm.put(cd.q_norm, st) &&
-               cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(), st), "workspace") &&
+               cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(q::max_cells), st), "workspace") &&
                // the tiles' lists as a deeper earlier call would leave them: the largest key everywhere, so a select that
                // reads a list launch 1 did not write this time takes junk
                cuda_ok(cudaMemsetAsync(ws.best1, 0xff,
-                                       static_cast<size_t>(q::max_rows) * q::max_blocks / q::tile_blocks * 4, st),
+                                       static_cast<size_t>(q::max_rows) * static_cast<size_t>(ws.ws_tiles) * 4, st),
                        "stale lists") &&
                cuda_ok(cudaMemsetAsync(ws.best2, 0xff,
-                                       static_cast<size_t>(q::max_rows) * q::max_blocks / q::tile_blocks * 4, st),
+                                       static_cast<size_t>(q::max_rows) * static_cast<size_t>(ws.ws_tiles) * 4, st),
                        "stale lists") &&
                cuda_ok(cudaMemsetAsync(ws.lanes, 0x05,
-                                       static_cast<size_t>(q::max_rows) * q::max_blocks / q::tile_blocks * 2, st),
+                                       static_cast<size_t>(q::max_rows) * static_cast<size_t>(ws.ws_tiles) * 2, st),
                        "stale lists") &&
                cuda_ok(cudaMemsetAsync(summaries.p, 0, summaries.n * 4, st), "summaries");
     }
@@ -962,10 +967,238 @@ bool run_case(const case_data & cd, cudaStream_t st, const oracle & orc, checker
     return true;
 }
 
+// QFFL-KVM1 K1 & K5: 16-cell BF16 ring bitwise parity vs full-history + B=5 rollback + FP16 summary parity & QI-11
+bool run_ring_and_f16_checks(cudaStream_t st, checker & ck, bool f16_summaries) {
+    // 1. 16-cell ring bitwise parity across pos0 % 4 in {0..3}, n in {1, 2, 3, 4, 5, 16, 4096}
+    constexpr int32_t pool_cells = 4096 + 32;
+    const case_data   base       = make_synthetic(pool_cells - 1, 1);
+    std::vector<float> base_f32(base.keys.size());
+    for (size_t i = 0; i < base.keys.size(); ++i) {
+        base_f32[i] = fn::quant::bf16_to_f32(base.keys[i]);
+    }
+    dev_buf<uint16_t> d_full(base.keys.size()), d_ring(size_t(q::key_ring_cells) * HD);
+    dev_buf<float>    d_full_f32(base_f32.size()), d_kn(HD), d_ref(q::summary_bytes(pool_cells / R, false) / 4),
+        d_got(q::summary_bytes(pool_cells / R, false) / 4);
+    if (!d_full.put(base.keys, st) || !d_full_f32.put(base_f32, st) || !d_kn.put(base.k_norm, st)) {
+        return false;
+    }
+    int32_t n_ring = 0, ring_bad = 0;
+    for (const int32_t pos0 : {0, 1, 2, 3, 12, 13, 14, 15, 256, 257, 258, 259}) {
+        for (const int32_t n : {1, 2, 3, 4, 5, 16, 4096}) {
+            if (pos0 + n > pool_cells) {
+                continue;
+            }
+            const int32_t b0 = pos0 / R, b1 = (pos0 + n) / R, cnt = b1 - b0;
+            const int32_t tail0 = pos0 % R, tail1 = (pos0 + n) % R;
+            std::vector<uint16_t> h_ring(size_t(q::key_ring_cells) * HD, 0x3c00u);
+            for (int32_t r = 0; r < tail0; ++r) {
+                const uint32_t slot = uint32_t(pos0 - tail0 + r) & q::key_ring_mask;
+                std::memcpy(&h_ring[size_t(slot) * HD], &base.keys[size_t(pos0 - tail0 + r) * HD], size_t(HD) * 2);
+            }
+            if (!d_ring.put(h_ring, st) ||
+                !cuda_ok(cudaMemsetAsync(d_ref.p, 0, d_ref.n * 4, st), "ring ref zero") ||
+                !cuda_ok(cudaMemsetAsync(d_got.p, 0, d_got.n * 4, st), "ring got zero")) {
+                return false;
+            }
+            if (cnt > 0) {
+                q::update_args uref = {d_full.p, d_kn.p, d_ref.p, b0, cnt, q::model_rope(), 0};
+                q::update_args ur   = {d_ring.p, d_kn.p, d_got.p, b0, cnt, q::model_rope(), 0};
+                ur.ring_mask        = q::key_ring_mask;
+                ur.ik               = d_full_f32.p + size_t(pos0) * HD;
+                ur.new_first        = pos0;
+                ur.n_new            = n;
+                if (!q::summary_update(uref, st) || !q::summary_update(ur, st)) {
+                    return false;
+                }
+            }
+            if (!q::qsp_tail_keys(n, pos0, d_full_f32.p + size_t(pos0) * HD, d_ring.p, q::key_ring_mask, st) ||
+                !cuda_ok(cudaStreamSynchronize(st), "ring sync")) {
+                return false;
+            }
+            std::vector<float>    s_ref, s_got;
+            std::vector<uint16_t> r_got;
+            if (!d_ref.get(s_ref, d_ref.n, st) || !d_got.get(s_got, d_got.n, st) ||
+                !d_ring.get(r_got, d_ring.n, st)) {
+                return false;
+            }
+            bool match = memcmp(s_ref.data(), s_got.data(), s_ref.size() * 4) == 0;
+            for (int32_t r = 0; r < tail1 && match; ++r) {
+                const int32_t  pos  = (pos0 + n) - tail1 + r;
+                const uint32_t slot = uint32_t(pos) & q::key_ring_mask;
+                match = memcmp(&r_got[size_t(slot) * HD], &base.keys[size_t(pos) * HD], size_t(HD) * 2) == 0;
+            }
+            ++n_ring;
+            ring_bad += match ? 0 : 1;
+            ck.expect(match, "ring parity pos0=" + std::to_string(pos0) + " n=" + std::to_string(n));
+        }
+    }
+    // 2. B=5 speculative rollback to every j in {0..5} across pos0 % 4 in {0..3}
+    int32_t n_rb = 0, rb_bad = 0;
+    for (int32_t pos0 = 16; pos0 < 20; ++pos0) {
+        for (int32_t j = 0; j <= 5; ++j) {
+            const int32_t         tail0 = pos0 % R;
+            std::vector<uint16_t> h_ring(size_t(q::key_ring_cells) * HD, 0);
+            for (int32_t r = 0; r < tail0; ++r) {
+                const uint32_t slot = uint32_t(pos0 - tail0 + r) & q::key_ring_mask;
+                std::memcpy(&h_ring[size_t(slot) * HD], &base.keys[size_t(pos0 - tail0 + r) * HD], size_t(HD) * 2);
+            }
+            dev_buf<int32_t> d_pos(1);
+            if (!d_ring.put(h_ring, st) || !d_pos.put(std::vector<int32_t>{pos0}, st) ||
+                !cuda_ok(cudaMemsetAsync(d_got.p, 0, d_got.n * 4, st), "rb got zero")) {
+                return false;
+            }
+            q::round_update_args ru;
+            ru.keys      = d_ring.p;
+            ru.k_norm    = d_kn.p;
+            ru.summaries = d_got.p;
+            ru.rope      = q::model_rope();
+            ru.ik        = d_full_f32.p + size_t(pos0) * HD;
+            ru.depth     = d_pos.p;
+            ru.rows      = 5;
+            ru.max_cells = pool_cells;
+            ru.ring_mask = q::key_ring_mask;
+            if (!q::summary_update(ru, st) || !cuda_ok(cudaStreamSynchronize(st), "rb spec")) {
+                return false;
+            }
+            // Rollback to pos0 + j, overwrite 4 fresh keys from offset 500..503
+            const int32_t pos1 = pos0 + j;
+            if (!d_pos.put(std::vector<int32_t>{pos1}, st)) {
+                return false;
+            }
+            ru.ik   = d_full_f32.p + size_t(500) * HD;
+            ru.rows = 4;
+            if (!q::summary_update(ru, st) || !cuda_ok(cudaStreamSynchronize(st), "rb post")) {
+                return false;
+            }
+            // Build clean linear reference for [pos0 - tail0 .. pos1) + 4 fresh keys
+            std::vector<uint16_t> lin(size_t(pos1 + 4) * HD, 0);
+            std::memcpy(lin.data(), base.keys.data(), size_t(pos1) * HD * 2);
+            std::memcpy(&lin[size_t(pos1) * HD], &base.keys[size_t(500) * HD], size_t(4) * HD * 2);
+            dev_buf<uint16_t> d_lin(lin.size());
+            if (!d_lin.put(lin, st) || !cuda_ok(cudaMemsetAsync(d_ref.p, 0, d_ref.n * 4, st), "rb ref zero")) {
+                return false;
+            }
+            const int32_t  b0 = pos0 / R, b1 = (pos1 + 4) / R;
+            q::update_args uref = {d_lin.p, d_kn.p, d_ref.p, b0, b1 - b0, q::model_rope(), 0};
+            if (!q::summary_update(uref, st) || !cuda_ok(cudaStreamSynchronize(st), "rb ref")) {
+                return false;
+            }
+            std::vector<float>    s_ref, s_got;
+            std::vector<uint16_t> r_got;
+            if (!d_ref.get(s_ref, d_ref.n, st) || !d_got.get(s_got, d_got.n, st) ||
+                !d_ring.get(r_got, d_ring.n, st)) {
+                return false;
+            }
+            bool match = true;
+            for (int32_t b = b0; b < b1 && match; ++b) {
+                for (int32_t e = 0; e < HD && match; ++e) {
+                    const size_t idx = size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4);
+                    match            = memcmp(&s_ref[idx], &s_got[idx], 4) == 0;
+                }
+            }
+            const int32_t tail1 = (pos1 + 4) % R;
+            for (int32_t r = 0; r < tail1 && match; ++r) {
+                const int32_t  pos  = pos1 + 4 - tail1 + r;
+                const uint32_t slot = uint32_t(pos) & q::key_ring_mask;
+                match = memcmp(&r_got[size_t(slot) * HD], &lin[size_t(pos) * HD], size_t(HD) * 2) == 0;
+            }
+            ++n_rb;
+            rb_bad += match ? 0 : 1;
+            ck.expect(match, "ring B=5 rollback pos0=" + std::to_string(pos0) + " j=" + std::to_string(j));
+        }
+    }
+    printf("  QFFL-KVM1 16-cell ring: %d/%d parity cases bitwise; %d/%d B=5 rollback cases bitwise\n", n_ring - ring_bad,
+           n_ring, n_rb - rb_bad, n_rb);
+
+    // 3. FP16 tiled summaries parity + QI-11 selection check (including QFFL15 > 262K & 1M cells)
+    const std::vector<int32_t> f16_depths =
+        f16_summaries ? std::vector<int32_t>{2051, 8192, 65536, 393216, 1048572} : std::vector<int32_t>{2051};
+    const std::vector<int32_t> f16_rows = f16_summaries ? std::vector<int32_t>{1, 4} : std::vector<int32_t>{1};
+    for (const int32_t d : f16_depths) {
+        const std::vector<int32_t> rows_here = d > 262144 ? std::vector<int32_t>{1} : f16_rows;
+        for (const int32_t b : rows_here) {
+            const case_data   cd    = make_synthetic(d, b);
+            const int32_t     n_kv  = d + b;
+            const int32_t     nb    = n_kv / R;
+            dev_buf<uint16_t> dk(cd.keys.size()), ds16(q::summary_bytes(nb, true) / 2);
+            dev_buf<float>    ds32(q::summary_bytes(nb, false) / 4), dkn(HD), dqn(HD), dqv(cd.qv.size());
+            const int32_t     ws_c  = std::max(n_kv, q::default_ws_cells);
+            dev_buf<uint8_t>  dws(q::workspace_bytes(ws_c));
+            dev_buf<uint32_t> db32(size_t(q::body_words(d, b))), db16(size_t(q::body_words(d, b)));
+            dev_buf<int32_t>  do32(size_t(b) + 1), do16(size_t(b) + 1), ddep(1);
+            if (!dk.put(cd.keys, st) || !dkn.put(cd.k_norm, st) || !dqn.put(cd.q_norm, st) || !dqv.put(cd.qv, st) ||
+                !ddep.put(std::vector<int32_t>{d}, st) ||
+                !cuda_ok(cudaMemsetAsync(ds32.p, 0, ds32.n * 4, st), "f32 sum zero") ||
+                !cuda_ok(cudaMemsetAsync(ds16.p, 0, ds16.n * 2, st), "f16 sum zero")) {
+                return false;
+            }
+            q::update_args u32 = {dk.p, dkn.p, ds32.p, 0, nb, q::model_rope(), 0};
+            q::update_args u16 = u32;
+            u16.summaries      = reinterpret_cast<float *>(ds16.p);
+            u16.f16_summaries  = true;
+            if (!q::summary_update(u32, st) || !q::summary_update(u16, st)) {
+                return false;
+            }
+            const q::workspace ws   = q::carve(dws.p, ws_c);
+            q::select_args     sa32 = {ds32.p, dqv.p, dqn.p, ddep.p, ws_c, q::model_rope(), ws, db32.p, do32.p};
+            q::select_args     sa16 = sa32;
+            sa16.summaries          = reinterpret_cast<float *>(ds16.p);
+            sa16.body               = db16.p;
+            sa16.offsets            = do16.p;
+            sa16.f16_summaries      = true;
+            if (!cuda_ok(cudaMemsetAsync(dws.p, 0, dws.n, st), "ws32") || !q::select(b, sa32, st) ||
+                !cuda_ok(cudaMemsetAsync(dws.p, 0, dws.n, st), "ws16") || !q::select(b, sa16, st) ||
+                !cuda_ok(cudaStreamSynchronize(st), "f16 select")) {
+                return false;
+            }
+            std::vector<float>    h32;
+            std::vector<uint16_t> h16;
+            std::vector<uint32_t> b32, b16;
+            std::vector<int32_t>  o32, o16;
+            if (!ds32.get(h32, ds32.n, st) || !ds16.get(h16, ds16.n, st) || !db32.get(b32, db32.n, st) ||
+                !db16.get(b16, db16.n, st) || !do32.get(o32, do32.n, st) || !do16.get(o16, do16.n, st)) {
+                return false;
+            }
+            size_t bad_el = 0;
+            for (int32_t bl = 0; bl < nb; ++bl) {
+                for (int32_t e = 0; e < HD; ++e) {
+                    const float    v32  = h32[size_t(bl / 32) * 4096 + size_t(e / 4) * 128 + size_t(bl % 32) * 4 + size_t(e % 4)];
+                    const float    cl   = std::max(-65504.0f, std::min(65504.0f, v32));
+                    const uint16_t want = fn::quant::f32_to_f16(cl);
+                    const uint16_t got  = h16[size_t(bl / 32) * 4096 + size_t(e / 8) * 256 + size_t(bl % 32) * 8 + size_t(e % 8)];
+                    bad_el += got != want ? 1u : 0u;
+                }
+            }
+            ck.expect(bad_el == 0, "f16 summary elements d=" + std::to_string(d) + " bad=" + std::to_string(bad_el));
+            std::vector<int> moved;
+            int32_t max_blk16 = -1;
+            for (int32_t t = 0; t < b; ++t) {
+                const std::set<int32_t> s32 = blocks_of(b32, o32[size_t(t)]);
+                const std::set<int32_t> s16 = blocks_of(b16, o16[size_t(t)]);
+                if (!s16.empty()) {
+                    max_blk16 = std::max(max_blk16, *s16.rbegin());
+                }
+                int                     mv  = 0;
+                for (const int32_t id : s32) {
+                    mv += s16.count(id) == 0 ? 1 : 0;
+                }
+                moved.push_back(mv);
+            }
+            if (d > 262144) {
+                ck.expect(max_blk16 > 65535, "QFFL15 f16 >262K selected block ID > 65535 (max=" +
+                                                 std::to_string(max_blk16) + ")");
+            }
+            printf("  QFFL-KVM1 f16 summaries d=%d B=%d: %zu bad elements, max_blk=%d, QI-11 blocks moved vs f32=%s\n",
+                   d, b, bad_el, max_blk16, json_list(moved).c_str());
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std::vector<int32_t> & rows_in,
-                  const std::string & fixture) {
+                  const std::string & fixture, bool f16_summaries) {
     if (!cuda_ok(cudaSetDevice(device), "cudaSetDevice")) {
         return 1;
     }
@@ -973,7 +1206,8 @@ int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std:
     if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "properties")) {
         return 1;
     }
-    printf("# qa-test: %s, sm_%d%d, %d SMs\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    printf("# qa-test: %s, sm_%d%d, %d SMs%s\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+           f16_summaries ? ", index_format=f16" : "");
     const std::vector<int32_t> depths =
         depths_in.empty() ? std::vector<int32_t>{0, 4, 2051, 8192, 65536, 196608} : depths_in;
     const std::vector<int32_t> rows = rows_in.empty() ? std::vector<int32_t>{1, 3, 4} : rows_in;
@@ -983,7 +1217,7 @@ int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std:
     }
     const oracle orc = {st};
     checker ck;
-    bool ok = true;
+    bool ok = run_ring_and_f16_checks(st, ck, f16_summaries);
     int n_cases = 0;
     for (const int32_t d : depths) {
         for (const int32_t b : rows) {
@@ -992,7 +1226,14 @@ int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std:
         }
     }
     if (depths_in.empty() && rows_in.empty()) {
+        // QFFL15: > 262K (393,216) and 1M (1,048,572) depths with 18-bit block IDs > 65,535 + 1M all-tie stress test
+        for (const int32_t d1m : {393216, 1048572}) {
+            ok = ok && run_case(make_synthetic(d1m, 1), st, orc, ck);
+            ++n_cases;
+        }
         ok = ok && run_case(make_all_tied(262140, 1), st, orc, ck);
+        ++n_cases;
+        ok = ok && run_case(make_all_tied(1048572, 1), st, orc, ck);
         ++n_cases;
         // MUP1 piece 5: a nonzero rotary offset (positive and negative), the CPU reference at cell + offset
         for (const auto & [d, b, x] : {

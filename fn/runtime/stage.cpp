@@ -992,17 +992,48 @@ int32_t leader::read_begin(int32_t                           slot,
     int32_t n_back = a.a;
     bool front_live = r == 0; // the leader's read is prepared (ended below if the read fails)
     if (r == 0 && n_back != n_processed) {
-        // BG3: the stages' restore points differ (each box chose from its own book): never the request's failure.
-        // Both drop the slot's checkpoints and read it from token 0, as the truncate path does when one box loses them
+        // BG3 / QFFL11b: the stages' restore points differ (e.g., one box evicted an older checkpoint under tighter RAM).
+        // First negotiate the highest common checkpoint min(front_pos, back_pos) in one bounded retry; if they still
+        // differ, drop the slot's checkpoints on both stages and read cleanly from token 0.
+        const int32_t front_pos = n_tokens - n_processed;
+        const int32_t back_pos  = n_tokens - n_back;
+        const int32_t common    = std::min(front_pos, back_pos);
+        if (common > 0) {
+            ctrl cr;
+            cr.op   = int32_t(op::read_restart);
+            cr.slot = slot;
+            cr.a    = common;
+            ack ra;
+            if (!command(cr, nullptr, ra, ctrl_timeout_s)) {
+                return -1;
+            }
+            const int32_t rr = ra.status == 0 ? e_->read_restart(slot, n_processed, common) : -1;
+            n_back           = ra.status == 0 ? ra.a : -1;
+            read_info ri;
+            e_->get_read_info(slot, ri);
+            front_live = ri.live;
+            if (ra.status != 0 || rr != 0) {
+                r = -1;
+            } else if (n_back == n_processed) {
+                fprintf(stderr,
+                        "FNFL split: slot %d: read_begin: negotiated common checkpoint %d (was front %d, back %d; %d "
+                        "tokens to read)\n",
+                        slot, n_tokens - n_processed, front_pos, back_pos, n_processed);
+                fflush(stderr);
+            }
+        }
+    }
+    if (r == 0 && n_back != n_processed) {
         const int32_t was_back = n_back, was_front = n_processed;
         ctrl cr;
         cr.op = int32_t(op::read_restart);
         cr.slot = slot;
+        cr.a = 0;
         ack ra;
         if (!command(cr, nullptr, ra, ctrl_timeout_s)) {
             return -1;
         }
-        const int32_t rr = ra.status == 0 ? e_->read_restart(slot, n_processed) : -1;
+        const int32_t rr = ra.status == 0 ? e_->read_restart(slot, n_processed, 0) : -1;
         n_back = ra.status == 0 ? ra.a : -1;
         read_info ri;
         e_->get_read_info(slot, ri);
@@ -3026,9 +3057,9 @@ bool follower::serve(std::string & why) {
                         break;
                     }
                     case op::read_restart: {
-                        // BG3: the slot's checkpoints dropped and its prepared read from token 0 (leader::read_begin)
+                        // BG3 / QFFL11b: c.a > 0 negotiates common checkpoint <= c.a; c.a == 0 restarts from token 0
                         int32_t np = 0;
-                        a.status = e_->read_restart(c.slot, np);
+                        a.status = e_->read_restart(c.slot, np, c.a);
                         a.a = np;
                         if (a.status != 0) {
                             set_why(a.why, sizeof a.why, e_->error());

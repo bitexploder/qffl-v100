@@ -5,6 +5,29 @@
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
+# PR #6: the engine resolves driver entry points with cudaGetDriverEntryPointByVersion (fn/model/kv_pool.cpp,
+# fn/runtime/cache_util.cpp, fn/runtime/target.cpp), an API introduced in the CUDA 12.5 runtime. Check the headers
+# this build actually selected rather than the toolkit CMake happened to find, so that a host with older cudart stops
+# here with the reason instead of dying mid-compile on an undeclared identifier.
+include(CheckCXXSourceCompiles)
+set(_fnfl_saved_required_includes ${CMAKE_REQUIRED_INCLUDES})
+list(APPEND CMAKE_REQUIRED_INCLUDES ${CUDAToolkit_INCLUDE_DIRS})
+check_cxx_source_compiles([[
+#include <cuda_runtime.h>
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12050
+#error "cudart headers older than 12.5"
+#endif
+int main() { return 0; }
+]] FNFL_HAS_CUDART_125)
+set(CMAKE_REQUIRED_INCLUDES ${_fnfl_saved_required_includes})
+if(NOT FNFL_HAS_CUDART_125)
+    message(FATAL_ERROR
+        "FNFL needs CUDA runtime headers 12.5 or newer: cudaGetDriverEntryPointByVersion is not declared in the "
+        "headers this build selected. Install a newer cudart, or point the build at headers you already have, e.g. "
+        "-DCMAKE_CXX_FLAGS=\"-isystem /path/to/cudart-12.8/include\" "
+        "-DCUDA_cudart_LIBRARY=/path/to/cudart-12.8/lib/libcudart.so.")
+endif()
+
 set(FNFL_WARNINGS -Wall -Wextra)
 set(FNFL_MODEL "qwen4_35b" CACHE STRING "QFFL model profile (qwen4_35b)")
 if (NOT FNFL_MODEL STREQUAL "qwen4_35b")
@@ -92,6 +115,10 @@ add_dependencies(fnfl-model fnfl-check-includes)
 
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
+    runtime/host_budget.cpp
+    runtime/host_budget.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h
     runtime/image_rows.cpp
     runtime/image_rows.h
     runtime/joint.cpp
@@ -176,6 +203,20 @@ add_dependencies(fnfl-link fnfl-check-includes)
 # test hooks compiled in (FNFL_LIFETIME, FNFL_TEST_HOOKS; never in serving). FNFL_SANITIZE on its own build directory:
 # address (ASan + UBSan, use-after-scope and use-after-return instrumented) or thread (TSan)
 set(FNFL_SANITIZE "" CACHE STRING "fnfl-safety's sanitizer: address, thread or empty")
+# QFFL13 (s7/s8): host-only unit tests for adaptive draft depth & gated n-gram draft chain (no GPU, no model)
+add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
+    runtime/adaptive_depth_test.cpp
+    runtime/adaptive_depth.h
+)
+target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
+add_executable(fnfl-chain-test EXCLUDE_FROM_ALL
+    runtime/cascade_chain_test.cpp
+    runtime/cascade_chain.h
+    runtime/cascade_ngram.h
+)
+target_include_directories(fnfl-chain-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp
     xchg/life.cpp
@@ -360,6 +401,14 @@ add_library(fnfl-kernels-dense STATIC
     kernels/act/act_warp.cuh
     kernels/gdn/gdn_conv.cuh
     kernels/dense/dense.cu
+    kernels/dense/dense_impl.cuh
+    kernels/dense/dense_joint_u2.cu
+    kernels/dense/dense_joint_u3.cu
+    kernels/dense/dense_joint_u4.cu
+    kernels/dense/dense_joint_u5.cu
+    kernels/dense/dense_joint_u6.cu
+    kernels/dense/dense_joint_u7.cu
+    kernels/dense/dense_joint_u8.cu
     kernels/dense/dense.h
     kernels/dense/dense_steps.h
     kernels/dense/dense_dec.cuh

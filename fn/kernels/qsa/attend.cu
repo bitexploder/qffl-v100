@@ -64,6 +64,7 @@ struct kargs {
     // k_cache and v_cache (kv_q8.cuh), after every field the BF16 launch reads
     uint16_t * k_scale;
     uint16_t * v_scale;
+    int32_t scale_stride;
 };
 
 // the launch's work at the round's depth, formed by every thread at the start (FC-RD1: the depth is read on the device)
@@ -204,14 +205,14 @@ __device__ __forceinline__ int8_t * codes_row(uint16_t * base, int64_t cell) {
 }
 
 // KV8: the lane's 8 values of the new cell's K or V row, quantized (kv8::quantize8: every lane takes part)
-__device__ __forceinline__ void put_q8(const float (&x)[8], uint16_t * cache, uint16_t * scale, int64_t cell,
-                                       int32_t lane) {
+__device__ __forceinline__ void put_q8(const float (&x)[8], uint16_t * cache, uint16_t * scale, int32_t scale_stride,
+                                       int64_t cell, int32_t lane) {
     uint2 codes;
     uint16_t sbits = 0;
     fn::qsa::kv8::quantize8(x, codes, sbits);
     reinterpret_cast<uint2 *>(codes_row(cache, cell))[lane] = codes;
     if ((lane & 7) == 0) {
-        scale[cell * fn::qsa::kv8::scale_stride + lane / 8] = sbits;
+        scale[cell * scale_stride + lane / 8] = sbits;
     }
 }
 
@@ -228,7 +229,7 @@ template <bool Q8> __device__ void prepare(const kargs & a, const plan & pl, int
     } else {
         const int64_t cell = static_cast<int64_t>(pl.depth) + t;
         if constexpr (Q8) {
-            put_q8(y, a.k_cache, a.k_scale, cell, lane);
+            put_q8(y, a.k_cache, a.k_scale, a.scale_stride, cell, lane);
         } else {
             reinterpret_cast<uint4 *>(a.k_cache + cell * head_dim)[lane] = pack_bf16(y);
         }
@@ -241,7 +242,7 @@ template <bool Q8> __device__ void prepare(const kargs & a, const plan & pl, int
         const float4 vb = __ldg(reinterpret_cast<const float4 *>(a.kv_v + t * head_dim) + 2 * lane + 1);
         const float v[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
         if constexpr (Q8) {
-            put_q8(v, a.v_cache, a.v_scale, cell, lane);
+            put_q8(v, a.v_cache, a.v_scale, a.scale_stride, cell, lane);
         } else {
             reinterpret_cast<uint4 *>(a.v_cache + cell * head_dim)[lane] = pack_bf16(v);
         }
@@ -319,7 +320,7 @@ struct cells8 {
     const int8_t * codes;
     const uint16_t * scale;
     const int32_t * cell; // smem: the unit's cells
-    int32_t w, lane, n_w, depth;
+    int32_t w, lane, n_w, depth, scale_stride;
 
     __device__ __forceinline__ kv8w load(int32_t k, bool defer, bool & deferred, uint32_t dep = 0) const {
         const int32_t c = k < n_w ? cell[w + n_cg * k] : -1;
@@ -329,7 +330,7 @@ struct cells8 {
         }
         const uint2 v =
             __ldcs(reinterpret_cast<const uint2 *>(codes + static_cast<int64_t>(c) * head_dim + 8 * lane + dep));
-        const uint32_t s = __ldcs(scale + static_cast<int64_t>(c) * fn::qsa::kv8::scale_stride + lane / 8 + dep);
+        const uint32_t s = __ldcs(scale + static_cast<int64_t>(c) * scale_stride + lane / 8 + dep);
         return kv8w{v.x, v.y, s};
     }
 };
@@ -371,7 +372,8 @@ template <> struct cells_of<true> {
                 w,
                 lane,
                 n_w,
-                depth};
+                depth,
+                a.scale_stride};
     }
 };
 
@@ -917,7 +919,7 @@ bool args_ok(int32_t rows, const args & a) {
              (a.k_f32 != nullptr && !aligned(a.k_f32, 16)) || !aligned(a.ws.q, 16) || !aligned(a.ws.acc, 16) ||
              !aligned(a.ws.ml, 8) || a.ws.ready == nullptr || a.ws.error == nullptr ||
              (a.k_scale == nullptr) != (a.v_scale == nullptr) || (a.k_scale != nullptr && a.shift != nullptr) ||
-             (a.k_scale != nullptr && (!aligned(a.k_scale, 2) || !aligned(a.v_scale, 2))));
+             (a.k_scale != nullptr && (!aligned(a.k_scale, 2) || !aligned(a.v_scale, 2) || a.scale_stride < 4)));
 }
 
 kargs kargs_of(int32_t rows, const args & a) {
@@ -950,6 +952,7 @@ kargs kargs_of(int32_t rows, const args & a) {
     k.shift = a.shift;
     k.k_scale = a.k_scale;
     k.v_scale = a.v_scale;
+    k.scale_stride = a.scale_stride;
     return k;
 }
 

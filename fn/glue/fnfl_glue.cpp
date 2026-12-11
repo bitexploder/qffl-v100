@@ -9,10 +9,12 @@
 #include "fn/model/model.h"
 #include "fn/model/prompt.h"
 #include "fn/model/shapes.h"
+#include "fn/model/state.h"
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/runtime/ple_host.h"
 #include "fn/runtime/runtime.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/runtime/stage.h"
 #include "fn/vision/image.h"
 #include "fn/xchg/link.h"
@@ -227,6 +229,10 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
             other += (other.empty() ? "" : " with ") + std::string(name);
         }
     }
+    if (c.single_resident >= 0 && !other.empty()) {
+        err = "--fnfl-single-resident cannot be combined with " + other;
+        return false;
+    }
     if (f == "q8" && !other.empty()) {
         err = "--fnfl-kv-format q8 serves resident TP on two cards (Config A) only: not with --fnfl-single-card, "
               "--fnfl-cached-tp or --fnfl-kv-host";
@@ -234,6 +240,36 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
     }
     out.q8 = f == "q8" || (f.empty() && other.empty());
     out.line = !f.empty() ? f : out.q8 ? "q8 (default)" : "bf16 (default: " + other + " has no q8)";
+    // QFFL-KVM1 K4: --fnfl-draft-kv-format auto|f16|q8
+    const std::string & df = c.draft_kv_format;
+    if (!df.empty() && df != "auto" && df != "f16" && df != "q8") {
+        err = "--fnfl-draft-kv-format is auto, f16 or q8, not '" + df + "'";
+        out.q8 = false;
+        return false;
+    }
+    if (df == "q8" && !other.empty()) {
+        err = "--fnfl-draft-kv-format q8 is not supported with " + other;
+        out.q8 = false;
+        return false;
+    }
+    out.draft_q8   = df == "q8" || ((df.empty() || df == "auto") && out.q8);
+    out.draft_line = (df == "q8" || df == "f16") ? df : (out.draft_q8 ? "q8 (auto)" : "f16 (auto)");
+    // QFFL-KVM1 K5: --fnfl-index-format f32|f16
+    const std::string & ixf = c.index_format;
+    if (!ixf.empty() && ixf != "f32" && ixf != "f16") {
+        err = "--fnfl-index-format is f32 or f16, not '" + ixf + "'";
+        out.q8 = false;
+        return false;
+    }
+    out.idx_f16    = ixf == "f16";
+    out.index_line = !ixf.empty() ? ixf : "f32 (default)";
+    // QFFL-KVM1 K3: --fnfl-prompt-chunk 2048|4096|8192
+    if (c.prompt_chunk != 2048 && c.prompt_chunk != 4096 && c.prompt_chunk != 8192) {
+        err = "--fnfl-prompt-chunk is 2048, 4096 or 8192, not " + std::to_string(c.prompt_chunk);
+        out.q8 = false;
+        return false;
+    }
+    out.prompt_chunk = c.prompt_chunk;
     return true;
 }
 
@@ -294,19 +330,40 @@ static void startup_ledger_one_card(const fn::model::model & m, const fn::runtim
 fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
     // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
     // configurations and the host KV serve one slot
+    const bool single_resident = params.config.single_resident >= 0;
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
+    if (single_resident && cached_cfg) {
+        err = "--fnfl-single-resident cannot be combined with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host";
+        return nullptr;
+    }
+    if (single_resident && (params.config.expert_pool_mib >= 0 || params.config.expert_cpu >= 0 ||
+                            params.config.device_cap_mib >= 0)) {
+        err = "--fnfl-single-resident has no expert cache or device cap: omit --fnfl-expert-pool-mib, "
+              "--fnfl-expert-cpu and --fnfl-device-cap-mib";
+        return nullptr;
+    }
     // TTTS1: the split (--fnfl-split-layer K) serves 1 to 8 slots on resident TP on each box
     const int32_t split_k    = params.config.split_layer;
+    if (split_k != 0 && single_resident) {
+        err = "--fnfl-split-layer is not supported with --fnfl-single-resident";
+        return nullptr;
+    }
     if (split_k != 0 && (split_k < 2 || split_k > fn::n_layer - 1 || cached_cfg)) {
         err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
               " on resident TP (not with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host); it is " +
               std::to_string(split_k);
         return nullptr;
     }
-    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
+    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 8;
     if (params.n_parallel < 1 || params.n_parallel > max_slots) {
         err = "FNFL serves 1 to " + std::to_string(max_slots) + " slots" + (split_k != 0 ? " on the split" : "") +
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
+        return nullptr;
+    }
+    // QFFL15: resident single-card mode serves 1..4 slots via shared VMM kv_pool (auto -np 1 when unset in server.cpp)
+    if (params.n_parallel > 4 && single_resident) {
+        err = "FNFL serves 1 to 4 slots with --fnfl-single-resident: the slot count is " +
+              std::to_string(params.n_parallel) + " (-np / --parallel)";
         return nullptr;
     }
     // MXMU1: two slots on one card with the host-backed KV; every other cached or host-KV launch serves one slot
@@ -339,6 +396,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         return nullptr;
     }
     const bool kv_q8 = kvc.q8;
+    const int32_t page_cells = fn::model::kv_page_cells_for(kvc.idx_f16);
     fnfl_gguf_meta g;
     if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
         return nullptr;
@@ -358,36 +416,40 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     meta.n_params = g.n_params;
     meta.size = g.size;
 
-    // one slot: the context, at most the training context and QSA indexer's 16-bit block limit (262,144 cells/slot).
-    // MU1: with more slots no split: the context is the shared KV pool's cells and every slot's logical context up to
-    // max_cells, so -np 4 -c 1048576 gives four 262,144-cell slots sharing a 1M-cell q8 KV pool.
+    // QFFL15: single-slot ceiling lifted to 1,048,576 cells (QSA 18-bit block IDs). When -c is omitted (<= 0),
+    // default to 262,144 cells so tight/1-card configs don't accidentally OOM trying to reserve 1M cells.
     const int32_t max_slot_cells = std::min(meta.n_ctx_train, fn::qsa::max_cells);
-    const int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : max_slot_cells;
-    meta.n_ctx_slot = std::min(n_ctx, max_slot_cells);
+    const int32_t default_ctx    = std::min(max_slot_cells, fn::qsa::default_ws_cells);
+    const int32_t n_ctx          = params.n_ctx > 0 ? params.n_ctx : default_ctx;
+    meta.n_ctx_slot              = std::min(n_ctx, max_slot_cells);
     if (params.n_parallel == 1 && n_ctx > max_slot_cells) {
-        fprintf(stderr, "FNFL: clamping single-slot context from %d to %d cells (QSA 16-bit indexer limit)\n",
+        fprintf(stderr, "FNFL: clamping single-slot context from %d to %d cells (QSA 18-bit indexer limit)\n",
                 n_ctx, max_slot_cells);
     }
     meta.n_slots = params.n_parallel;
-    if (params.n_parallel > 1 && !cached_cfg && meta.n_ctx_slot % fn::model::kv_page_cells != 0) {
+    meta.kv_format       = kv_q8 ? "q8" : "bf16";
+    meta.draft_kv_format = kvc.draft_q8 ? "q8" : "f16";
+    meta.index_format    = kvc.idx_f16 ? "f16" : "f32";
+    meta.prompt_chunk    = kvc.prompt_chunk;
+    if (params.n_parallel > 1 && !cached_cfg && meta.n_ctx_slot % page_cells != 0) {
         err = "FNFL with more than one slot (MU1) needs a context (-c) that is a multiple of " +
-              std::to_string(fn::model::kv_page_cells) + " cells (the KV pool's page); it is " +
+              std::to_string(page_cells) + " cells (the KV pool's page); it is " +
               std::to_string(meta.n_ctx_slot);
         return nullptr;
     }
     // KV8: in q8 the shared pool is the whole -c (up to the 8-bit cells' room), each slot's context still at most
     // the training context; in bf16 the pool stays a slot's
     const int32_t pool_cells = kv_q8 && params.n_parallel > 1 ? n_ctx : 0;
-    if (pool_cells % fn::model::kv_page_cells != 0) {
+    if (pool_cells % page_cells != 0) {
         err = "--fnfl-kv-format q8 with more than one slot needs a context (-c) that is a multiple of " +
-              std::to_string(fn::model::kv_page_cells) + " cells (the KV pool's page); it is " + std::to_string(n_ctx);
+              std::to_string(page_cells) + " cells (the KV pool's page); it is " + std::to_string(n_ctx);
         return nullptr;
     }
 
     fn::runtime::engine_config c;
     c.model_path = params.model_path;
-    const int32_t one = params.config.single_card;
-    const bool cached = one >= 0 || params.config.cached_tp;
+    const int32_t one = single_resident ? params.config.single_resident : params.config.single_card;
+    const bool cached = params.config.single_card >= 0 || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;
     std::string sv_text;
@@ -397,7 +459,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     fprintf(stderr, "FNFL: %s", sv_text.c_str());
     c.eager = sv.executor == "eager"; // ME3: --fnfl-expert-executor (the graphs unless eager)
     c.short_read = cached ? sv.short_read : 0;
-    c.prompt_chunk = sv.prompt_chunk;
+    c.prompt_chunk = std::min(sv.prompt_chunk, kvc.prompt_chunk);
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
         const fnfl_config cf = params.config;
         c.experts = [cf, sv](fn::model::model & mm, const fn::model::service_hook & hook,
@@ -426,7 +488,19 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     c.draft.on = true;
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
-    c.spec_d = params.config.spec_d;
+    c.spec_d                = params.config.spec_d;
+    c.cascade_ngram         = params.config.cascade_ngram;
+    c.cascade_cap           = params.config.cascade_cap;
+    c.cascade_mode          = params.config.cascade_mode;
+    c.cascade_chain         = params.config.cascade_chain;
+    c.cascade_chain_min_gen = params.config.cascade_chain_min_gen;
+    c.cascade_lead          = params.config.cascade_lead;
+    c.cascade_min_order     = params.config.cascade_min_order;
+    c.adaptive_d            = params.config.adaptive_d;
+    c.adaptive_window       = params.config.adaptive_window;
+    c.adaptive_cooldown     = params.config.adaptive_cooldown;
+    c.adaptive_margin       = params.config.adaptive_margin;
+    c.cascade_adaptive      = params.config.cascade_adaptive;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
     c.eog = params.eog_ids;
@@ -454,9 +528,29 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     lp.n_slots = params.n_parallel; // MU1
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
+    lp.draft_sparse = c.draft.attention == "sparse";
+    lp.draft_kv_q8  = kvc.draft_q8;
+    lp.idx_f16      = kvc.idx_f16;
+    lp.prompt_chunk = kvc.prompt_chunk;
     lp.pool_cells = pool_cells;
     lp.mmproj       = params.config.mmproj;  // VIS1 Stage B
     c.mmproj        = params.config.mmproj;
+    if (params.config.mmproj_host && !fnfl_mmproj_host(params.config)) {
+        err = "--fnfl-mmproj-host needs --mmproj";
+        return nullptr;
+    }
+    if (params.config.mmproj_host && split_k != 0) {
+        err = "--fnfl-mmproj-host is not supported with --fnfl-split-layer";
+        return nullptr;
+    }
+    if (params.config.mmproj_host_stream && !params.config.mmproj_host) {
+        err = "--fnfl-mmproj-host-stream needs --fnfl-mmproj-host";
+        return nullptr;
+    }
+    lp.mmproj_host       = fnfl_mmproj_host(params.config);
+    c.mmproj_host        = lp.mmproj_host;
+    c.mmproj_host_stream = fnfl_mmproj_host_stream(params.config);
+    c.vision_chunk       = params.config.mmproj_host_chunk;
     auto e          = std::make_unique<fnfl_engine>();
     if (split_k != 0) {
         // TTTS1: this box the front: layers 0 .. k - 1 (with the embeddings; the head and the draft are the back's)
@@ -471,9 +565,9 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         c.stage     = 1;
         c.stage_buf = e->split->buf.slot;
     }
-    fprintf(stderr, "FNFL: --fnfl-kv-format %s%s\n", kvc.line.c_str(),
-            kv_q8 ? "; KV8: int8 K and V codes, an FP16 scale a group of 64; the draft KV and index keys BF16/F16"
-                  : "");
+    fprintf(stderr,
+            "FNFL: --fnfl-kv-format %s; --fnfl-draft-kv-format %s; --fnfl-index-format %s; --fnfl-prompt-chunk %d\n",
+            kvc.line.c_str(), kvc.draft_line.c_str(), kvc.index_line.c_str(), kvc.prompt_chunk);
     if (!params.config.ple_table.empty() && !fn::runtime::ple_residency_parse(params.config.ple_table, lp.ple_table)) {
         err = "--fnfl-ple-table is lazy or full, not '" + params.config.ple_table + "'";
         return nullptr;
@@ -573,6 +667,37 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         meta.pool_page_cells = e->rt.test_model().pool->page_cells();
     } else if (params.n_parallel > 1) {
         startup_ledger_one_card(e->rt.test_model(), e->rt, lr); // MXMU1: no pool (each slot's KV its own)
+    } else if (single_resident) {
+        const fn::model::model & rm = e->rt.test_model();
+        int64_t kv_b = 0, dev_b = 0, host_b = 0;
+        for (const auto & rc : rm.state) {
+            const int64_t b = rc->plan.allocation(0) + rc->plan.allocation(1);
+            if (rc->buf[0].host()) {
+                host_b += b;
+            } else {
+                dev_b += b;
+                if (fn::model::pooled_class(rc->plan.name)) {
+                    kv_b += b;
+                }
+            }
+        }
+        const fn::runtime::target & tt = const_cast<fn::runtime::engine &>(e->rt).test_target(0);
+        const int64_t graphs_b = tt.graph_bytes(0) + tt.graph_bytes(1);
+        size_t f_now = 0, tot_now = 0;
+        cudaSetDevice(rm.device[0]);
+        cudaMemGetInfo(&f_now, &tot_now);
+        fprintf(stderr,
+                "FNFL: QFFL-1C ledger: device %d, -np 1, KV %s (%d cells): weights %.3f GiB "
+                "(%.2f / %.2f MiB logical cards), KV+index %.2f MiB, state dev %.2f MiB (non-KV %.2f MiB), "
+                "state host %.2f MiB, graphs %.1f MiB; free after load %.3f GiB, free after engine %.3f GiB "
+                "of %.3f GiB\n",
+                rm.device[0], kv_q8 ? "q8" : "bf16", c.n_ctx_slot,
+                double(rm.weight_alloc[0] + rm.weight_alloc[1]) / 1073741824.0,
+                double(rm.weight_alloc[0]) / 1048576.0, double(rm.weight_alloc[1]) / 1048576.0,
+                double(kv_b) / 1048576.0, double(dev_b) / 1048576.0, double(dev_b - kv_b) / 1048576.0,
+                double(host_b) / 1048576.0, double(graphs_b) / 1048576.0,
+                double(lr.free_after[0]) / 1073741824.0, double(f_now) / 1073741824.0,
+                double(tot_now) / 1073741824.0);
     }
     fflush(stderr);
     return e.release();
@@ -731,6 +856,68 @@ uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n) {
     return fn::think::utf8_entry(token, bytes, n);
 }
 
+int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
+        err = "state bytes: no such slot";
+        return -1;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: split pipeline does not carry blobs";
+        return -1;
+    }
+    return engine->rt.prefill_driver().state_bytes(engine->rt.test_target(slot), err);
+}
+
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
+        err = "state dump: no such slot";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: split pipeline does not carry blobs";
+        return FNFL_BAD_REQUEST;
+    }
+    return engine->rt.prefill_driver().state_dump(engine->rt.test_target(slot), static_cast<uint8_t *>(dst), bytes, err)
+               ? FNFL_OK
+               : FNFL_ERROR;
+}
+
+fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
+                             const int32_t * pfx, int64_t n_pfx, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || pfx == nullptr || n_pfx < 1) {
+        err = "state adopt: no such slot or prefix";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: split pipeline does not carry blobs";
+        return FNFL_BAD_REQUEST;
+    }
+    const std::vector<int32_t> tokens(pfx, pfx + size_t(n_pfx));
+    const fn::runtime::run_status st = engine->rt.state_adopt(slot, src, bytes, tokens);
+    if (st != fn::runtime::run_status::ok) {
+        err = engine->rt.error();
+    }
+    return to_status(st);
+}
+
+void fnfl_set_reclaim_hook(fnfl_engine * engine, fnfl_reclaim_cb cb, void * user) {
+    if (engine == nullptr || engine->split != nullptr) {
+        return;
+    }
+    if (cb == nullptr) {
+        engine->rt.set_reclaim_hook({});
+    } else {
+        engine->rt.set_reclaim_hook([cb, user](int32_t slot) { cb(slot, user); });
+    }
+}
+
+int64_t fnfl_state_cache_budget_bytes(const fnfl_engine * engine, int64_t user_cap_bytes, int64_t cur_bytes) {
+    if (engine == nullptr) {
+        return 0;
+    }
+    return fn::runtime::state_cache_book::effective_budget_bytes(engine->rt.host_budget(), user_cap_bytes, cur_bytes);
+}
+
 fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result) {
     result = fnfl_step_result();
     if (engine == nullptr) {
@@ -746,9 +933,16 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
         result.n_tokens = out.n_out;
         result.end      = out.end;
         think_of(engine, slot, result);
+        result.d               = out.d;
+        result.a               = out.a;
+        result.chain           = out.chain;
+        result.chain_committed = out.chain_committed;
+        result.chain_gated     = out.chain_gated;
         return to_status(out.st);
     }
-    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end));
+    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end, &result.d,
+                                                     &result.a, &result.chain, &result.chain_committed,
+                                                     &result.chain_gated));
     think_of(engine, slot, result);
     return st;
 }
@@ -756,7 +950,7 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
 fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t n, fnfl_step_result * results,
                             fnfl_status * status, std::string * errors) {
     if (engine == nullptr || slots == nullptr || results == nullptr || status == nullptr || errors == nullptr ||
-        n < 1 || n > 4) {
+        n < 1 || n > fn::xchg::max_lanes) {
         return FNFL_BAD_REQUEST;
     }
     if (engine->split != nullptr) {
@@ -769,16 +963,21 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         }
         return FNFL_BAD_REQUEST;
     }
-    fn::runtime::joint_step_out out[4];
+    fn::runtime::joint_step_out out[fn::xchg::max_lanes];
     engine->rt.step_joint(slots, n, out);
     for (int32_t k = 0; k < n; ++k) {
         results[k] = fnfl_step_result();
         for (int32_t j = 0; j < out[k].n_out; ++j) {
             results[k].tokens[j] = out[k].out[j];
         }
-        results[k].n_tokens = out[k].n_out;
-        results[k].end      = out[k].end;
-        status[k]           = to_status(out[k].st);
+        results[k].n_tokens        = out[k].n_out;
+        results[k].end             = out[k].end;
+        results[k].d               = out[k].d;
+        results[k].a               = out[k].a;
+        results[k].chain           = out[k].chain;
+        results[k].chain_committed = out[k].chain_committed;
+        results[k].chain_gated     = out[k].chain_gated;
+        status[k]                  = to_status(out[k].st);
         errors[k]           = out[k].why;
         think_of(engine, slots[k], results[k]);
     }
@@ -823,9 +1022,14 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
         for (int32_t j = 0; j < out[k].n_out; ++j) {
             results[k].tokens[j] = out[k].out[j];
         }
-        results[k].n_tokens = out[k].n_out;
-        results[k].end = out[k].end;
-        status[k] = to_status(out[k].st);
+        results[k].n_tokens        = out[k].n_out;
+        results[k].end             = out[k].end;
+        results[k].d               = out[k].d;
+        results[k].a               = out[k].a;
+        results[k].chain           = out[k].chain;
+        results[k].chain_committed = out[k].chain_committed;
+        results[k].chain_gated     = out[k].chain_gated;
+        status[k]                  = to_status(out[k].st);
         errors[k] = out[k].why;
         think_of(engine, slots[k], results[k]);
     }

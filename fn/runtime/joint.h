@@ -179,6 +179,8 @@ class joint_frame {
     void draft_lanes(target * const t[], int32_t n, int32_t c, model::draft_joint & j);
     bool capture_draft(target * const t[], int32_t n, int32_t d, const std::vector<int32_t> & key, graph_pair & g,
                        std::string & err);
+    bool draft_group(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
+                     std::string & err);
     bool catchup_lanes(target * const t[], int32_t n, int32_t c, std::vector<std::unique_ptr<model::pass_card>> & lane,
                        model::catchup_joint & j, std::string & err);
     bool capture_catchup(target * const t[], int32_t n, const std::vector<int32_t> & key, graph_pair & g,

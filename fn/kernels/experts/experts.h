@@ -314,9 +314,9 @@ bool gate_up_pair(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, con
 // no run_if or skip, each lane valid for its lone launch, the lanes' distinct GLU, meta and out buffers (the status
 // word may be shared: every writer stores 1), the same class table and activation form (x or hmix). Unsupported:
 // false, nothing enqueued, and the caller launches each lane alone; false after a failed launch submission.
-constexpr int32_t max_lanes = 4;
-// QFFL2: cross-user grouped MoE schedule buffer (device memory, 16-byte aligned; null uses the per-lane path)
-constexpr int32_t group_meta_bytes = 4096;
+constexpr int32_t max_lanes = 8;
+// QFFL2/QFFL11: cross-user grouped MoE schedule buffer (device memory, 16-byte aligned; null uses the per-lane path)
+constexpr int32_t group_meta_bytes = 16384;
 struct gate_up_lanes_args {
     gate_up_args s[max_lanes];
     uint8_t * group_meta = nullptr;

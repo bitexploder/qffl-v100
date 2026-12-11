@@ -110,11 +110,11 @@ template <typename T> bool get(std::vector<T> & v, const T * src, size_t n) {
     return n == 0 || cuda_ok(cudaMemcpy(v.data(), src, n * sizeof(T), cudaMemcpyDefault), "download");
 }
 
-// KV8: a layer's 4 FP16 scales of each of cells < n, out of the scale rows (kv_q8_scale_stride a cell)
-bool get_scales(std::vector<uint16_t> & v, const uint16_t * col, int64_t n) {
+// KV8: a layer's 4 FP16 scales of each of cells < n, out of the scale rows (stride a cell)
+bool get_scales(std::vector<uint16_t> & v, const uint16_t * col, int64_t n, int32_t stride) {
     v.resize(size_t(n) * 4);
     return n == 0 ||
-           cuda_ok(cudaMemcpy2D(v.data(), 8, col, size_t(md::kv_q8_scale_stride) * 2, 8, size_t(n), cudaMemcpyDefault),
+           cuda_ok(cudaMemcpy2D(v.data(), 8, col, size_t(stride) * 2, 8, size_t(n), cudaMemcpyDefault),
                    "download scales");
 }
 
@@ -174,12 +174,12 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
                 // KV8: the codes of cells < n (a byte a value) and the layer's 4 scales of each (its column of the
                 // cell-major scale rows), each by its actual size
                 if (!get(b8, reinterpret_cast<const uint8_t *>(st.k_cache), size_t(n) * md::kv_head_dim) ||
-                    !get_scales(sc, st.k_scale, n)) {
+                    !get_scales(sc, st.k_scale, n, st.scale_stride)) {
                     return false;
                 }
                 s.h[3] = hash_bytes(hash_bytes(s.h[3] ^ tag, b8.data(), b8.size()), sc.data(), sc.size() * 2);
                 if (!get(b8, reinterpret_cast<const uint8_t *>(st.v_cache), size_t(n) * md::kv_head_dim) ||
-                    !get_scales(sc, st.v_scale, n)) {
+                    !get_scales(sc, st.v_scale, n, st.scale_stride)) {
                     return false;
                 }
                 s.h[4] = hash_bytes(hash_bytes(s.h[4] ^ tag, b8.data(), b8.size()), sc.data(), sc.size() * 2);
@@ -194,18 +194,49 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
                 s.h[4] = hash_bytes(s.h[4] ^ tag, u.data(), u.size() * 2);
             }
             if (st.idx_keys != nullptr) {
-                if (!get(u, st.idx_keys, size_t(n) * fn::qsa::head_dim) ||
-                    !get(f, st.idx_summaries, fn::qsa::summary_bytes(blocks) / 4)) {
+                if (st.idx_ring_mask != 0) {
+                    // QFFL-KVM1: 16-cell ring keeps only the live uncompleted tail cells [4*(n/4) .. n)
+                    const int64_t tail_base = (n / 4) * 4;
+                    const int32_t tail_n    = static_cast<int32_t>(n - tail_base);
+                    std::vector<uint16_t> ring;
+                    if (!get(ring, st.idx_keys, size_t(fn::qsa::key_ring_cells) * fn::qsa::head_dim)) {
+                        return false;
+                    }
+                    u.resize(size_t(tail_n) * fn::qsa::head_dim);
+                    for (int32_t r = 0; r < tail_n; ++r) {
+                        const uint32_t slot = static_cast<uint32_t>(tail_base + r) & st.idx_ring_mask;
+                        std::memcpy(&u[size_t(r) * fn::qsa::head_dim], &ring[size_t(slot) * fn::qsa::head_dim],
+                                    size_t(fn::qsa::head_dim) * 2);
+                    }
+                } else if (!get(u, st.idx_keys, size_t(n) * fn::qsa::head_dim)) {
                     return false;
                 }
                 s.h[5] = hash_bytes(s.h[5] ^ tag, u.data(), u.size() * 2);
                 uint64_t h = s.h[6] ^ tag;
-                for (int32_t b = 0; b < blocks; ++b) {
-                    for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
-                        one[size_t(e)] =
-                            f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+                if (st.idx_f16) {
+                    std::vector<uint16_t> sf16, one16(fn::qsa::head_dim);
+                    if (!get(sf16, reinterpret_cast<const uint16_t *>(st.idx_summaries),
+                             fn::qsa::summary_bytes(blocks, true) / 2)) {
+                        return false;
                     }
-                    h = hash_bytes(h, one.data(), one.size() * 4);
+                    for (int32_t b = 0; b < blocks; ++b) {
+                        for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                            one16[size_t(e)] =
+                                sf16[size_t(b / 32) * 4096 + size_t(e / 8) * 256 + size_t(b % 32) * 8 + size_t(e % 8)];
+                        }
+                        h = hash_bytes(h, one16.data(), one16.size() * 2);
+                    }
+                } else {
+                    if (!get(f, st.idx_summaries, fn::qsa::summary_bytes(blocks, false) / 4)) {
+                        return false;
+                    }
+                    for (int32_t b = 0; b < blocks; ++b) {
+                        for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                            one[size_t(e)] =
+                                f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+                        }
+                        h = hash_bytes(h, one.data(), one.size() * 4);
+                    }
                 }
                 s.h[6] = h;
             }

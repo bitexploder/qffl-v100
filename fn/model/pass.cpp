@@ -595,7 +595,7 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
     p.c.gsel = &p.rstate->gdn; // ME11: the GDN state's selector beside it, moved by the same commit
     // the error words: the card's exchange word, attend's and select's, EX1b's status
     const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(p.c.attn_ws);
-    const fn::qsa::workspace qw = fn::qsa::carve(p.c.qsa_ws);
+    const fn::qsa::workspace qw = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
     const uint32_t * errs[] = {p.c.rings->err(card), aw.error, qw.error, p.c.ex.status};
     p.n_err = 4;
     p.err_words[0] = p.c.rings->err(card);
@@ -793,7 +793,7 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     out.c.ex.ids = ids + int64_t(u) * layer_max_rows * fn::n_expert_used;
     out.c.ex.wts = wts + int64_t(u) * layer_max_rows * fn::n_expert_used;
     joint_lane_ex(route, u, out.c.ex); // FMU2 (build item 1): the lane's GLU slots and meta (the status word shared)
-    joint_lane_kernel_ws(kernel_ws, u, out.c); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
+    joint_lane_kernel_ws(kernel_ws, u, out.c, slot.c.qsa_ws_cells); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
     out.c.record_mixed[0] = out.c.record_mixed[1] = nullptr;
     out.c.observe = nullptr;
     fn::samp::card_view & sv = out.samp;
@@ -811,7 +811,7 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     sv.x_own = rg.slot(card, fn::xchg::msg::samp_x, 0);
     sv.x_peer = rg.slot(1 - card, fn::xchg::msg::samp_x, 0);
     const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(out.c.attn_ws);
-    const fn::qsa::workspace qw = fn::qsa::carve(out.c.qsa_ws);
+    const fn::qsa::workspace qw = fn::qsa::carve(out.c.qsa_ws, out.c.qsa_ws_cells);
     uint32_t * const words[] = {rg.err(card), aw.error, qw.error, out.c.ex.status, jr.err(card)};
     const uint32_t * list[fn::round::max_err] = {};
     out.n_err = 5;

@@ -730,7 +730,10 @@ bool slot_bytes(rt::target & t, md::model & m, uint32_t cur, std::vector<uint8_t
         out.insert(out.end(), b.begin(), b.end());
         return true;
     };
-    constexpr size_t gdn = size_t(24) * 128 * 128 * 4, conv = size_t(5120) * 3 * 4, ple = size_t(5120) * 9 * 4;
+    constexpr size_t gdn   = size_t(md::gdn_heads_card) * md::gdn_head_dim * md::gdn_head_dim * 4;
+    constexpr size_t conv  = size_t(md::gdn_conv_channels_card) * md::gdn_conv_history * 4;
+    constexpr size_t ple   = size_t(fn::ple::hist_version_floats) * 4;
+    constexpr size_t carry = size_t(4) * (fn::n_embd / 2) * 4;
     for (int32_t c = 0; c < 2; ++c) {
         md::pass_card & p = t.card(c);
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device")) {
@@ -751,7 +754,7 @@ bool slot_bytes(rt::target & t, md::model & m, uint32_t cur, std::vector<uint8_t
             }
         }
         if (!add(reinterpret_cast<const uint8_t *>(p.ple_hist) + cur * ple, ple) ||
-            (t.draft_on() && !add(t.draft(c).carry_prev, size_t(4) * 1280 * 4))) {
+            (t.draft_on() && !add(t.draft(c).carry_prev, carry))) {
             return false;
         }
     }
@@ -770,7 +773,10 @@ bool slot_scribble(rt::target & t, md::model & m, uint32_t cur, uint64_t seed) {
         }
         return cuda_ok(cudaMemcpy(p, h.data(), n, cudaMemcpyHostToDevice), "write state");
     };
-    constexpr size_t gdn = size_t(24) * 128 * 128 * 4, conv = size_t(5120) * 3 * 4, ple = size_t(5120) * 9 * 4;
+    constexpr size_t gdn   = size_t(md::gdn_heads_card) * md::gdn_head_dim * md::gdn_head_dim * 4;
+    constexpr size_t conv  = size_t(md::gdn_conv_channels_card) * md::gdn_conv_history * 4;
+    constexpr size_t ple   = size_t(fn::ple::hist_version_floats) * 4;
+    constexpr size_t carry = size_t(4) * (fn::n_embd / 2) * 4;
     for (int32_t c = 0; c < 2; ++c) {
         md::pass_card & p = t.card(c);
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || !sync_cards(t, m)) {
@@ -786,7 +792,7 @@ bool slot_scribble(rt::target & t, md::model & m, uint32_t cur, uint64_t seed) {
             }
         }
         if (!put(reinterpret_cast<uint8_t *>(p.ple_hist) + cur * ple, ple) ||
-            (t.draft_on() && !put(t.draft(c).carry_prev, size_t(4) * 1280 * 4))) {
+            (t.draft_on() && !put(t.draft(c).carry_prev, carry))) {
             return false;
         }
     }

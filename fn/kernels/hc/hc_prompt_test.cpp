@@ -4,6 +4,7 @@
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/hc/hc_prompt.h"
 #include "fn/kernels/tc/ladder.h"
+#include "fn/model/shapes.h"
 #include "fn/quant/formats.h"
 #include "fn/tools/prompt_test_util.h"
 #include "fn/xchg/prompt_xchg.h"
@@ -21,7 +22,7 @@
 namespace {
 
 using namespace fn::ptest;
-constexpr int32_t D = 2560, F = 1280, J = 324, NL = 320;
+constexpr int32_t D = fn::n_embd, F = fn::hc::n_own, J = fn::hc::n_rows_down, NL = fn::hc::n_down;
 
 // full-width HC coefficients (BF16 bits and their values), hc_test's distributions
 struct hcw {

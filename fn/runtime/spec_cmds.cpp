@@ -173,8 +173,8 @@ struct state_hash {
     bool index_cards_equal = true; // SP2: both cards' draft index bitwise equal
 };
 
-// SP2: card c's draft index: the raw keys of cells < n and the summaries of blocks < n / 4 (one block's 128 values
-// gathered from the tiled layout, as rollback-test's state hashes)
+// SP2: card c's draft index: the raw keys of cells < n (or live tail cells in the 16-cell ring) and the summaries of
+// blocks < n / 4 (one block's 128 values gathered from the tiled layout, as rollback-test's state hashes)
 bool index_hash(rt::target & t, md::model & m, int32_t c, int64_t n, uint64_t & hk, uint64_t & hs) {
     const md::draft_card & d = t.draft(c);
     const int32_t blocks = fn::qsa::blocks_complete(static_cast<int32_t>(n));
@@ -184,17 +184,49 @@ bool index_hash(rt::target & t, md::model & m, int32_t c, int64_t n, uint64_t & 
     if (d.idx_keys == nullptr) {
         return true; // a dense-only target holds no draft index
     }
-    if (!cuda_ok(cudaSetDevice(m.device[c]), "device") ||
-        !get(u, static_cast<const uint16_t *>(d.idx_keys), size_t(n) * fn::qsa::head_dim) ||
-        !get(f, static_cast<const float *>(d.idx_summ), fn::qsa::summary_bytes(blocks) / 4)) {
+    if (!cuda_ok(cudaSetDevice(m.device[c]), "device")) {
+        return false;
+    }
+    if (d.idx_ring_mask != 0) {
+        const int64_t tail_base = (n / 4) * 4;
+        const int32_t tail_n    = static_cast<int32_t>(n - tail_base);
+        std::vector<uint16_t> ring;
+        if (!get(ring, static_cast<const uint16_t *>(d.idx_keys),
+                 size_t(fn::qsa::key_ring_cells) * fn::qsa::head_dim)) {
+            return false;
+        }
+        u.resize(size_t(tail_n) * fn::qsa::head_dim);
+        for (int32_t r = 0; r < tail_n; ++r) {
+            const uint32_t slot = static_cast<uint32_t>(tail_base + r) & d.idx_ring_mask;
+            std::memcpy(&u[size_t(r) * fn::qsa::head_dim], &ring[size_t(slot) * fn::qsa::head_dim],
+                        size_t(fn::qsa::head_dim) * 2);
+        }
+    } else if (!get(u, static_cast<const uint16_t *>(d.idx_keys), size_t(n) * fn::qsa::head_dim)) {
         return false;
     }
     hk = hash_bytes(hk, u.data(), u.size() * 2);
-    for (int32_t b = 0; b < blocks; ++b) {
-        for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
-            one[size_t(e)] = f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+    if (d.idx_f16) {
+        std::vector<uint16_t> sf16, one16(size_t(fn::qsa::head_dim));
+        if (!get(sf16, reinterpret_cast<const uint16_t *>(d.idx_summ), fn::qsa::summary_bytes(blocks, true) / 2)) {
+            return false;
         }
-        hs = hash_bytes(hs, one.data(), one.size() * 4);
+        for (int32_t b = 0; b < blocks; ++b) {
+            for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                one16[size_t(e)] =
+                    sf16[size_t(b / 32) * 4096 + size_t(e / 8) * 256 + size_t(b % 32) * 8 + size_t(e % 8)];
+            }
+            hs = hash_bytes(hs, one16.data(), one16.size() * 2);
+        }
+    } else {
+        if (!get(f, static_cast<const float *>(d.idx_summ), fn::qsa::summary_bytes(blocks, false) / 4)) {
+            return false;
+        }
+        for (int32_t b = 0; b < blocks; ++b) {
+            for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                one[size_t(e)] = f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+            }
+            hs = hash_bytes(hs, one.data(), one.size() * 4);
+        }
     }
     return true;
 }
@@ -206,22 +238,43 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
     if (!sync_cards(t, m) || !fnfl_state_hashes(t, m, s.h)) {
         return false;
     }
-    std::vector<uint16_t> u;
-    std::vector<float> f;
+    std::vector<uint16_t> u, sc;
+    std::vector<uint8_t>  b8;
+    std::vector<float>    f;
     for (int32_t i = 7; i < n_hash; ++i) {
         s.h[i] = uint64_t(i) + 1;
     }
     for (int32_t c = 0; c < 2; ++c) {
         md::draft_card & d = t.draft(c);
-        if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || s.draft_n < 0 ||
-            !get(u, d.k_cache, size_t(s.draft_n) * 256)) {
+        if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || s.draft_n < 0) {
             return false;
         }
-        s.h[7] = hash_bytes(s.h[7] ^ uint64_t(c), u.data(), u.size() * 2);
-        if (!get(u, d.v_cache, size_t(s.draft_n) * 256)) {
-            return false;
+        if (d.k_scale != nullptr) {
+            sc.resize(size_t(s.draft_n) * 4);
+            if (!get(b8, reinterpret_cast<const uint8_t *>(d.k_cache), size_t(s.draft_n) * 256) ||
+                (s.draft_n > 0 && !cuda_ok(cudaMemcpy2D(sc.data(), 8, d.k_scale, size_t(d.scale_stride) * 2, 8,
+                                                        size_t(s.draft_n), cudaMemcpyDefault),
+                                           "draft k scales"))) {
+                return false;
+            }
+            s.h[7] = hash_bytes(hash_bytes(s.h[7] ^ uint64_t(c), b8.data(), b8.size()), sc.data(), sc.size() * 2);
+            if (!get(b8, reinterpret_cast<const uint8_t *>(d.v_cache), size_t(s.draft_n) * 256) ||
+                (s.draft_n > 0 && !cuda_ok(cudaMemcpy2D(sc.data(), 8, d.v_scale, size_t(d.scale_stride) * 2, 8,
+                                                        size_t(s.draft_n), cudaMemcpyDefault),
+                                           "draft v scales"))) {
+                return false;
+            }
+            s.h[8] = hash_bytes(hash_bytes(s.h[8] ^ uint64_t(c), b8.data(), b8.size()), sc.data(), sc.size() * 2);
+        } else {
+            if (!get(u, d.k_cache, size_t(s.draft_n) * 256)) {
+                return false;
+            }
+            s.h[7] = hash_bytes(s.h[7] ^ uint64_t(c), u.data(), u.size() * 2);
+            if (!get(u, d.v_cache, size_t(s.draft_n) * 256)) {
+                return false;
+            }
+            s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
         }
-        s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
         if (!get(f, d.carry_prev, size_t(4) * fn::hc::n_own)) {
             return false;
         }

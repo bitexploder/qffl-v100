@@ -11,6 +11,7 @@
 #include "fn/runtime/miss_split_test.h"
 #include "fn/runtime/prompt_plan_test.h"
 #include "fn/runtime/slots_test.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/runtime/service_loop.h"
 
 #include <pthread.h>
@@ -1461,7 +1462,7 @@ namespace {
 // experts in dir
 const char * const ex_cpu_cases[] = { "formats",        "extents",      "mx7-f16",      "loan",      "short-read",
                                       "refill-batches", "refill-state", "service-loop", "affinity",  "prompt-plan",
-                                      "slots",          "miss-split",   "admission",    "throughput" };
+                                      "slots",          "state-blob",   "miss-split",   "admission", "throughput" };
 
 // cases: "all" or a comma list of ex_cpu_cases; false (and the bad name on stderr) on anything else
 bool ex_cpu_select(const std::string & cases, std::map<std::string, bool> & on) {
@@ -1587,6 +1588,12 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
         { "affinity",       me3_affinity                  },
         { "prompt-plan",    fn::runtime::prompt_plan_test }, // ME4: the prompt planner
         { "slots",          fn::runtime::slots_cpu_test   }, // MU1
+        { "state-blob",     []() {
+              std::string r;
+              const bool  ok = fn::runtime::ctx_blob_self_test(r);
+              std::printf("%s", r.c_str());
+              return ok;
+          } },  // QFFL12 s1 DAMP host behavioral tests
         { "miss-split",     fn::runtime::miss_split_test  }, // ME5: the row-aware miss split
         { "admission",      fn::runtime::admission_test   }
     };                                                     // ME9: the admission records

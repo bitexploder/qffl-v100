@@ -9,4 +9,4 @@
 // fixture is the HX7 real-selection case's file (empty: skipped, and said so). Prints "qa-test: PASS" and returns 0
 // when every case passes.
 int fnfl_qsa_test(int device, const std::vector<int32_t> & depths, const std::vector<int32_t> & rows,
-                  const std::string & fixture);
+                  const std::string & fixture, bool f16_summaries = false);

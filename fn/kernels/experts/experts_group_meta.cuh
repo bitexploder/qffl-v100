@@ -14,8 +14,8 @@
 
 namespace fn::experts {
 
-constexpr int32_t group_max_rows   = max_lanes * max_rows;               // 20 (U = 4, LR = 5)
-constexpr int32_t group_max_exp    = group_max_rows * fn::n_expert_used; // 160 (Q4-35B: 20 * 8)
+constexpr int32_t group_max_rows   = max_lanes * max_rows;               // 40 (U = 8, LR = 5)
+constexpr int32_t group_max_exp    = group_max_rows * fn::n_expert_used; // 320 (Q4-35B: 40 * 8)
 constexpr int32_t group_gu_kcap    = 8;                                  // max active rows per gate_up entry (red fits 96 KB)
 
 struct alignas(16) group_meta {
@@ -25,36 +25,54 @@ struct alignas(16) group_meta {
     int32_t  pad0;
     int32_t  lane_n_slots[max_lanes];             // each lane's routed GLU slot count (shared rows start here)
     uint16_t gu_e[group_max_exp];                 // expert ID of each gate_up entry (sorted heaviest-first)
-    uint32_t gu_mask[group_max_exp];              // active (ln * LR + b) bitmask, 1 <= popc <= group_gu_kcap
-    uint8_t  gu_dst[group_max_exp][group_gu_kcap];// compact row k's destination: (ln << 6) | local_slot
+    uint64_t gu_mask[group_max_exp];              // active (ln * LR + b) bitmask, 1 <= popc <= group_gu_kcap
+    uint16_t gu_dst[group_max_exp][group_gu_kcap];// compact row k's destination: (ln << 6) | local_slot
     uint16_t dn_e[group_max_exp];                 // unique expert ID for down_group (sorted heaviest-first)
-    uint32_t dn_mask[group_max_exp];              // full active (ln * LR + b) bitmask, 1 <= popc <= 20
+    uint64_t dn_mask[group_max_exp];              // full active (ln * LR + b) bitmask, 1 <= popc <= 40
     uint8_t  dn_lane_sb[group_max_exp][max_lanes];// starting local GLU slot in lane ln for expert dn_e[ge]
     uint8_t  row_slot[group_max_rows][fn::n_expert_used]; // local GLU slot of (ln * LR + b, route rank k)
 };
 
 static_assert(sizeof(group_meta) <= group_meta_bytes, "group_meta fits group_meta_bytes");
 static_assert(fn::n_expert == 256, "group_meta builder uses 1 thread per expert for 256 experts");
-static_assert(max_slots + max_rows < 64, "local GLU slot fits in 6 bits of gu_dst");
+static_assert(max_slots + max_rows < 64 && max_lanes <= 1024, "local GLU slot fits in 6 bits and lane in upper bits of uint16_t gu_dst");
 
 #if defined(__CUDACC__)
+#include <type_traits>
+
+template <int U> using group_mask_t = std::conditional_t<(U <= 4), uint32_t, uint64_t>;
+
+__device__ __forceinline__ int32_t group_mask_ffs(uint32_t m) { return __ffs(static_cast<int>(m)); }
+__device__ __forceinline__ int32_t group_mask_ffs(uint64_t m) { return __ffsll(static_cast<long long>(m)); }
+__device__ __forceinline__ int32_t group_mask_popc(uint32_t m) { return __popc(m); }
+__device__ __forceinline__ int32_t group_mask_popc(uint64_t m) { return __popcll(m); }
+
+template <int U> __device__ __forceinline__ group_mask_t<U> load_group_mask(const uint64_t * p) {
+    if constexpr (U <= 4) {
+        return __ldg(reinterpret_cast<const uint32_t *>(p));
+    } else {
+        return __ldg(p);
+    }
+}
+
 template <int U, int LR> struct group_meta_smem {
     static constexpr int32_t C = cap_of(LR);
-    int32_t   sm_ids[U][LR * fn::n_expert_used];
-    uint32_t  exp_mask[fn::n_expert];
-    int32_t   sm_bad;
-    int32_t   pad;
-    meta_c<C> sm_m[U];
-    uint8_t   lane_sb[U][fn::n_expert];
-    int32_t   sm_wdn[5][8];
-    int32_t   sm_wgu0[8];
+    using exp_mask_t = std::conditional_t<(U <= 4), uint32_t, unsigned long long>;
+    int32_t    sm_ids[U][LR * fn::n_expert_used];
+    exp_mask_t exp_mask[fn::n_expert];
+    int32_t    sm_bad;
+    int32_t    pad;
+    meta_c<C>  sm_m[U];
+    uint8_t    lane_sb[U][fn::n_expert];
+    int32_t    sm_wdn[5][8];
+    int32_t    sm_wgu0[8];
 };
 
 // Block-wide builder callable from either a 256-thread standalone CTA or a 512-thread router CTA.
 // Every thread in the CTA enters and hits every __syncthreads(); threads tid < 256 perform all work.
-template <int U, int LR, typename ReadId>
+template <int U, int LR, typename ReadId, int NMeta = max_lanes>
 __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
-                                                       uint8_t * const (&lane_meta)[max_lanes],
+                                                       uint8_t * const (&lane_meta)[NMeta],
                                                        uint32_t * const * status_arr,
                                                        uint8_t *      group_meta_ptr,
                                                        uint8_t *      sm_raw) {
@@ -62,7 +80,8 @@ __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
     constexpr int32_t n_used = fn::n_expert_used;
     constexpr int32_t n_exp  = fn::n_expert;
     constexpr int32_t n_ids  = U * LR * n_used;
-    static_assert(n_ids <= 256, "all lane IDs fit 256 threads");
+    using M                  = group_mask_t<U>;
+    using EM                 = typename group_meta_smem<U, LR>::exp_mask_t;
 
     group_meta_smem<U, LR> & sm = *reinterpret_cast<group_meta_smem<U, LR> *>(sm_raw);
     group_meta * const       gm = reinterpret_cast<group_meta *>(group_meta_ptr);
@@ -72,23 +91,25 @@ __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
     const int32_t lane = tid & 31;
 
     if (tid < n_exp) {
-        sm.exp_mask[tid] = 0u;
+        sm.exp_mask[tid] = EM(0);
     }
     if (tid == 0) {
         sm.sm_bad = 0;
     }
     __syncthreads();
 
-    if (tid < n_ids) {
-        const int32_t ln  = tid / (LR * n_used);
-        const int32_t idx = tid - ln * (LR * n_used);
-        const int32_t id  = read_id(ln, idx);
-        sm.sm_ids[ln][idx] = id;
-        if (id < 0 || id >= n_exp) {
-            atomicOr(&sm.sm_bad, 1);
-        } else {
-            const int32_t b = idx / n_used;
-            atomicOr(&sm.exp_mask[id], 1u << (ln * LR + b));
+    if (tid < 256) {
+        for (int32_t i = tid; i < n_ids; i += 256) {
+            const int32_t ln  = i / (LR * n_used);
+            const int32_t idx = i - ln * (LR * n_used);
+            const int32_t id  = read_id(ln, idx);
+            sm.sm_ids[ln][idx] = id;
+            if (id < 0 || id >= n_exp) {
+                atomicOr(&sm.sm_bad, 1);
+            } else {
+                const int32_t b = idx / n_used;
+                atomicOr(&sm.exp_mask[id], EM(1) << (ln * LR + b));
+            }
         }
     }
     __syncthreads();
@@ -138,8 +159,8 @@ __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
     __syncthreads();
 
     const int32_t  e        = tid;
-    const uint32_t mask     = tid < n_exp ? sm.exp_mask[e] : 0u;
-    const int32_t  cnt      = __popc(mask);
+    const M        mask     = tid < n_exp ? static_cast<M>(sm.exp_mask[e]) : M(0);
+    const int32_t  cnt      = group_mask_popc(mask);
     const int32_t  bkt      = cnt == 0 ? -1 : cnt >= 5 ? 0 : (5 - cnt);
     const int32_t  gu_parts = (cnt + group_gu_kcap - 1) / group_gu_kcap;
     const uint32_t full     = 0xffffffffu;
@@ -206,28 +227,28 @@ __device__ __forceinline__ void build_group_meta_block(ReadId &&      read_id,
         }
         const int32_t di = dn_base + dn_inw;
         gm->dn_e[di]     = static_cast<uint16_t>(e);
-        gm->dn_mask[di]  = mask;
+        gm->dn_mask[di]  = static_cast<uint64_t>(mask);
 #pragma unroll
         for (int32_t ln = 0; ln < U; ++ln) {
-            const uint32_t m_ln    = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+            const uint32_t m_ln    = static_cast<uint32_t>((mask >> (ln * LR)) & ((M(1) << LR) - M(1)));
             gm->dn_lane_sb[di][ln] = m_ln != 0u ? sm.lane_sb[ln][e] : 0u;
         }
         const int32_t gi  = gu_base + gu_inw;
-        uint32_t      rem = mask;
+        M             rem = mask;
         for (int32_t c = 0; c < gu_parts; ++c) {
-            uint32_t cmask = 0u;
-            for (int32_t k = 0; k < group_gu_kcap && rem != 0u; ++k) {
-                const int32_t  r      = __ffs(static_cast<int32_t>(rem)) - 1;
-                rem                  &= rem - 1u;
-                cmask                |= 1u << r;
+            M cmask = M(0);
+            for (int32_t k = 0; k < group_gu_kcap && rem != M(0); ++k) {
+                const int32_t  r      = group_mask_ffs(rem) - 1;
+                rem                  &= rem - M(1);
+                cmask                |= M(1) << r;
                 const int32_t  ln     = r / LR;
                 const int32_t  b      = r - ln * LR;
-                const uint32_t m_ln   = (mask >> (ln * LR)) & ((1u << LR) - 1u);
+                const uint32_t m_ln   = static_cast<uint32_t>((mask >> (ln * LR)) & ((M(1) << LR) - M(1)));
                 const int32_t  slot   = static_cast<int32_t>(sm.lane_sb[ln][e]) + __popc(m_ln & ((1u << b) - 1u));
-                gm->gu_dst[gi + c][k] = static_cast<uint8_t>((ln << 6) | slot);
+                gm->gu_dst[gi + c][k] = static_cast<uint16_t>((ln << 6) | slot);
             }
             gm->gu_e[gi + c]    = static_cast<uint16_t>(e);
-            gm->gu_mask[gi + c] = cmask;
+            gm->gu_mask[gi + c] = static_cast<uint64_t>(cmask);
         }
     }
 

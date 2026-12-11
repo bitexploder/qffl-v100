@@ -1,5 +1,6 @@
 #include "fn/kernels/draft/draft_prompt.h"
 #include "fn/kernels/qsa/imrope.cuh"
+#include "fn/kernels/qsa/kv_q8.cuh"
 #include "fn/model/shapes.h"
 
 #include <cuda_fp16.h>
@@ -133,6 +134,18 @@ __device__ void norm_rope_pos(float (&y)[8],
     }
 }
 
+__device__ __forceinline__ void put_q8_prompt(const float (&x)[8], uint16_t * cache, uint16_t * scale,
+                                              int32_t scale_stride, int64_t cell, int32_t lane) {
+    uint2 codes;
+    uint16_t sbits = 0;
+    fn::qsa::kv8::quantize8(x, codes, sbits);
+    reinterpret_cast<uint2 *>(reinterpret_cast<int8_t *>(cache) + cell * HD)[lane] = codes;
+    if ((lane & 7) == 0) {
+        scale[cell * scale_stride + lane / 8] = sbits;
+    }
+}
+
+template <bool Q8 = false>
 __global__ void __launch_bounds__(256) prepare_kernel(const kvp_args a) {
     const int32_t lane = threadIdx.x & 31;
     const int32_t t    = static_cast<int32_t>(blockIdx.x) * 8 + static_cast<int32_t>(threadIdx.x >> 5);
@@ -143,12 +156,18 @@ __global__ void __launch_bounds__(256) prepare_kernel(const kvp_args a) {
     float         y[8];
     norm_rope_pos(y, a.kv_k + int64_t(t) * HD, a.k_norm,
                   fn::qsa::prompt_rope_pos(a.planes, a.pos0 + a.rope_off, t, lane), a.theta_scale, lane);
-    reinterpret_cast<uint4 *>(a.k_cache + cell * HD)[lane] =
-        make_uint4(h2(y[0], y[1]), h2(y[2], y[3]), h2(y[4], y[5]), h2(y[6], y[7]));
     const float4 v0 = __ldg(reinterpret_cast<const float4 *>(a.kv_v + int64_t(t) * HD) + 2 * lane);
     const float4 v1 = __ldg(reinterpret_cast<const float4 *>(a.kv_v + int64_t(t) * HD) + 2 * lane + 1);
-    reinterpret_cast<uint4 *>(a.v_cache + cell * HD)[lane] =
-        make_uint4(h2(v0.x, v0.y), h2(v0.z, v0.w), h2(v1.x, v1.y), h2(v1.z, v1.w));
+    if constexpr (Q8) {
+        put_q8_prompt(y, a.k_cache, a.k_scale, a.scale_stride, cell, lane);
+        const float vv[8] = { v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w };
+        put_q8_prompt(vv, a.v_cache, a.v_scale, a.scale_stride, cell, lane);
+    } else {
+        reinterpret_cast<uint4 *>(a.k_cache + cell * HD)[lane] =
+            make_uint4(h2(y[0], y[1]), h2(y[2], y[3]), h2(y[4], y[5]), h2(y[6], y[7]));
+        reinterpret_cast<uint4 *>(a.v_cache + cell * HD)[lane] =
+            make_uint4(h2(v0.x, v0.y), h2(v0.z, v0.w), h2(v1.x, v1.y), h2(v1.z, v1.w));
+    }
 }
 
 bool al16(const void * p) {
@@ -185,12 +204,18 @@ bool dcp_mixed(int32_t       rows,
 }
 
 bool dcp_prepare(const kvp_args & a, void * stream) {
+    const bool q8 = a.k_scale != nullptr || a.v_scale != nullptr;
     if (a.rows < 1 || a.rows > prompt_max_rows || a.pos0 < 0 || a.pos0 + a.rows > a.max_cells || !al16(a.kv_k) ||
-        !al16(a.kv_v) || a.k_norm == nullptr || !al16(a.k_cache) || !al16(a.v_cache) || stream == nullptr) {
+        !al16(a.kv_v) || a.k_norm == nullptr || !al16(a.k_cache) || !al16(a.v_cache) || stream == nullptr ||
+        (q8 && (a.k_scale == nullptr || a.v_scale == nullptr || a.scale_stride < 4))) {
         fprintf(stderr, "dcp_prepare: rejected\n");
         return false;
     }
-    prepare_kernel<<<(a.rows + 7) / 8, 256, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    if (q8) {
+        prepare_kernel<true><<<(a.rows + 7) / 8, 256, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    } else {
+        prepare_kernel<false><<<(a.rows + 7) / 8, 256, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

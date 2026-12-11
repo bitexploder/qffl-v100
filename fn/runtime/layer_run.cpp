@@ -162,7 +162,7 @@ bool pair_runner::reset(std::string & err) {
             } else {
                 ok = clear("target KV (K0)", L + " K") && clear("target KV (K0)", L + " V") &&
                      clear("target KV (K0)", "K scales") && clear("target KV (K0)", "V scales") && // KV8 (q8 only)
-                     clear("target index keys and summaries", L + " keys") &&
+                     clear("index key rings", L + " key ring") &&
                      clear("target index keys and summaries", L + " summaries");
             }
             (void)s;
@@ -208,7 +208,7 @@ bool pair_runner::fill_synthetic(int32_t depth, uint64_t seed, std::string & err
     // [cells][256] and the layer's column of the scale rows
     std::vector<int8_t> q8c;
     std::vector<uint16_t> q8s;
-    const auto put_q8 = [&](uint16_t * codes, uint16_t * scales, int64_t cells, float scale) {
+    const auto put_q8 = [&](uint16_t * codes, uint16_t * scales, int32_t stride, int64_t cells, float scale) {
         h32.resize(size_t(cells) * 256);
         for (float & v : h32) {
             v = scale * next();
@@ -217,7 +217,7 @@ bool pair_runner::fill_synthetic(int32_t depth, uint64_t seed, std::string & err
         q8s.resize(h32.size() / fn::quant::kv_q8_group);
         fn::quant::kv_q8_quantize(h32.data(), static_cast<int32_t>(h32.size()), q8c.data(), q8s.data());
         return cuda_ok(cudaMemcpy(codes, q8c.data(), q8c.size(), cudaMemcpyHostToDevice), "synthetic q8 codes", err) &&
-               (cells == 0 || cuda_ok(cudaMemcpy2D(scales, size_t(model::kv_q8_scale_stride) * 2, q8s.data(), 8, 8,
+               (cells == 0 || cuda_ok(cudaMemcpy2D(scales, size_t(stride) * 2, q8s.data(), 8, 8,
                                                    size_t(cells), cudaMemcpyHostToDevice),
                                       "synthetic q8 scales", err));
     };
@@ -248,12 +248,18 @@ bool pair_runner::fill_synthetic(int32_t depth, uint64_t seed, std::string & err
                     return false;
                 }
                 ok = st.k_scale != nullptr
-                         ? put_q8(st.k_cache, st.k_scale, depth, 1.0f) && put_q8(st.v_cache, st.v_scale, depth, 1.0f)
+                         ? put_q8(st.k_cache, st.k_scale, st.scale_stride, depth, 1.0f) &&
+                               put_q8(st.v_cache, st.v_scale, st.scale_stride, depth, 1.0f)
                          : put16(st.k_cache, size_t(depth) * 256, 1.0f) && put16(st.v_cache, size_t(depth) * 256, 1.0f);
                 if (ok && c == w.index_owner) {
                     const int32_t nb = fn::qsa::blocks_complete(depth);
-                    ok = put16(st.idx_keys, size_t(depth) * fn::qsa::head_dim, 1.0f) &&
-                         put32(st.idx_summaries, fn::qsa::summary_bytes(nb) / 4, 1.0f);
+                    const size_t  key_cells =
+                        st.idx_ring_mask != 0 ? size_t(fn::qsa::key_ring_cells) : size_t(depth);
+                    ok = put16(st.idx_keys, key_cells * fn::qsa::head_dim, 1.0f) &&
+                         (st.idx_f16
+                              ? put16(reinterpret_cast<uint16_t *>(st.idx_summaries),
+                                      fn::qsa::summary_bytes(nb, true) / 2, 1.0f)
+                              : put32(st.idx_summaries, fn::qsa::summary_bytes(nb, false) / 4, 1.0f));
                 }
             }
             if (!ok) {
@@ -411,7 +417,7 @@ bool pair_runner::step(int32_t rows, int32_t depth, const float * const in0[2], 
                 const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(cc_[c].attn_ws);
                 ok = cuda_ok(cudaMemcpyAsync(&r->attn_err, aw.error, 4, cudaMemcpyDeviceToHost, s), "attn err", err);
                 if (ok && c == w.index_owner) {
-                    const fn::qsa::workspace qw = fn::qsa::carve(cc_[c].qsa_ws);
+                    const fn::qsa::workspace qw = fn::qsa::carve(cc_[c].qsa_ws, cc_[c].qsa_ws_cells);
                     ok = cuda_ok(cudaMemcpyAsync(&r->sel_err, qw.error, 4, cudaMemcpyDeviceToHost, s), "sel err", err);
                 }
             }

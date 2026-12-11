@@ -119,6 +119,7 @@ bool joint_frame::init(model::model & m,
     const size_t ws_bytes = model::layer_ws_bytes(fn::xchg::joint_rows);
     const size_t work_bytes = model::joint_dense_work_bytes();
     const size_t route_bytes = model::joint_route_bytes();
+    const size_t kw_bytes = model::joint_kernel_ws_bytes(m.n_cells > 0 ? m.n_cells : fn::qsa::default_ws_cells);
     for (int32_t c = 0; c < 2; ++c) {
         const std::pair<void **, size_t> parts[] = {{&ws_[c], ws_bytes},
                                                     {&work_[c], work_bytes},
@@ -126,7 +127,7 @@ bool joint_frame::init(model::model & m,
                                                     {&errs_[c], errs_bytes},
                                                     {&jd_[c], jd_bytes},
                                                     {&cu_[c], cu_bytes()},
-                                                    {&kw_[c], model::joint_kernel_ws_bytes()}};
+                                                    {&kw_[c], kw_bytes}};
         if (!cuda_ok(cudaSetDevice(m.device[c]), "cudaSetDevice", err)) {
             return false;
         }
@@ -144,7 +145,7 @@ bool joint_frame::init(model::model & m,
         lws_[c] = model::carve_layer_ws(ws_[c], fn::xchg::joint_rows);
         bytes_[c] =
             fn::xchg::joint_rings_card_bytes() + int64_t(ws_bytes + work_bytes + route_bytes + errs_bytes + jd_bytes +
-                                                         cu_bytes() + model::joint_kernel_ws_bytes());
+                                                         cu_bytes() + kw_bytes);
         if (!cuda_ok(cudaDeviceSynchronize(), "joint frame init", err)) {
             return false;
         }
@@ -339,8 +340,9 @@ bool joint_frame::clear_after_error(std::string & err) {
     for (int32_t c = 0; c < 2; ++c) {
         // TTTS3: the lanes' HC up run counters and the joint catch-up's, which every complete launch leaves at zero
         // (clear_workspaces' rule for the lone ones)
+        const size_t kw_bytes = model::joint_kernel_ws_bytes(m_->n_cells > 0 ? m_->n_cells : fn::qsa::default_ws_cells);
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaMemset(kw_[c], 0, model::joint_kernel_ws_bytes()), "joint kernel workspaces", err) ||
+            !cuda_ok(cudaMemset(kw_[c], 0, kw_bytes), "joint kernel workspaces", err) ||
             !cuda_ok(cudaMemset(lws_[c].hc_runs, 0, size_t(fn::xchg::max_lanes) * fn::hc::n_runs_card * 4),
                      "joint hc run counters", err) ||
             !cuda_ok(cudaMemset(cu_[c], 0, cu_runs_bytes), "joint catch-up run counters", err)) {
@@ -404,7 +406,7 @@ bool joint_frame::verify(target * const t[], int32_t n, const int32_t d[], const
     staged = false;
     capture_failed_ = false;
     if (!ready() || n < 2 || n > fn::xchg::max_lanes) {
-        return fail(err, "joint round: no frame, or members outside 2 .. 4");
+        return fail(err, "joint round: no frame, or members outside 2 .. 8");
     }
     // FMS13: any d in 1 .. 4, the same for every member (step_joint admits a lane only at the round's full d); the
     // round's lanes are R = d + 1 rows
@@ -490,7 +492,7 @@ bool joint_frame::front_verify(target * const        t[],
     staged          = false;
     capture_failed_ = false;
     if (!ready() || n < 2 || n > fn::xchg::max_lanes) {
-        return fail(err, "joint front round: no frame, or members outside 2 .. 4");
+        return fail(err, "joint front round: no frame, or members outside 2 .. 8");
     }
     for (int32_t k = 0; k < n; ++k) {
         if (!t[k]->stage_front() || d[k] < 1 || d[k] > model::layer_max_rows - 1 || d[k] != d[0]) {
@@ -570,7 +572,7 @@ bool joint_frame::front_forced(target * const      t[],
     staged          = false;
     capture_failed_ = false;
     if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
-        return fail(err, "joint front forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
+        return fail(err, "joint front forced: no frame, members outside 2 .. 8 or rows outside 2 .. 5");
     }
     for (int32_t k = 0; k < n; ++k) {
         if (!t[k]->stage_front()) {
@@ -668,7 +670,7 @@ bool joint_frame::forced(target * const t[],
     nvtx_phase ph("joint.forced.stage");
     capture_failed_ = false;
     if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
-        return fail(err, "joint forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
+        return fail(err, "joint forced: no frame, members outside 2 .. 8 or rows outside 2 .. 5");
     }
     graph_pair * g = nullptr;
     if (!verify_graphs(t, n, rows, g, err)) {
@@ -813,8 +815,34 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
 
 bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
                         std::string & err) {
-    nvtx_phase ph("joint.draft.stage");
     if (!ready() || n < 2 || n > fn::xchg::max_lanes || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
+        return fail(err, "joint draft: no frame, members outside 2 .. 8, d outside 1 .. 4, mixed pick kinds or mixed "
+                         "draft forms");
+    }
+    if (n <= 4) {
+        return draft_group(t, n, d, r, ok, why, err);
+    }
+    // QFFL11: draft_joint packs U users into lane 0's solo 5-row buffers (X-DRAFT-IN, T-GREEDY, samp_a, d.logits);
+    // for U = 5..8 split into two graphed <= 4-lane sub-batches (3+2, 3+3, 4+3, 4+4) so every slot stays batched.
+    const int32_t n0 = (n + 1) / 2;
+    const int32_t n1 = n - n0;
+    if (!draft_group(t, n0, d, r, ok, why, err)) {
+        return false;
+    }
+    std::string err1;
+    if (!draft_group(t + n0, n1, d, r + n0, ok + n0, why + n0, err1)) {
+        // First half already launched and completed; fall back to lone draft for the second half so no member is lost.
+        for (int32_t k = n0; k < n; ++k) {
+            ok[k] = t[k]->draft_step(d, r[k], why[k]);
+        }
+    }
+    return true;
+}
+
+bool joint_frame::draft_group(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
+                              std::string & err) {
+    nvtx_phase ph("joint.draft.stage");
+    if (!ready() || n < 2 || n > 4 || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
         return fail(err, "joint draft: no frame, members outside 2 .. 4, d outside 1 .. 4, mixed pick kinds or mixed "
                          "draft forms");
     }
@@ -1007,7 +1035,7 @@ bool joint_frame::catchup(target * const t[], int32_t n, const int32_t rows[], r
     nvtx_phase ph("joint.catchup.stage");
     capture_failed_ = false;
     if (!ready() || n < 2 || n > fn::xchg::max_lanes || !catchup_fits(t, n)) {
-        return fail(err, "joint catch-up: no frame, members outside 2 .. 4, or mixed draft forms");
+        return fail(err, "joint catch-up: no frame, members outside 2 .. 8, or mixed draft forms");
     }
     for (int32_t k = 0; k < n; ++k) {
         if (rows[k] < 1 || rows[k] > fn::draft::max_rows) {

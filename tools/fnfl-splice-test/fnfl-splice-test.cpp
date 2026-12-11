@@ -192,6 +192,91 @@ int main() {
     // no records (a new slot, or answers that did not end at end-of-generation): today's behaviour
     check("no records", held, {}, cat({ p1, a1_ren, u2, a2_gen, u3 }), cat({ p1, a1_ren, u2, a2_gen, u3 }), {});
 
+    // ---- Issue #4 DAMP behavioral tests: multi-turn splice shifts image cells and verifies token identity ----
+    {
+        constexpr int32_t IMG = 248056;
+        const server_answer_same same_fn = [](const tokens & gen, const tokens & ren) {
+            return text(gen) == text(ren);
+        };
+
+        // Case 1: single splice shrinks turn 1's answer by 1 token; image before answer stays put, image after moves -1
+        {
+            const tokens p_img = { U, IMG, Q1, A };
+            const tokens u2_img = { EOG, U, IMG, Q2, A };
+            const tokens held_img = cat({ p_img, a1_gen, u2_img, a2_gen });
+            const std::vector<server_answer> ans_img = {
+                { p_img.size(), p_img.size() + a1_gen.size(), EOG },
+                { p_img.size() + a1_gen.size() + u2_img.size(),
+                  p_img.size() + a1_gen.size() + u2_img.size() + a2_gen.size(), EOG },
+            };
+            const tokens next_img = cat({ p_img, a1_ren, u2_img, a2_gen, u3 });
+            const int64_t orig_img0 = 1;
+            const int64_t orig_img1 = static_cast<int64_t>(p_img.size() + a1_ren.size() + 2);
+            std::vector<server_splice_step>  steps;
+            std::vector<server_splice_shift> shifts;
+            const tokens out = server_splice_answers(held_img, next_img, ans_img, same_fn, steps, &shifts);
+            const std::vector<int64_t> moved = {
+                server_apply_splice_shifts(orig_img0, shifts),
+                server_apply_splice_shifts(orig_img1, shifts),
+            };
+            const bool ok = shifts.size() == 1 && shifts[0].delta == -1 &&
+                            moved[0] == orig_img0 && moved[1] == orig_img1 - 1 &&
+                            server_verify_image_cells(moved, out, IMG) == -1;
+            std::printf("%s Issue #4 single splice preserves upstream image cell and shifts downstream image cell\n",
+                        ok ? "PASS" : "FAIL");
+            n_fail += ok ? 0 : 1;
+        }
+
+        // Case 2: two splices shrink both answers; an image right at the end of turn 2 (boundary before answer 2)
+        // must receive ONLY splice 1's delta, while an image in turn 3 receives both deltas.
+        {
+            const tokens p_img = { U, IMG, Q1, A };
+            const tokens u2_boundary = { EOG, U, Q2, A, IMG };  // IMG sits at the last token right before answer 2
+            const tokens u3_img = { EOG, U, IMG, Q3, A };
+            const tokens held_img = cat({ p_img, a1_gen, u2_boundary, a2_gen });
+            const std::vector<server_answer> ans_img = {
+                { p_img.size(), p_img.size() + a1_gen.size(), EOG },
+                { p_img.size() + a1_gen.size() + u2_boundary.size(),
+                  p_img.size() + a1_gen.size() + u2_boundary.size() + a2_gen.size(), EOG },
+            };
+            const tokens a2_ren = { 21, 26, 27 };  // 3 tokens replacing 2-token a2_gen -> delta -1
+            const tokens next_img = cat({ p_img, a1_ren, u2_boundary, a2_ren, u3_img });
+            const int64_t orig_img_t1 = 1;
+            const int64_t orig_img_t2_boundary = static_cast<int64_t>(p_img.size() + a1_ren.size() + u2_boundary.size() - 1);
+            const int64_t orig_img_t3 = static_cast<int64_t>(p_img.size() + a1_ren.size() + u2_boundary.size() + a2_ren.size() + 2);
+            std::vector<server_splice_step>  steps;
+            std::vector<server_splice_shift> shifts;
+            const tokens out = server_splice_answers(held_img, next_img, ans_img, same_fn, steps, &shifts);
+            const std::vector<int64_t> moved = {
+                server_apply_splice_shifts(orig_img_t1, shifts),
+                server_apply_splice_shifts(orig_img_t2_boundary, shifts),
+                server_apply_splice_shifts(orig_img_t3, shifts),
+            };
+            const bool ok = shifts.size() == 2 && shifts[0].delta == -1 && shifts[1].delta == -1 &&
+                            moved[0] == orig_img_t1 &&
+                            moved[1] == orig_img_t2_boundary - 1 &&
+                            moved[2] == orig_img_t3 - 2 &&
+                            server_verify_image_cells(moved, out, IMG) == -1;
+            std::printf("%s Issue #4 two splices shift boundary turn-2 image by -1 and turn-3 image by -2 onto IMG tokens\n",
+                        ok ? "PASS" : "FAIL");
+            n_fail += ok ? 0 : 1;
+        }
+
+        // Case 3: no splice leaves shifts empty and cell verification rejects stale/non-IMG or out-of-range cells
+        {
+            std::vector<server_splice_step>  steps;
+            std::vector<server_splice_shift> shifts;
+            const tokens out = server_splice_answers(held, cat({ held, u3 }), answers, same_fn, steps, &shifts);
+            const bool no_shift_ok = shifts.empty();
+            const bool bad_tok_rejected = server_verify_image_cells({ 0 }, out, IMG) == 0;
+            const bool oob_rejected = server_verify_image_cells({ static_cast<int64_t>(out.size()) }, out, IMG) == 0;
+            const bool ok = no_shift_ok && bad_tok_rejected && oob_rejected;
+            std::printf("%s Issue #4 no-splice emits empty shifts and cell verifier rejects non-IMG and OOB cells\n",
+                        ok ? "PASS" : "FAIL");
+            n_fail += ok ? 0 : 1;
+        }
+    }
+
     // the slot's tokens truncated inside the second answer: its record goes, the first stays
     {
         std::vector<server_answer> kept = answers;
