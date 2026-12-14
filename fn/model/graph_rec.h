@@ -23,15 +23,25 @@ enum class grec_kind : int32_t { kernel, coop, copy, copy_peer, copy_2d, set, se
 
 struct grec_op {
     grec_kind       kind;
-    const void *    func = nullptr;  // kernels
-    cudaGraphNode_t node = nullptr;  // nodes of the captured graph (null for events)
+    const void *    func  = nullptr;  // kernels
+    cudaGraphNode_t node  = nullptr;  // nodes of the captured graph (null for events)
+    void *          dst   = nullptr;  // cached copy / memset params
+    const void *    src   = nullptr;
+    size_t          dp    = 0;
+    size_t          sp    = 0;
+    size_t          w     = 0;
+    size_t          h     = 0;
+    int             dd    = 0;
+    int             sd    = 0;
+    int             v     = 0;
+    cudaMemcpyKind  mkind = cudaMemcpyDefault;
 };
 
 class graph_rec {
   public:
-    // capture: ops is filled; update: ops is matched against, exec takes the arguments
+    // capture: ops is filled; update: ops is matched against (and updated when params change), exec takes the arguments
     void begin_capture(std::vector<grec_op> * ops);
-    void begin_update(const std::vector<grec_op> * ops, cudaGraphExec_t exec);
+    void begin_update(std::vector<grec_op> * ops, cudaGraphExec_t exec);
     // the recorder off the thread; true when nothing mismatched (and, updating, every op was matched)
     bool end();
 
@@ -53,15 +63,15 @@ class graph_rec {
     cudaError_t event_wait(cudaStream_t s, cudaEvent_t e, unsigned int flags);
 
   private:
-    bool                         capture_ = false;
-    std::vector<grec_op> *       out_     = nullptr;
-    const std::vector<grec_op> * in_      = nullptr;
-    cudaGraphExec_t              exec_    = nullptr;
-    size_t                       at_      = 0;
-    bool                         bad_     = false;
+    bool                   capture_ = false;
+    std::vector<grec_op> * out_     = nullptr;
+    std::vector<grec_op> * in_      = nullptr;
+    cudaGraphExec_t        exec_    = nullptr;
+    size_t                 at_      = 0;
+    bool                   bad_     = false;
 
-    void            note(grec_kind k, const void * f, cudaStream_t s);
-    const grec_op * next(grec_kind k, const void * f);
+    grec_op * note(grec_kind k, const void * f, cudaStream_t s);
+    grec_op * next(grec_kind k, const void * f);
 };
 
 // the calling thread's recorder (null: none)

@@ -6,7 +6,7 @@ QFFL is a standalone Linux serving engine for Qwen4-35B-A3B on Tesla V100 GPUs. 
 
 QFFL serves Unsloth's two-shard GGUF weights of Qwen4-35B-A3B paired with the standalone eight-bit multi-token prediction draft head (`mtp-Qwen4-35B-A3B-Q8_0.gguf`). Speculative decoding is the only decode path, proposing three draft tokens per step by default.
 
-Choose your checkpoint and topology to match your cards and context needs. Eight-bit `Q8_0` is the recommended build whenever you have two or four cards because it preserves full coding accuracy. Four-bit `UD-Q4_K_XL` (base or abliterated) fits onto a single 32 GB V100 with up to 416K solo context, or expands the shared key-value pool on multi-card setups. Two cards running tensor parallelism support up to eight concurrent slots sharing a 1.5M-token (`Q8_0`) or 2.0M-token (`UD-Q4_K_XL`) pool with a 1M-token per-slot ceiling. Four cards split evenly across two hosts over RoCE or TCP expand that pool to four million tokens across eight to sixteen slots.
+Choose your checkpoint and topology to match your cards and context needs. Eight-bit `Q8_0` is the recommended build whenever you have two or four cards because it preserves full coding accuracy. Four-bit `UD-Q4_K_XL` (base or abliterated) and three-bit `GSQ-RCO IQ3_XXS` fit onto a single 32 GB V100 with room for long solo context, or expand the shared key-value pool on multi-card setups. Two cards running tensor parallelism support up to eight concurrent slots sharing a 1.5M-token (`Q8_0`) or 2.0M-token (`UD-Q4_K_XL`) pool with a 1M-token per-slot ceiling. Four cards split evenly across two hosts over RoCE or TCP expand that pool to four million tokens across eight to sixteen slots.
 
 ## Serving Features and Defaults
 
@@ -86,6 +86,8 @@ build-qffl/bin/llama-server --host 127.0.0.1 --port 8190 -np 8 \
 Release v3 adds single-card resident serving, four-card two-host split serving, and a one-million-token per-slot context ceiling on multi-card setups. It cuts memory overhead through eight-bit draft caches, half-precision sparse-attention summaries, and faster Volta eight-warp prefill tiles.
 
 On the serving side, v3 adds zero-idle-VRAM host-streamed vision for up to sixteen images per request alongside built-in Thinking Mode defaults. It also enables the gated host n-gram draft chain by default, exports draft telemetry over `/metrics`, adds optional adaptive draft depth, and supports abliterated `UD-Q4_K_XL` weights.
+
+Updates on `main` since v3 add native three-bit `GSQ-RCO IQ3_XXS` support and stop joint CUDA Graph recapture stalls when active user counts change. They also fix peer-to-peer capture ordering, five-to-eight-user expert batching, and prefill graph reuse across prompt chunk sizes. See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 
 ## Contributors and Credits
 

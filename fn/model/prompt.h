@@ -443,7 +443,10 @@ class prompt_path {
     std::unordered_map<uint64_t, std::shared_ptr<unit_graph_entry>> ugraphs_;
     uint64_t                      period_key(const prompt_chunk & c, int32_t l0, int32_t l1) const;
     uint64_t                      unit_key(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j) const;
-    int64_t                       graph_nodes_ = 0;
+    void                          drop_ugraph(uint64_t key);
+    void                          put_ugraph(uint64_t key, std::shared_ptr<unit_graph_entry> ne);
+    int64_t                       graph_nodes_  = 0;
+    uint64_t                      ugraph_clock_ = 0;
     int32_t *                     skew_host_   = nullptr;  // pinned [RC][10] (test_skew_experts)
     bool                          skew_        = false;
     // APF2: the ladder's selection: a product's route at rows (force: prompt_route_force's field), whether any piece

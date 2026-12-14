@@ -294,6 +294,44 @@ void decode_iq4_xs(const uint8_t * b, float * y) {
     }
 }
 
+// ggml-quants.c lines 2751-2799 (the IQ1_M row decoder): qs[32] at 0, qh[16] at 32, scales[8] (4 u16) at 48
+void decode_iq1_m(const uint8_t * b, float * y) {
+    const uint16_t sc[4] = {u16_at(b + 48), u16_at(b + 50), u16_at(b + 52), u16_at(b + 54)};
+    const uint16_t d_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
+                                                 ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+    const float d = f16_to_f32(d_u16);
+    const uint8_t * qs = b;
+    const uint8_t * qh = b + 32;
+    for (int32_t ib = 0; ib < 8; ++ib) {
+        const uint32_t sc6 = (sc[ib / 2] >> (6 * (ib % 2))) & 0x3fu;
+        const float dl1 = d * static_cast<float>(2u * (sc6 & 7u) + 1u);
+        const float dl2 = d * static_cast<float>(2u * (sc6 >> 3) + 1u);
+        const uint32_t idx[4] = {
+            static_cast<uint32_t>(qs[0]) | ((static_cast<uint32_t>(qh[0]) << 8) & 0x700u),
+            static_cast<uint32_t>(qs[1]) | ((static_cast<uint32_t>(qh[0]) << 4) & 0x700u),
+            static_cast<uint32_t>(qs[2]) | ((static_cast<uint32_t>(qh[1]) << 8) & 0x700u),
+            static_cast<uint32_t>(qs[3]) | ((static_cast<uint32_t>(qh[1]) << 4) & 0x700u),
+        };
+        const float delta[4] = {
+            (qh[0] & 0x08u) ? -0.125f : 0.125f,
+            (qh[0] & 0x80u) ? -0.125f : 0.125f,
+            (qh[1] & 0x08u) ? -0.125f : 0.125f,
+            (qh[1] & 0x80u) ? -0.125f : 0.125f,
+        };
+        for (int32_t l = 0; l < 4; ++l) {
+            const float dl = l < 2 ? dl1 : dl2;
+            const uint64_t entry = fn::experts::iq1s_grid[idx[l]];
+            for (int32_t j = 0; j < 8; ++j) {
+                const int8_t g = static_cast<int8_t>(grid_byte(entry, j));
+                y[j] = dl * (static_cast<float>(g) + delta[l]);
+            }
+            y += 8;
+        }
+        qs += 4;
+        qh += 2;
+    }
+}
+
 } // namespace
 
 // BF16, F16 and F32: ggml/src/ggml.c lines 469-487 (ggml_fp16_to_fp32_row, ggml_bf16_to_fp32_row) and ggml-impl.h
@@ -338,6 +376,9 @@ void decode_block(wfmt f, const uint8_t * block, float * out) {
             return;
         case wfmt::q5_1:
             decode_q5_1(block, out);
+            return;
+        case wfmt::iq1_m:
+            decode_iq1_m(block, out);
             return;
         case wfmt::bf16:
             *out = bf16_to_f32(u16_at(block));

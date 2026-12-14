@@ -58,6 +58,8 @@ inline constexpr gu_inst q4_gu[]       = { FN_EXPERTS_Q4_GATE_UP_INSTANCES(FN_EX
 inline constexpr dn_inst q4_dn[]       = { FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_PROFILE_DN) };
 inline constexpr gu_inst q2d_gu[]      = { FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(FN_EXPERTS_PROFILE_GU) };
 inline constexpr dn_inst q2d_dn[]      = { FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_PROFILE_DN) };
+inline constexpr gu_inst gsq_gu[]      = { FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_PROFILE_GU) };
+inline constexpr dn_inst gsq_dn[]      = { FN_EXPERTS_GSQ_DOWN_INSTANCES(FN_EXPERTS_PROFILE_DN) };
 #undef FN_EXPERTS_PROFILE_GU
 #undef FN_EXPERTS_PROFILE_DN
 
@@ -88,14 +90,16 @@ template <int N> constexpr dn_list dn_of(const dn_inst (&src)[N], int32_t draft)
 inline constexpr expert_profile expert_profiles[] = {
     { "IQ3_XXS",    profile_src::gu_of(profile_src::deployed_gu, 0),  profile_src::dn_of(profile_src::deployed_dn, 0)  },
     { "UD-Q4_K_XL", profile_src::gu_of(profile_src::q4_gu,       -1), profile_src::dn_of(profile_src::q4_dn,       -1) },
-    { "Q8_0 draft", profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::deployed_dn, 1)  },
-    { "Q2_0 draft", profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
+    { "Q8_0 draft",  profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::deployed_dn, 1)  },
+    { "Q2_0 draft",  profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
+    { "GSQ-IQ3_XXS", profile_src::gu_of(profile_src::gsq_gu,      -1), profile_src::dn_of(profile_src::gsq_dn,      -1) },
 };
 inline constexpr int32_t n_expert_profiles = int32_t(sizeof(expert_profiles) / sizeof(expert_profiles[0]));
 static_assert(expert_profiles[0].gu.n + expert_profiles[2].gu.n == n_gate_up_inst &&
                   expert_profiles[0].dn.n + expert_profiles[2].dn.n == n_down_inst &&
                   expert_profiles[1].gu.n == n_q4_gate_up_inst && expert_profiles[1].dn.n == n_q4_down_inst &&
-                  expert_profiles[3].gu.n == n_draft_q2_gate_up_inst && expert_profiles[3].dn.n == n_draft_q2_down_inst,
+                  expert_profiles[3].gu.n == n_draft_q2_gate_up_inst && expert_profiles[3].dn.n == n_draft_q2_down_inst &&
+                  expert_profiles[4].gu.n == n_gsq_gate_up_inst && expert_profiles[4].dn.n == n_gsq_down_inst,
               "the profiles hold every listed instance");
 
 constexpr bool profile_has_gu(const expert_profile & p, fmt f, fn::dense::fmt g, fn::dense::fmt u) {
@@ -128,9 +132,9 @@ constexpr int32_t profile_of(fmt f, fn::dense::fmt g, fn::dense::fmt u, fmt d, f
 
 // every compiled profile's gate/up triples and down pairs as flat sets, built at compile time: the launches' checks
 // are one indexed read (TTTS3 Amendment 1 line 3: no search over the profiles a launch)
-constexpr int32_t n_fmts  = int32_t(fmt::q6_k) + 1;
+constexpr int32_t n_fmts  = int32_t(fmt::iq1_m) + 1;
 constexpr int32_t n_dfmts = int32_t(fn::dense::fmt::f32) + 1;
-static_assert(n_fmts == 12 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
+static_assert(n_fmts == 13 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
 
 struct compiled_sets {
     bool gu[n_fmts][n_dfmts][n_dfmts] = {};

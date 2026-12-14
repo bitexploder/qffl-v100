@@ -26,9 +26,10 @@ enum class wfmt : int32_t {
     f16,
     f32,
     q5_1, // ME1: the Unsloth Q4 candidate's routed down (not in the deployed model)
+    iq1_m, // QFFL-GSQ: GSQ-RCO IQ3_XXS layer 1 routed gate/up
 };
 
-constexpr int32_t n_wfmt = 16;
+constexpr int32_t n_wfmt = 17;
 
 struct wfmt_info {
     const char * name;    // "iq2_xxs", ..., "f32"

@@ -56,6 +56,7 @@ constexpr d_range deployed[] = {
     {wfmt::q5_k, iq4_w_lo / 1953, iq4_w_hi / 1953, iq4_w_lo / 63, iq4_w_hi / 63},
     {wfmt::q5_1, iq4_w_lo / 31, iq4_w_hi / 31, iq4_w_lo / 2, iq4_w_hi / 2},
     {wfmt::q8_0, iq4_w_lo / 127, iq4_w_hi / 127},
+    {wfmt::iq1_m, iq4_w_lo / 17, iq4_w_hi / 17},
 };
 
 // an F16 scale: magnitude log-uniform in [lo_v, hi_v], rounded to F16 (Amendment 1's range is always a normal F16
@@ -134,6 +135,16 @@ bool fill_blocks(wfmt f, uint64_t seed, int64_t n_blocks, uint8_t * dst, double 
                 put_u16(b, scale_f16(r, false, lo, hi));
                 put_u16(b + 2, scale_f16(r, false, lo2, hi2));
                 break;
+            case wfmt::iq1_m: {
+                // QFFL-GSQ: FP16 d packed into the top nibble of each of the four u16 scale words at bytes 48..55
+                const uint16_t d = scale_f16(r, true, lo, hi);
+                for (int32_t k = 0; k < 4; ++k) {
+                    uint16_t sc = static_cast<uint16_t>(b[48 + 2 * k] | (b[49 + 2 * k] << 8));
+                    sc = static_cast<uint16_t>((sc & 0x0fffu) | (((d >> (4 * k)) & 0xfu) << 12));
+                    put_u16(b + 48 + 2 * k, sc);
+                }
+                break;
+            }
             case wfmt::bf16:
             case wfmt::f16:
             case wfmt::f32:

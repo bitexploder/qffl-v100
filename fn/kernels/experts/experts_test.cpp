@@ -58,8 +58,9 @@ constexpr int32_t n_sm = 72;                // the gate/up grid: the snake deal 
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[12] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1,  wfmt::q6_k}; // fmt's order
+    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+                               wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq1_m}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -94,7 +95,8 @@ template <typename F> void parallel_for(int32_t n, const F & fn) {
 
 bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool down, bool gu) {
     const fn::quant::wfmt q = to_quant(f);
-    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k); // DR1/Q4-35B: down shape for dual-use formats
+    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k || f == fmt::iq2_xxs || f == fmt::iq2_xs ||
+                                   f == fmt::iq2_s || f == fmt::iq3_xxs || f == fmt::iq3_s); // dual-use down shapes
     const bool q2_gu = gu && f == fmt::q2_0;     // ME7: Q2_0's gate/up shape, likewise
     const bool dn = (is_down(f) && !q2_gu) || alt_down;
     const int64_t n_per_row = dn ? NFF : D;
@@ -3852,7 +3854,8 @@ void fmu2_lanes(test_ctx &                     c,
         for (row_case & rc : sp4_route_cases(c, master, rr, rng)) {
             cases.push_back(std::move(rc));
         }
-        for (const fmt f : { fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k, fmt::q8_0 }) {
+        for (const fmt f : { fmt::iq1_m, fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k,
+                             fmt::q5_k, fmt::q8_0 }) {
             const auto gi = std::find_if(gus.begin(), gus.end(), [&](const gu_inst_t & g) { return g.f == f; });
             if (gi == gus.end()) {
                 continue;
@@ -3868,10 +3871,12 @@ void fmu2_lanes(test_ctx &                     c,
                     const int32_t   card = lanes % 2;
                     const dev_mem * w    = dev_packed(c, f, false, card);
                     for (const int32_t hm : { 0, 1 }) {
-                        const int32_t max_grp =
-                            ((g.f == fmt::q4_k || g.f == fmt::q5_k || g.f == fmt::q8_0) && g.fg == fn::dense::fmt::q8_0 &&
-                             g.fu == fn::dense::fmt::q8_0) ? 2 : 1;
-                        for (int32_t grp = 0; grp < max_grp; ++grp) {
+                        const bool can_grp = (g.f == fmt::q4_k || g.f == fmt::q5_k || g.f == fmt::q8_0 ||
+                                              g.f == fmt::iq1_m || is_iq2(g.f) || is_iq3(g.f)) &&
+                                             g.fg == fn::dense::fmt::q8_0 && g.fu == fn::dense::fmt::q8_0;
+                        const int32_t min_grp = g.f == fmt::iq1_m ? 1 : 0;
+                        const int32_t max_grp = can_grp ? 2 : 1;
+                        for (int32_t grp = min_grp; grp < max_grp; ++grp) {
                         if (lanes > 4 && grp == 0) {
                             continue;
                         }
@@ -3955,8 +3960,8 @@ void fmu2_lanes(test_ctx &                     c,
                             ok      = gate_up(g.f, g.fg, g.fu, rr, gargs(0, k), s);
                             la.s[k] = gargs(1, k);
                         }
-                        // FMS13: IQ3 below four rows has no lanes body: refused, and each lane's own gate_up runs
-                        const bool alone = is_iq3(f) && rr < 4;
+                        // FMS13: IQ3 below four rows has no ungrouped lanes body: refused, and each lane's own gate_up runs
+                        const bool alone = is_iq3(f) && rr < 4 && grp == 0;
                         const bool sup   = ok && gate_up_lanes_supported(g.f, g.fg, g.fu, lanes, rr, la);
                         const bool gsup  = alone ? !sup : sup;
                         if (alone) {
@@ -4052,7 +4057,9 @@ void fmu2_lanes(test_ctx &                     c,
                             const dev_mem * wd  = dev_packed(c, d.f, true, card);
                             bool            dok = ok && wd != nullptr;
                             down_lanes_args da{};
-                            if (grp == 1 && (d.f == fmt::q5_k || d.f == fmt::q6_k || d.f == fmt::q8_0) && d.fs == fmt::q8_0) {
+                            if (grp == 1 && (d.f == fmt::q5_k || d.f == fmt::q6_k || d.f == fmt::q8_0 ||
+                                             is_iq2(d.f) || is_iq3(d.f)) &&
+                                d.fs == fmt::q8_0) {
                                 da.group_meta = gmeta.p;
                             }
                             if (lanes > 4 && da.group_meta == nullptr) {
@@ -4465,6 +4472,19 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
     }
     // ME7: "q2d", the Q2 draft's own lists (experts_inst.h FN_EXPERTS_DRAFT_Q2_*), gate/up and down
     const bool q2d = sel == "q2d";
+    const bool gsq = sel == "gsq";
+    for (int32_t i = 0; gsq && i < n_gsq_gate_up_inst; ++i) {
+        gu_inst_t g{};
+        int32_t layer = 0;
+        gsq_gate_up_inst(i, g.f, g.fg, g.fu, layer);
+        gus.push_back(g);
+    }
+    for (int32_t i = 0; gsq && i < n_gsq_down_inst; ++i) {
+        dn_inst_t d{};
+        int32_t layer = 0;
+        gsq_down_inst(i, d.f, d.fs, layer);
+        dns.push_back(d);
+    }
     for (int32_t i = 0; q2d && i < n_draft_q2_gate_up_inst; ++i) {
         gu_inst_t g{};
         int32_t layer = 0;
@@ -4493,7 +4513,7 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
             dns.push_back(d);
         }
     }
-    for (int32_t i = 0; !q4 && !q2d && i < n_gate_up_inst; ++i) {
+    for (int32_t i = 0; !q4 && !q2d && !gsq && i < n_gate_up_inst; ++i) {
         gu_inst_t g{};
         int32_t layer = 0;
         gate_up_inst(i, g.f, g.fg, g.fu, layer);
@@ -4508,7 +4528,7 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
             gus.push_back(g);
         }
     }
-    for (int32_t i = 0; !q4 && !q2d && i < n_down_inst; ++i) {
+    for (int32_t i = 0; !q4 && !q2d && !gsq && i < n_down_inst; ++i) {
         dn_inst_t d{};
         int32_t layer = 0;
         down_inst(i, d.f, d.fs, layer);
@@ -4553,6 +4573,18 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
                !load_synth(fmt::q6_k, dir, c.routed[rkey(fmt::q6_k, true)]))) {
         fprintf(stderr, "ex-test: synthetic Q4-35B down formats failed\n");
         return 1;
+    }
+    if (gsq) {
+        if (!load_synth(fmt::iq1_m, dir, c.routed[rkey(fmt::iq1_m, false)])) {
+            fprintf(stderr, "ex-test: synthetic IQ1_M gate/up failed\n");
+            return 1;
+        }
+        for (const fmt f : {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s}) {
+            if (!load_synth(f, dir, c.routed[rkey(f, true)], false, true)) {
+                fprintf(stderr, "ex-test: synthetic %s down failed\n", fmt_name(f));
+                return 1;
+            }
+        }
     }
     // TTTS3 step 8: layer real_layer's routed experts in place of the synthetic ones of its two formats
     if (real_layer >= 0 && (!load_real(real_gu, false, real_dirs, real_layer, c.routed[rkey(real_gu, false)]) ||
@@ -4723,9 +4755,9 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
     me1_resolve(c); // ME1: GPU-side resolution's two small kernels
     me3_graph_replay(c); // ME3: resolve captured once and replayed with changed routes and residency
     me3_wait_post(c);    // ME3: a replay's waits and stamp as kernels
-    me8_routes(c, gus, dns, Bs, q2d, q4);  // ME8: one router for both cards, captured once and replayed on new routes
+    me8_routes(c, gus, dns, Bs, q2d, q4 || gsq);  // ME8: one router for both cards, captured once and replayed on new routes
     me10_finish(c, master, Bs);       // ME10: the one-device finish against combine + X-F's exchange
-    if (!q2d && !q4) {
+    if (!q2d && !q4 && !gsq) {
         me10_pair(c, gus, master, Bs); // ME10: both shards' gate/up in one launch against two
     }
     if (!q2d && std::find(Bs.begin(), Bs.end(), max_rows) != Bs.end()) {

@@ -1696,10 +1696,6 @@ __global__ void set_int_kernel(int32_t * p, int32_t v) {
 
 std::atomic<uint32_t> prompt_select_smem{ 0u };
 
-constexpr int32_t prompt_sub_slab(int32_t n_cells) {
-    return n_cells <= 262144 ? prompt_slab : n_cells <= 524288 ? 64 : 32;
-}
-
 constexpr size_t prompt_depth_bytes = 512; // up to 128 sub-slabs (prompt_max_rows / 32)
 
 }  // namespace

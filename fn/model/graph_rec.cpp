@@ -51,7 +51,7 @@ void graph_rec::begin_capture(std::vector<grec_op> * ops) {
     graph_rec_set(this);
 }
 
-void graph_rec::begin_update(const std::vector<grec_op> * ops, cudaGraphExec_t exec) {
+void graph_rec::begin_update(std::vector<grec_op> * ops, cudaGraphExec_t exec) {
     capture_ = false;
     out_     = nullptr;
     in_      = ops;
@@ -67,8 +67,10 @@ bool graph_rec::end() {
 }
 
 // capture: the op's node (the stream's capture depends on it alone after the op) in order; events: their place only
-void graph_rec::note(grec_kind k, const void * f, cudaStream_t s) {
-    grec_op op{ k, f, nullptr };
+grec_op * graph_rec::note(grec_kind k, const void * f, cudaStream_t s) {
+    grec_op op{};
+    op.kind = k;
+    op.func = f;
     if (k != grec_kind::event_record && k != grec_kind::event_wait) {
         cudaStreamCaptureStatus st   = cudaStreamCaptureStatusNone;
         const cudaGraphNode_t * deps = nullptr;
@@ -81,9 +83,10 @@ void graph_rec::note(grec_kind k, const void * f, cudaStream_t s) {
         }
     }
     out_->push_back(op);
+    return &out_->back();
 }
 
-const grec_op * graph_rec::next(grec_kind k, const void * f) {
+grec_op * graph_rec::next(grec_kind k, const void * f) {
     if (bad_ || in_ == nullptr || at_ >= in_->size() || (*in_)[at_].kind != k || (*in_)[at_].func != f) {
         bad_ = true;
         return nullptr;
@@ -100,7 +103,7 @@ cudaError_t graph_rec::launch(grec_kind k, const void * f, dim3 g, dim3 b, void 
         }
         return e;
     }
-    const grec_op * op = next(k, f);
+    grec_op * op = next(k, f);
     if (op != nullptr) {
         cudaKernelNodeParams p = {};
         p.func                 = const_cast<void *>(f);
@@ -120,14 +123,28 @@ cudaError_t graph_rec::copy(void * dst, const void * src, size_t n, cudaMemcpyKi
     if (capture_) {
         const cudaError_t e = __real_cudaMemcpyAsync(dst, src, n, kind, s);
         if (e == cudaSuccess) {
-            note(grec_kind::copy, nullptr, s);
+            grec_op * op = note(grec_kind::copy, nullptr, s);
+            op->dst      = dst;
+            op->src      = src;
+            op->w        = n;
+            op->mkind    = kind;
         }
         return e;
     }
-    const grec_op * op = next(grec_kind::copy, nullptr);
-    if (op != nullptr && cudaGraphExecMemcpyNodeSetParams1D(exec_, op->node, dst, src, n, kind) != cudaSuccess) {
-        (void) cudaGetLastError();
-        bad_ = true;
+    grec_op * op = next(grec_kind::copy, nullptr);
+    if (op != nullptr) {
+        if (op->dst == dst && op->src == src && op->w == n && op->mkind == kind) {
+            return cudaSuccess;
+        }
+        if (cudaGraphExecMemcpyNodeSetParams1D(exec_, op->node, dst, src, n, kind) != cudaSuccess) {
+            (void) cudaGetLastError();
+            bad_ = true;
+        } else {
+            op->dst   = dst;
+            op->src   = src;
+            op->w     = n;
+            op->mkind = kind;
+        }
     }
     return cudaSuccess;
 }
@@ -136,21 +153,23 @@ cudaError_t graph_rec::copy_peer(void * dst, int dd, const void * src, int sd, s
     if (capture_) {
         const cudaError_t e = __real_cudaMemcpyPeerAsync(dst, dd, src, sd, n, s);
         if (e == cudaSuccess) {
-            note(grec_kind::copy_peer, nullptr, s);
+            grec_op * op = note(grec_kind::copy_peer, nullptr, s);
+            op->dst      = dst;
+            op->src      = src;
+            op->dd       = dd;
+            op->sd       = sd;
+            op->w        = n;
         }
         return e;
     }
-    const grec_op * op = next(grec_kind::copy_peer, nullptr);
+    grec_op * op = next(grec_kind::copy_peer, nullptr);
     if (op != nullptr) {
-        cudaMemcpy3DParms p = {};
-        p.srcPtr            = make_cudaPitchedPtr(const_cast<void *>(src), n, n, 1);
-        p.dstPtr            = make_cudaPitchedPtr(dst, n, n, 1);
-        p.extent            = make_cudaExtent(n, 1, 1);
-        p.kind              = cudaMemcpyDefault;  // the unified addresses name both devices
-        if (cudaGraphExecMemcpyNodeSetParams(exec_, op->node, &p) != cudaSuccess) {
-            (void) cudaGetLastError();
-            bad_ = true;
+        // Preserve native cudaMemcpyPeerAsync P2P node on CUDA 12.8 / Volta PCIe: updating with cudaMemcpyDefault
+        // degrades P2P bandwidth ~4x. Skip when identical; re-capture natively if any peer copy param ever differs.
+        if (op->dst == dst && op->src == src && op->dd == dd && op->sd == sd && op->w == n) {
+            return cudaSuccess;
         }
+        bad_ = true;
     }
     return cudaSuccess;
 }
@@ -166,12 +185,23 @@ cudaError_t graph_rec::copy_2d(void *         dst,
     if (capture_) {
         const cudaError_t e = __real_cudaMemcpy2DAsync(dst, dp, src, sp, w, h, kind, s);
         if (e == cudaSuccess) {
-            note(grec_kind::copy_2d, nullptr, s);
+            grec_op * op = note(grec_kind::copy_2d, nullptr, s);
+            op->dst      = dst;
+            op->src      = src;
+            op->dp       = dp;
+            op->sp       = sp;
+            op->w        = w;
+            op->h        = h;
+            op->mkind    = kind;
         }
         return e;
     }
-    const grec_op * op = next(grec_kind::copy_2d, nullptr);
+    grec_op * op = next(grec_kind::copy_2d, nullptr);
     if (op != nullptr) {
+        if (op->dst == dst && op->src == src && op->dp == dp && op->sp == sp && op->w == w && op->h == h &&
+            op->mkind == kind) {
+            return cudaSuccess;
+        }
         cudaMemcpy3DParms p = {};
         p.srcPtr            = make_cudaPitchedPtr(const_cast<void *>(src), sp, w, h);
         p.dstPtr            = make_cudaPitchedPtr(dst, dp, w, h);
@@ -180,6 +210,14 @@ cudaError_t graph_rec::copy_2d(void *         dst,
         if (cudaGraphExecMemcpyNodeSetParams(exec_, op->node, &p) != cudaSuccess) {
             (void) cudaGetLastError();
             bad_ = true;
+        } else {
+            op->dst   = dst;
+            op->src   = src;
+            op->dp    = dp;
+            op->sp    = sp;
+            op->w     = w;
+            op->h     = h;
+            op->mkind = kind;
         }
     }
     return cudaSuccess;
@@ -189,15 +227,22 @@ cudaError_t graph_rec::set(void * dst, int v, size_t n, cudaStream_t s) {
     if (capture_) {
         const cudaError_t e = __real_cudaMemsetAsync(dst, v, n, s);
         if (e == cudaSuccess) {
-            note(grec_kind::set, nullptr, s);
+            grec_op * op = note(grec_kind::set, nullptr, s);
+            op->dst      = dst;
+            op->v        = v & 0xff;
+            op->w        = n;
         }
         return e;
     }
-    const grec_op * op = next(grec_kind::set, nullptr);
+    grec_op * op = next(grec_kind::set, nullptr);
     if (op != nullptr) {
+        const int val = v & 0xff;
+        if (op->dst == dst && op->v == val && op->w == n) {
+            return cudaSuccess;
+        }
         cudaMemsetParams p = {};
         p.dst              = dst;
-        p.value            = static_cast<unsigned int>(v & 0xff);
+        p.value            = static_cast<unsigned int>(val);
         p.elementSize      = 1;
         p.width            = n;
         p.height           = 1;
@@ -205,6 +250,10 @@ cudaError_t graph_rec::set(void * dst, int v, size_t n, cudaStream_t s) {
         if (cudaGraphExecMemsetNodeSetParams(exec_, op->node, &p) != cudaSuccess) {
             (void) cudaGetLastError();
             bad_ = true;
+        } else {
+            op->dst = dst;
+            op->v   = val;
+            op->w   = n;
         }
     }
     return cudaSuccess;
@@ -214,15 +263,24 @@ cudaError_t graph_rec::set_2d(void * dst, size_t pitch, int v, size_t w, size_t 
     if (capture_) {
         const cudaError_t e = __real_cudaMemset2DAsync(dst, pitch, v, w, h, s);
         if (e == cudaSuccess) {
-            note(grec_kind::set_2d, nullptr, s);
+            grec_op * op = note(grec_kind::set_2d, nullptr, s);
+            op->dst      = dst;
+            op->dp       = pitch;
+            op->v        = v & 0xff;
+            op->w        = w;
+            op->h        = h;
         }
         return e;
     }
-    const grec_op * op = next(grec_kind::set_2d, nullptr);
+    grec_op * op = next(grec_kind::set_2d, nullptr);
     if (op != nullptr) {
+        const int val = v & 0xff;
+        if (op->dst == dst && op->dp == pitch && op->v == val && op->w == w && op->h == h) {
+            return cudaSuccess;
+        }
         cudaMemsetParams p = {};
         p.dst              = dst;
-        p.value            = static_cast<unsigned int>(v & 0xff);
+        p.value            = static_cast<unsigned int>(val);
         p.elementSize      = 1;
         p.width            = w;
         p.height           = h;
@@ -230,6 +288,12 @@ cudaError_t graph_rec::set_2d(void * dst, size_t pitch, int v, size_t w, size_t 
         if (cudaGraphExecMemsetNodeSetParams(exec_, op->node, &p) != cudaSuccess) {
             (void) cudaGetLastError();
             bad_ = true;
+        } else {
+            op->dst = dst;
+            op->dp  = pitch;
+            op->v   = val;
+            op->w   = w;
+            op->h   = h;
         }
     }
     return cudaSuccess;

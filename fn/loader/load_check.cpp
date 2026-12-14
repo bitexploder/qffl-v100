@@ -195,7 +195,7 @@ ex_ws carve_ex(uint8_t * p) {
 }
 
 bool ex1_fmt_of(const char * name, experts::fmt & f) {
-    for (int32_t i = 0; i <= (int32_t)experts::fmt::iq4_nl; ++i) {
+    for (int32_t i = 0; i <= (int32_t)experts::fmt::iq1_m; ++i) {
         if (std::strcmp(experts::fmt_name((experts::fmt)i), name) == 0) {
             f = (experts::fmt)i;
             return true;

@@ -356,6 +356,9 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_gu_body_q4_k.cu
     kernels/experts/experts_gu_body_q5_k.cu
     kernels/experts/experts_gu_body_q8_0.cu
+    kernels/experts/experts_gu_iq1_m.cu
+    kernels/experts/experts_gu_group_iq2.cu
+    kernels/experts/experts_gu_group_iq3.cu
     kernels/experts/experts_inst.h
     kernels/experts/experts_meta.cuh
     kernels/experts/experts_prompt.cu

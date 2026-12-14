@@ -89,8 +89,8 @@
 namespace fn::experts {
 
 // q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down), the Unsloth Q4 candidate's routed formats;
-// Q4-35B: q5_k and q6_k down
-enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k };
+// Q4-35B: q5_k and q6_k down; QFFL-GSQ: iq1_m routed gate/up
+enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k, iq1_m };
 
 constexpr int32_t n_ff_card = fn::n_ff_expert / 2;       // channels a card owns per expert (320 FN38, 256 Q4-35B)
 constexpr int32_t max_rows = 5;                          // SP2: the five-row verification pass
@@ -184,8 +184,8 @@ int64_t down_bytes(fmt f);
 
 // the grid tables' buffer: iq2xxs, iq2xs, iq2s, iq3xxs, iq3s grids and kvalues_iq4nl at fixed offsets, then (FMS4
 // item 2) the three IQ2 grids' selector tables, derived from the first three: 4 bytes an entry, nibble k the level code
-// of byte k (8 -> 0, 25 -> 1, 43 -> 2)
-constexpr size_t grid_bytes = 2048 + 4096 + 8192 + 1024 + 2048 + 16 + 1024 + 2048 + 4096;
+// of byte k (8 -> 0, 25 -> 1, 43 -> 2), then (QFFL-GSQ) the 2-bit packed iq1s_grid table (2048 x 2 B = 4096 B)
+constexpr size_t grid_bytes = 2048 + 4096 + 8192 + 1024 + 2048 + 16 + 1024 + 2048 + 4096 + 4096;
 // fill dst (grid_bytes) from the tables: src[i] and src_bytes[i] in the order above, then the selector tables; false
 // on a size mismatch or an IQ2 grid byte other than 8, 25 and 43
 bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * dst);
@@ -364,6 +364,11 @@ constexpr int32_t n_draft_q2_gate_up_inst = 1;
 constexpr int32_t n_draft_q2_down_inst = 1;
 bool draft_q2_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool draft_q2_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
+// QFFL-GSQ: Qwen4-35B-A3B GSQ-RCO IQ3_XXS instantiations (experts_inst.h FN_EXPERTS_GSQ_*)
+constexpr int32_t n_gsq_gate_up_inst = 6;
+constexpr int32_t n_gsq_down_inst = 5;
+bool gsq_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
+bool gsq_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 
 const char * fmt_name(fmt f);
 

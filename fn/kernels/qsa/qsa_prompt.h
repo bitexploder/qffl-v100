@@ -52,6 +52,10 @@ constexpr int64_t prompt_slab_words = int64_t(prompt_slab) * max_row_words;
 constexpr int64_t prompt_body_words = prompt_slabs * prompt_slab_words;
 constexpr int64_t prompt_sel_bytes  = prompt_body_words * 4 + int64_t(prompt_slabs) * (prompt_slab + 1) * 4;
 
+constexpr int32_t prompt_sub_slab(int32_t n_cells) {
+    return n_cells <= 262144 ? prompt_slab : n_cells <= 524288 ? 64 : 32;
+}
+
 struct prompt_ws {
     uint32_t * keys  = nullptr;  // [sub_slab][ws_blocks]
     uint32_t * best1 = nullptr;  // [sub_slab][ws_tiles]

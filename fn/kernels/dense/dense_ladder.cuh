@@ -120,7 +120,7 @@ template <int32_t BN, int32_t T> struct pl_b_q8x {
             const int32_t ci = tid + i * T, n = col0 + (ci >> 2), kk = k0 + 8 * (ci & 3);
             if (n < k.e.p.n) {
                 const int32_t     s = kk >> 6, in = kk & 63;
-                constexpr int64_t d_plane = int64_t(20) * ex1_n * 16;
+                constexpr int64_t d_plane = int64_t(4 * ex1_n_items) * ex1_n * 16;
                 r.c[i] = __ldg(reinterpret_cast<const uint2 *>(k.w[0] + (int64_t(4 * s + (in >> 4)) * ex1_n + n) * 16 +
                                                                8 * ((in >> 3) & 1)));
                 r.d[i] = __ldg(reinterpret_cast<const unsigned short *>(k.w[0] + d_plane +

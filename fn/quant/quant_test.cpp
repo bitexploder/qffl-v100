@@ -184,10 +184,22 @@ int fnfl_synth_check() {
                 scale_at = {0, 2};
                 positive = false;
                 break;
+            case wfmt::iq1_m:
             case wfmt::bf16:
             case wfmt::f16:
             case wfmt::f32:
                 break;
+        }
+        if (f == wfmt::iq1_m) {
+            for (int64_t k = 0; k < n; ++k) {
+                const uint8_t * p = a.data() + size_t(k) * bb + 48;
+                uint16_t sc[4];
+                std::memcpy(sc, p, 8);
+                const uint16_t h = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
+                                                         ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+                const float s = fn::quant::f16_to_f32(h);
+                scales_ok = scales_ok && ((h >> 10) & 0x1f) != 0 && s >= lo && s <= hi;
+            }
         }
         int64_t n_neg = 0;
         for (size_t at : scale_at) {
@@ -209,7 +221,7 @@ int fnfl_synth_check() {
                 for (size_t s : scale_at) {
                     is_scale = is_scale || at == s || at == s + 1;
                 }
-                if (is_scale) {
+                if (is_scale || (f == wfmt::iq1_m && at >= 48 && (at & 1u) != 0u)) {
                     continue;
                 }
                 bool seen[256] = {};

@@ -1608,6 +1608,8 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             }
             go.push_back(k);
         }
+        // Restore caller lane order after s8 chain hits + MTP draft split so identical slot subsets hit cached graphs.
+        std::sort(go.begin(), go.end());
         // GLFL16 thinking budget + QFFL13 mixed chain/adaptive depth: joint verify requires one shared depth d.
         // Pick the depth shared by the most members in go (preferring c_.spec_d on ties); others finish alone.
         int32_t d_cnt[max_spec_d + 1] = {};

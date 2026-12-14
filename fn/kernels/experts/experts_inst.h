@@ -67,3 +67,19 @@
 // it, fn/loader); the draft runs B <= 4. First layer: the draft's
 #define FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(X) X(q2_0, q8_0, q8_0, 48) /* layer 48 (the Q2 MTP draft) */
 #define FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(X) X(q2_0, q8_0, 48)          /* layer 48 (the Q2 MTP draft) */
+
+// QFFL-GSQ: Qwen4-35B-A3B GSQ-RCO IQ3_XXS (40 layers, all shared gate/up/down in Q8_0)
+#define FN_EXPERTS_GSQ_GATE_UP_INSTANCES(X)                                                                            \
+    X(iq1_m, q8_0, q8_0, 1)   /* layer 1 */                                                                            \
+    X(iq2_xxs, q8_0, q8_0, 0) /* layers 0,2,4,9,14 */                                                                  \
+    X(iq2_xs, q8_0, q8_0, 5)  /* layers 5,12,22,26 */                                                                  \
+    X(iq2_s, q8_0, q8_0, 3)   /* layers 3,6,8,10,11,17,18,28,33 */                                                     \
+    X(iq3_xxs, q8_0, q8_0, 13)/* layers 13,34,37 */                                                                    \
+    X(iq3_s, q8_0, q8_0, 7)   /* layers 7,15,16,19-21,23-25,27,29-32,35,36,38,39 */
+
+#define FN_EXPERTS_GSQ_DOWN_INSTANCES(X)                                                                               \
+    X(iq2_xxs, q8_0, 1) /* layer 1 */                                                                                  \
+    X(iq2_xs, q8_0, 2)  /* layer 2 */                                                                                  \
+    X(iq2_s, q8_0, 3)   /* layers 3,12,28,35 */                                                                        \
+    X(iq3_xxs, q8_0, 8) /* layers 8,10,26,37 */                                                                        \
+    X(iq3_s, q8_0, 0)   /* layers 0,4-7,9,11,13-25,27,29-34,36,38,39 */

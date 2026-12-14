@@ -280,6 +280,7 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
         {"IQ3_XXS", experts::fmt::iq3_xxs}, {"IQ3_S", experts::fmt::iq3_s},   {"Q2_0", experts::fmt::q2_0},
         {"IQ4_NL", experts::fmt::iq4_nl},   {"Q8_0", experts::fmt::q8_0},     {"Q4_K", experts::fmt::q4_k},
         {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1},     {"Q6_K", experts::fmt::q6_k},
+        {"IQ1_M", experts::fmt::iq1_m},
     };
     for (const auto & e : table) {
         if (std::strcmp(e.first, name) == 0) {
@@ -721,7 +722,7 @@ bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & 
 const char * format_name(const std::string & g) {
     static const char * const names[] = {
         "F32",    "F16",    "BF16",  "Q8_0",    "Q4_K",    "Q5_K",   "Q6_K",  "Q5_1",
-        "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0"
+        "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_M", "Q2_0"
     };
     for (const char * n : names) {
         if (strcasecmp(n, g.c_str()) == 0) {
@@ -789,6 +790,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 src.conv = f32 ? model::src_conv::f32_f16 : model::src_conv::bf16_f16;
             } else if (f32 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
+            } else if (std::strcmp(gf, "BF16") == 0 && std::strcmp(tp.format, "F16") == 0) {
+                res = "F16", rblk = 1, rbb = 2, src.conv = model::src_conv::bf16_f16;
             }  // TTTS3: Q8_0 placed BF16 (UD-Q4_K_XL's PLE key and value, the only ones) stays Q8_0 as stored
             break;
         case layout::hc_down:
@@ -1631,11 +1634,13 @@ bool derive_perm(experts::fmt f, bool gate_up, int64_t grb, ex1_perm & out, std:
 
 using perm_map = std::map<std::tuple<int32_t, bool, int64_t>, ex1_perm>;
 
-// K-quant EX1 layouts unpack scales/nibbles rather than doing a pure byte permutation; reconstruct their exact GGUF
-// bytes directly during verification.
+// K-quant and GSQ-IQ1_M/IQ2/IQ3-down EX1 layouts unpack scales/nibbles or duplicate d rather than doing a pure byte
+// permutation; reconstruct their exact GGUF bytes directly during verification.
 bool is_kq_ex1(experts::fmt f, bool gu) {
-    return (gu && (f == experts::fmt::q4_k || f == experts::fmt::q5_k)) ||
-           (!gu && (f == experts::fmt::q5_k || f == experts::fmt::q6_k));
+    return (gu && (f == experts::fmt::q4_k || f == experts::fmt::q5_k || f == experts::fmt::iq1_m)) ||
+           (!gu && (f == experts::fmt::q5_k || f == experts::fmt::q6_k || f == experts::fmt::iq2_xxs ||
+                    f == experts::fmt::iq2_xs || f == experts::fmt::iq2_s || f == experts::fmt::iq3_xxs ||
+                    f == experts::fmt::iq3_s));
 }
 
 void pack_scale_min_k4(int32_t ib, uint8_t sc, uint8_t mn, uint8_t * q) {
@@ -1650,6 +1655,49 @@ void pack_scale_min_k4(int32_t ib, uint8_t sc, uint8_t mn, uint8_t * q) {
 }
 
 void unpack_ex1_kq_gu(experts::fmt f, const uint8_t * pk, std::vector<uint8_t> & rec) {
+    if (f == experts::fmt::iq1_m) {
+        const int32_t gu_threads = 8 * (fn::n_embd / 32);
+        const int32_t n_sb       = fn::n_embd / 256;
+        const int32_t bb         = 56;
+        const int64_t rb         = int64_t(n_sb) * bb;
+        const int32_t n_group    = experts::n_ff_card / 32;
+        const int64_t T          = int64_t(gu_threads) * 66;
+        const int64_t d_off      = int64_t(4) * gu_threads * 16;
+        rec.assign(size_t(2 * experts::n_ff_card) * size_t(rb), 0);
+        uint8_t * gate = rec.data();
+        uint8_t * up   = rec.data() + size_t(experts::n_ff_card) * size_t(rb);
+        for (int32_t g = 0; g < n_group; ++g) {
+            const uint8_t * tile = pk + int64_t(g) * T;
+            for (int32_t rec_i = 0; rec_i < gu_threads; ++rec_i) {
+                const int32_t j = rec_i >> 3, rs = rec_i & 7;
+                const int32_t sbk = j >> 3, ib = j & 7;
+                for (int32_t mrow = 0; mrow < 8; ++mrow) {
+                    const int32_t   r   = rs + 8 * mrow;
+                    uint8_t *       row = r < 32 ? gate + size_t(32 * g + r) * size_t(rb)
+                                                 : up + size_t(32 * g + r - 32) * size_t(rb);
+                    uint8_t *       blk = row + size_t(sbk) * size_t(bb);
+                    const uint8_t * r8  = tile + (int64_t(mrow / 2) * gu_threads + rec_i) * 16 + 8 * (mrow & 1);
+                    std::memcpy(blk + 4 * ib, r8, 4);
+                    std::memcpy(blk + 32 + 2 * ib, r8 + 4, 2);
+                    uint16_t scw = 0;
+                    std::memcpy(&scw, blk + 48 + 2 * (ib / 2), 2);
+                    scw = static_cast<uint16_t>(scw | (static_cast<uint16_t>(r8[6] & 0x3fu) << (6 * (ib % 2))));
+                    std::memcpy(blk + 48 + 2 * (ib / 2), &scw, 2);
+                    if (ib == 0) {
+                        uint16_t d_u16 = 0;
+                        std::memcpy(&d_u16, tile + d_off + (sbk * 8 + rs) * 16 + 2 * mrow, 2);
+                        for (int32_t q = 0; q < 4; ++q) {
+                            uint16_t w = 0;
+                            std::memcpy(&w, blk + 48 + 2 * q, 2);
+                            w = static_cast<uint16_t>((w & 0x0fffu) | (((d_u16 >> (4 * q)) & 0xfu) << 12));
+                            std::memcpy(blk + 48 + 2 * q, &w, 2);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     const bool q5 = f == experts::fmt::q5_k;
     const int32_t gu_threads = 8 * (fn::n_embd / 32);
     const int32_t n_sb = fn::n_embd / 256;
@@ -1704,6 +1752,62 @@ void unpack_ex1_kq_dn(experts::fmt f, const uint8_t * pk, std::vector<uint8_t> &
     const int32_t n_sb = experts::n_ff_card / 256;
     const int32_t n_item_k = experts::n_ff_card / 64;
     const int32_t D = fn::n_embd;
+    if (f == experts::fmt::iq2_xxs || f == experts::fmt::iq2_xs || f == experts::fmt::iq2_s ||
+        f == experts::fmt::iq3_xxs || f == experts::fmt::iq3_s) {
+        const int32_t bb = f == experts::fmt::iq2_xxs ? 66 :
+                           f == experts::fmt::iq2_xs  ? 74 :
+                           f == experts::fmt::iq2_s   ? 82 :
+                           f == experts::fmt::iq3_xxs ? 98 : 110;
+        const int32_t db = f == experts::fmt::iq2_xxs ? 2 :
+                           f == experts::fmt::iq2_xs  ? 4 :
+                           f == experts::fmt::iq2_s   ? 8 : 16;
+        const int64_t d_plane = int64_t(n_item_k) * D * 16;
+        rec.assign(size_t(D) * size_t(n_sb) * size_t(bb), 0);
+        for (int32_t n = 0; n < D; ++n) {
+            for (int32_t sb = 0; sb < n_sb; ++sb) {
+                uint8_t * blk = rec.data() + (size_t(n) * size_t(n_sb) + size_t(sb)) * size_t(bb);
+                for (int32_t p = 0; p < 4; ++p) {
+                    const int32_t   j5  = 4 * sb + p;
+                    const int32_t   ib0 = 2 * p, ib1 = 2 * p + 1;
+                    const uint8_t * ch  = pk + (int64_t(j5) * D + n) * 16;
+                    const uint8_t * de  = pk + d_plane + (int64_t(j5) * D + n) * db;
+                    if (f == experts::fmt::iq2_xxs) {
+                        std::memcpy(blk + 2 + 16 * p, ch, 16);
+                        if (p == 0) std::memcpy(blk, de, 2);
+                    } else if (f == experts::fmt::iq2_xs) {
+                        std::memcpy(blk + 2 + 16 * p, ch, 16);
+                        if (p == 0) std::memcpy(blk, de, 2);
+                        blk[66 + ib0] = de[2];
+                        blk[66 + ib1] = de[3];
+                    } else if (f == experts::fmt::iq2_s) {
+                        std::memcpy(blk + 2 + 4 * ib0, ch + 0, 4);
+                        std::memcpy(blk + 34 + 4 * ib0, ch + 4, 4);
+                        std::memcpy(blk + 2 + 4 * ib1, ch + 8, 4);
+                        std::memcpy(blk + 34 + 4 * ib1, ch + 12, 4);
+                        blk[66 + ib0] = de[0];
+                        blk[74 + ib0] = de[1];
+                        blk[66 + ib1] = de[2];
+                        blk[74 + ib1] = de[3];
+                        if (p == 0) std::memcpy(blk, de + 4, 2);
+                    } else if (f == experts::fmt::iq3_xxs) {
+                        std::memcpy(blk + 2 + 16 * p, ch, 16);
+                        std::memcpy(blk + 66 + 4 * ib0, de + 0, 4);
+                        std::memcpy(blk + 66 + 4 * ib1, de + 4, 4);
+                        if (p == 0) std::memcpy(blk, de + 8, 2);
+                    } else { // iq3_s
+                        std::memcpy(blk + 2 + 16 * p, ch, 16);
+                        std::memcpy(blk + 74 + 4 * ib0, de + 0, 4);
+                        std::memcpy(blk + 74 + 4 * ib1, de + 4, 4);
+                        blk[66 + ib0] = de[8];
+                        blk[66 + ib1] = de[9];
+                        blk[106 + p]  = de[10];
+                        if (p == 0) std::memcpy(blk, de + 12, 2);
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (f == experts::fmt::q5_k) {
         rec.assign(size_t(D) * size_t(n_sb) * 176, 0);
         const int64_t d_plane = int64_t(n_item_k) * 2 * D * 16;

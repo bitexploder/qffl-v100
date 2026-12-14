@@ -83,7 +83,8 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
         // a step's 64 bytes of a row: one line, one of its 4 threads (not for IQ2_S and IQ3_S: at 96 registers they
         // spill with it)
         const auto x_prefetch = [&](int32_t j) {
-            if (F != fmt::iq2_s && F != fmt::iq3_s && !is_kq(F) && F != fmt::q8_0 && sreal && sq == 0) {
+            if (F != fmt::iq1_m && F != fmt::iq2_s && F != fmt::iq3_s && !is_kq(F) && F != fmt::q8_0 && sreal &&
+                sq == 0) {
                 prefetch_l1(a.x + xo + j * ks);
             }
         };
@@ -255,6 +256,10 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
     const int32_t srow = tid >> 2, sq = tid & 3;
     constexpr int32_t n_steps = n_ff_card / ks;
     static_assert(n_steps % 2 == 0, "steps a pair: step 10 g + j sits in slot j & 1");
+    uint8_t * tb = at + n_steps * a_tile;
+    constexpr grid_spec G = is_iq_dn(F) ? dn_grid_of(F) : grid_spec{0, 0, 0, 0};
+    constexpr int32_t rep = G.rep > 0 ? G.rep : 1;
+    const uint32_t lo = static_cast<uint32_t>((lane % rep) * G.eb);
     const int32_t task = block_task<X>(a);
     if constexpr (X) {
         // ME4: a ring group's tasks only
@@ -264,6 +269,9 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
     }
     if (task >= n_tasks_of(a.route)) {
         return;
+    }
+    if constexpr (is_iq_dn(F)) {
+        build_tables<F, true>(tb, a.grids);
     }
     uint32_t kv[4] = {0, 0, 0, 0};
     if constexpr (F == fmt::iq4_nl) {
@@ -287,16 +295,19 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
         // 2 (t % 2) + 1, permuted as the weights). Every step's tile, in two batches of loads then stores (the stores
         // are asm volatile: a load after one is not moved ahead of it)
         constexpr bool q2 = F == fmt::q2_0;
+        constexpr bool iq = is_iq_dn(F);
         const int32_t xrow = q2 ? tid >> 1 : srow, xq = q2 ? 2 * (tid & 1) : sq;
         const bool stager = tid < (q2 ? n_stage / 2 : n_stage);
         const bool sreal = stager && xrow < tk.n;
-        const int32_t go = (tk.first + (sreal ? xrow : 0)) * n_ff_card + (q2 ? 8 * xq : 4 * xq);        // F16 elements
-        const uint32_t xrow_a = tile_row(at + xrow * 64, asw(xrow)) ^ (static_cast<uint32_t>(xq) << 4); // chunk xq
+        const int32_t go = (tk.first + (sreal ? xrow : 0)) * n_ff_card + ((q2 || iq) ? 8 * xq : 4 * xq); // F16 elements
+        const uint32_t xrow_a = tile_row(at + xrow * 64, asw(xrow)) ^ (static_cast<uint32_t>(xq) << 4);  // chunk xq
         const auto x_load = [&](int32_t j) -> glu_raw {
             const uint4 z4 = make_uint4(0, 0, 0, 0);
             if constexpr (q2) {
                 return {sreal ? __ldg(reinterpret_cast<const uint4 *>(a.glu + (go + j * ks))) : z4,
                         sreal ? __ldg(reinterpret_cast<const uint4 *>(a.glu + (go + j * ks + 8))) : z4};
+            } else if constexpr (iq) {
+                return {sreal ? __ldg(reinterpret_cast<const uint4 *>(a.glu + (go + j * ks))) : z4, z4};
             } else {
                 const uint2 z2 = make_uint2(0, 0);
                 const uint2 u = sreal ? __ldg(reinterpret_cast<const uint2 *>(a.glu + (go + j * ks))) : z2;
@@ -344,9 +355,20 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
                     raw[P ^ 1] = dn_load<F>(wb, eo, n16 + (g + 1) * g16, 0);
                 }
                 const a_rows ar = {arow.even + j * a_tile, arow.odd + j * a_tile};
+                if constexpr (is_iq_dn(F)) {
+                    gu_scale sc = gu_scale_of<F>(raw[P], 0);
 #pragma unroll
-                for (int32_t cq = 0; cq < 4; ++cq) {
-                    mma_chunk<NT>(acc, dn_chunk<F>(raw[P], kv, cq), ar, cq);
+                    for (int32_t cq = 0; cq < 4; ++cq) {
+                        if (two_scales(F) && cq == 2) {
+                            sc = gu_scale_of<F>(raw[P], 1);
+                        }
+                        mma_chunk<NT>(acc, gu_chunk<F, true>(raw[P], sc, tb, lo, cq), ar, cq);
+                    }
+                } else {
+#pragma unroll
+                    for (int32_t cq = 0; cq < 4; ++cq) {
+                        mma_chunk<NT>(acc, dn_chunk<F>(raw[P], kv, cq), ar, cq);
+                    }
                 }
             };
             for (int32_t g = 0; g < ep_n_col_groups; ++g) {
@@ -643,50 +665,54 @@ template <bool X, fmt F> bool gate_up_attr() {
     return smem_per_device(done, reinterpret_cast<const void *>(ep_gate_up_kernel<X, F>), gu_smem(F));
 }
 
-template <bool X, fmt F> bool launch_gate_up_x(const ep_gate_up_args & a, cudaStream_t st) {
+template <bool X, fmt F> bool launch_gate_up_x(int32_t rows, const ep_gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_smem(F);
     if (!gate_up_attr<X, F>()) {
         return false;
     }
-    const int32_t grid = X && a.task_off != nullptr && a.grid > 0 ? std::min(a.grid, ep_max_tasks) : ep_max_tasks;
+    const int32_t max_t = std::min(rows * n_used, ep_max_tasks);
+    const int32_t grid  = X && a.task_off != nullptr && a.grid > 0 ? std::min(a.grid, max_t) : max_t;
     ep_gate_up_kernel<X, F><<<grid, nt_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 // ME3: the cache's instantiation when the arguments carry its table, else the resident one
-template <fmt F> bool launch_gate_up(const ep_gate_up_args & a, cudaStream_t st) {
-    return a.wt != nullptr ? launch_gate_up_x<true, F>(a, st) : launch_gate_up_x<false, F>(a, st);
+template <fmt F> bool launch_gate_up(int32_t rows, const ep_gate_up_args & a, cudaStream_t st) {
+    return a.wt != nullptr ? launch_gate_up_x<true, F>(rows, a, st) : launch_gate_up_x<false, F>(rows, a, st);
 }
 
 template <bool X, fmt F> bool down_attr() {
     static std::atomic<uint32_t> done{ 0u };  // PB1: per device, as above
-    return smem_per_device(done, reinterpret_cast<const void *>(ep_down_kernel<X, F>), (n_ff_card / ks) * a_tile);
+    return smem_per_device(done, reinterpret_cast<const void *>(ep_down_kernel<X, F>), dn_smem(F));
 }
 
-template <bool X, fmt F> bool launch_down_x(const ep_down_args & a, cudaStream_t st) {
-    constexpr int32_t smem = (n_ff_card / ks) * a_tile; // every step's GLU tile
+template <bool X, fmt F> bool launch_down_x(int32_t rows, const ep_down_args & a, cudaStream_t st) {
+    constexpr int32_t smem = dn_smem(F); // every step's GLU tile (+ grid table for IQ2/IQ3)
     if (!down_attr<X, F>()) {
         return false;
     }
-    const int32_t grid = X && a.task_off != nullptr && a.grid > 0 ? std::min(a.grid, ep_max_tasks) : ep_max_tasks;
+    const int32_t max_t = std::min(rows * n_used, ep_max_tasks);
+    const int32_t grid  = X && a.task_off != nullptr && a.grid > 0 ? std::min(a.grid, max_t) : max_t;
     ep_down_kernel<X, F><<<grid, dn_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 // ME3: as launch_gate_up
-template <fmt F> bool launch_down(const ep_down_args & a, cudaStream_t st) {
-    return a.wt != nullptr ? launch_down_x<true, F>(a, st) : launch_down_x<false, F>(a, st);
+template <fmt F> bool launch_down(int32_t rows, const ep_down_args & a, cudaStream_t st) {
+    return a.wt != nullptr ? launch_down_x<true, F>(rows, a, st) : launch_down_x<false, F>(rows, a, st);
 }
 
 } // namespace
 
 bool ep_prompt_attributes() {
-    return gate_up_attr<false, fmt::iq2_xxs>() && gate_up_attr<false, fmt::iq2_xs>() &&
-           gate_up_attr<false, fmt::iq2_s>() && gate_up_attr<false, fmt::iq3_xxs>() &&
-           gate_up_attr<false, fmt::iq3_s>() && gate_up_attr<false, fmt::q4_k>() && gate_up_attr<false, fmt::q5_k>() &&
-           gate_up_attr<false, fmt::q8_0>() && down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() &&
-           down_attr<false, fmt::q5_1>() && down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() &&
-           down_attr<false, fmt::q8_0>();
+    return gate_up_attr<false, fmt::iq1_m>() && gate_up_attr<false, fmt::iq2_xxs>() &&
+           gate_up_attr<false, fmt::iq2_xs>() && gate_up_attr<false, fmt::iq2_s>() &&
+           gate_up_attr<false, fmt::iq3_xxs>() && gate_up_attr<false, fmt::iq3_s>() &&
+           gate_up_attr<false, fmt::q4_k>() && gate_up_attr<false, fmt::q5_k>() && gate_up_attr<false, fmt::q8_0>() &&
+           down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() && down_attr<false, fmt::q5_1>() &&
+           down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() && down_attr<false, fmt::q8_0>() &&
+           down_attr<false, fmt::iq2_xxs>() && down_attr<false, fmt::iq2_xs>() && down_attr<false, fmt::iq2_s>() &&
+           down_attr<false, fmt::iq3_xxs>() && down_attr<false, fmt::iq3_s>();
 }
 
 size_t ep_workspace_bytes(int32_t rows) {
@@ -764,22 +790,24 @@ bool ep_gate_up(fmt f, int32_t rows, const ep_gate_up_args & a, void * stream) {
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (f) {
+        case fmt::iq1_m:
+            return launch_gate_up<fmt::iq1_m>(rows, a, st);
         case fmt::iq2_xxs:
-            return launch_gate_up<fmt::iq2_xxs>(a, st);
+            return launch_gate_up<fmt::iq2_xxs>(rows, a, st);
         case fmt::iq2_xs:
-            return launch_gate_up<fmt::iq2_xs>(a, st);
+            return launch_gate_up<fmt::iq2_xs>(rows, a, st);
         case fmt::iq2_s:
-            return launch_gate_up<fmt::iq2_s>(a, st);
+            return launch_gate_up<fmt::iq2_s>(rows, a, st);
         case fmt::iq3_xxs:
-            return launch_gate_up<fmt::iq3_xxs>(a, st);
+            return launch_gate_up<fmt::iq3_xxs>(rows, a, st);
         case fmt::iq3_s:
-            return launch_gate_up<fmt::iq3_s>(a, st);
+            return launch_gate_up<fmt::iq3_s>(rows, a, st);
         case fmt::q4_k:
-            return launch_gate_up<fmt::q4_k>(a, st);
+            return launch_gate_up<fmt::q4_k>(rows, a, st);
         case fmt::q5_k:
-            return launch_gate_up<fmt::q5_k>(a, st);
+            return launch_gate_up<fmt::q5_k>(rows, a, st);
         case fmt::q8_0:
-            return launch_gate_up<fmt::q8_0>(a, st);
+            return launch_gate_up<fmt::q8_0>(rows, a, st);
         default:
             return false;
     }
@@ -796,17 +824,27 @@ bool ep_down(fmt f, int32_t rows, const ep_down_args & a, void * stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (f) {
         case fmt::q2_0:
-            return launch_down<fmt::q2_0>(a, st);
+            return launch_down<fmt::q2_0>(rows, a, st);
         case fmt::iq4_nl:
-            return launch_down<fmt::iq4_nl>(a, st);
+            return launch_down<fmt::iq4_nl>(rows, a, st);
         case fmt::q5_1:
-            return launch_down<fmt::q5_1>(a, st);
+            return launch_down<fmt::q5_1>(rows, a, st);
         case fmt::q5_k:
-            return launch_down<fmt::q5_k>(a, st);
+            return launch_down<fmt::q5_k>(rows, a, st);
         case fmt::q6_k:
-            return launch_down<fmt::q6_k>(a, st);
+            return launch_down<fmt::q6_k>(rows, a, st);
         case fmt::q8_0:
-            return launch_down<fmt::q8_0>(a, st);
+            return launch_down<fmt::q8_0>(rows, a, st);
+        case fmt::iq2_xxs:
+            return launch_down<fmt::iq2_xxs>(rows, a, st);
+        case fmt::iq2_xs:
+            return launch_down<fmt::iq2_xs>(rows, a, st);
+        case fmt::iq2_s:
+            return launch_down<fmt::iq2_s>(rows, a, st);
+        case fmt::iq3_xxs:
+            return launch_down<fmt::iq3_xxs>(rows, a, st);
+        case fmt::iq3_s:
+            return launch_down<fmt::iq3_s>(rows, a, st);
         default:
             return false;
     }

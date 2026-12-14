@@ -24,8 +24,9 @@ constexpr const char * pinned_sha256 = "9e47bb2e1e776341f70719767f490d00962cfc60
 // the values of GGML_TABLE_BEGIN(type, name, n) .. GGML_TABLE_END() as little-endian bytes of type; empty when the
 // table is missing or its type or count differ
 std::vector<uint8_t> table_bytes(const std::string & text, const char * type, const char * name, int32_t n,
-                                 int32_t & first_line) {
-    const std::string begin = std::string("GGML_TABLE_BEGIN(") + type + ", " + name + ", " + std::to_string(n) + ")";
+                                 int32_t & first_line, const char * count_tok = nullptr) {
+    const std::string begin = std::string("GGML_TABLE_BEGIN(") + type + ", " + name + ", " +
+                              (count_tok != nullptr ? std::string(count_tok) : std::to_string(n)) + ")";
     const size_t at = text.find(begin);
     const size_t end = at == std::string::npos ? at : text.find("GGML_TABLE_END()", at);
     if (end == std::string::npos) {
@@ -72,15 +73,17 @@ int fnfl_grid_test(const char * header) {
         int32_t n;
         const void * ours;
         size_t bytes;
-    } tables[6] = {{"uint64_t", "iq2xxs_grid", 256, iq2xxs_grid, sizeof(iq2xxs_grid)},
-                   {"uint64_t", "iq2xs_grid", 512, iq2xs_grid, sizeof(iq2xs_grid)},
-                   {"uint64_t", "iq2s_grid", 1024, iq2s_grid, sizeof(iq2s_grid)},
-                   {"uint32_t", "iq3xxs_grid", 256, iq3xxs_grid, sizeof(iq3xxs_grid)},
-                   {"uint32_t", "iq3s_grid", 512, iq3s_grid, sizeof(iq3s_grid)},
-                   {"int8_t", "kvalues_iq4nl", 16, kvalues_iq4nl, sizeof(kvalues_iq4nl)}};
+        const char * count_tok;
+    } tables[7] = {{"uint64_t", "iq2xxs_grid", 256, iq2xxs_grid, sizeof(iq2xxs_grid), nullptr},
+                   {"uint64_t", "iq2xs_grid", 512, iq2xs_grid, sizeof(iq2xs_grid), nullptr},
+                   {"uint64_t", "iq2s_grid", 1024, iq2s_grid, sizeof(iq2s_grid), nullptr},
+                   {"uint32_t", "iq3xxs_grid", 256, iq3xxs_grid, sizeof(iq3xxs_grid), nullptr},
+                   {"uint32_t", "iq3s_grid", 512, iq3s_grid, sizeof(iq3s_grid), nullptr},
+                   {"int8_t", "kvalues_iq4nl", 16, kvalues_iq4nl, sizeof(kvalues_iq4nl), nullptr},
+                   {"uint64_t", "iq1s_grid", 2048, iq1s_grid, sizeof(iq1s_grid), "NGRID_IQ1S"}};
     for (const auto & t : tables) {
         int32_t line = 0;
-        const std::vector<uint8_t> def = table_bytes(text, t.type, t.name, t.n, line);
+        const std::vector<uint8_t> def = table_bytes(text, t.type, t.name, t.n, line, t.count_tok);
         size_t differ = def.size() == t.bytes ? 0 : t.bytes;
         for (size_t i = 0; differ == 0 && i < t.bytes; ++i) {
             differ += def[i] != static_cast<const uint8_t *>(t.ours)[i];
@@ -117,6 +120,23 @@ int fnfl_grid_test(const char * header) {
             }
         }
         printf("grid-test: %-6s selector table at %5zu, %4d x 4 bytes: %s\n", t.name, t.off, t.n,
+               differ == 0 ? "identical" : "DIFFER");
+        pass = pass && differ == 0;
+    }
+    // QFFL-GSQ: iq1s_grid 2-bit packed table at offset 24592 (2048 x 2 bytes)
+    {
+        size_t differ = 0;
+        for (int32_t e = 0; e < 2048; ++e) {
+            uint16_t want = 0;
+            for (int32_t k = 0; k < 8; ++k) {
+                const int8_t v = static_cast<int8_t>((iq1s_grid[e] >> (8 * k)) & 0xffu);
+                want |= static_cast<uint16_t>(v + 1) << (2 * k);
+            }
+            const size_t at = 24592 + 2 * static_cast<size_t>(e);
+            differ += buf[at] != static_cast<uint8_t>(want & 0xffu);
+            differ += buf[at + 1] != static_cast<uint8_t>(want >> 8);
+        }
+        printf("grid-test: iq1s   2-bit table   at %5zu, 2048 x 2 bytes: %s\n", size_t(24592),
                differ == 0 ? "identical" : "DIFFER");
         pass = pass && differ == 0;
     }

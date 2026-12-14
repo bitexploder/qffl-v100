@@ -102,7 +102,7 @@ bool joint_frame::init(model::model & m,
     q8_        = model::dense_q8_of(m);  // TTTS6
     st_[0] = streams[0];
     st_[1] = streams[1];
-    cache_max_ = std::clamp(cache, 1, 8);
+    cache_max_ = std::clamp(cache, 1, 64);
     if (m.single || m.kv_host || st_[0] == nullptr || st_[1] == nullptr || st_[0] == st_[1]) {
         return fail(err, "joint frame: resident TP on two cards with the engine's streams only");
     }
@@ -179,7 +179,10 @@ void joint_frame::drop(graph_pair & g) {
             cudaGraphDestroy(static_cast<cudaGraph_t>(g.graph[c]));
             g.graph[c] = nullptr;
         }
+        g.ops[c].clear();
     }
+    g.slots.clear();
+    g.updatable = false;
 }
 
 bool joint_frame::lanes(target * const                                   t[],
@@ -246,6 +249,10 @@ bool joint_frame::capture(target * const               t[],
                           graph_pair &                 g,
                           std::string &                err) {
     g.key = key;
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
     size_t free0[2] = {0, 0}, free1[2] = {0, 0}, total = 0;
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -254,6 +261,7 @@ bool joint_frame::capture(target * const               t[],
             return false;
         }
     }
+    bool rec_ok[2] = {false, false};
     for (int32_t c = 0; c < 2; ++c) {
         std::vector<std::unique_ptr<model::pass_card>> lane;
         model::joint_pass jp;
@@ -265,8 +273,11 @@ bool joint_frame::capture(target * const               t[],
             !cuda_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "joint begin capture", err)) {
             return false;
         }
+        model::graph_rec rec;
+        rec.begin_capture(&g.ops[c]);
         model::use_counters u = model::pass_graph_counters(*jp.o[0]);
         const model::step_status ss = model::pass_joint_enqueue(jp, u, err);
+        rec_ok[c] = rec.end();
         cudaGraph_t graph = nullptr;
         const cudaError_t e = cudaStreamEndCapture(s, &graph);
         if (ss != model::step_status::ok || !cuda_ok(e, "joint end capture", err)) {
@@ -302,6 +313,7 @@ bool joint_frame::capture(target * const               t[],
         }
         g.exec[c] = x;
     }
+    g.updatable = rec_ok[0] && rec_ok[1];
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !cuda_ok(cudaMemGetInfo(&free1[c], &total), "memory info", err)) {
@@ -313,8 +325,8 @@ bool joint_frame::capture(target * const               t[],
     last_lanes_ = n;
     ++captures_;
     std::string slots;
-    for (size_t i = 0; i + 2 < key.size(); i += 3) {
-        slots += (i > 0 ? "," : "") + std::to_string(key[i]);
+    for (int32_t k = 0; k < n; ++k) {
+        slots += (k > 0 ? "," : "") + std::to_string(g.slots[size_t(k)]);
     }
     fprintf(stderr,
             "FNFL joint: captured the membership of slots %s at R = %d: graphs %.1f / %.1f MiB, nodes %lld / %lld, "
@@ -322,6 +334,35 @@ bool joint_frame::capture(target * const               t[],
             slots.c_str(), rows, double(g.bytes[0]) / 1048576.0, double(g.bytes[1]) / 1048576.0,
             static_cast<long long>(nodes_[0]), static_cast<long long>(nodes_[1]), double(free_after_[0]) / 1073741824.0,
             double(free_after_[1]) / 1073741824.0, captures_);
+    return true;
+}
+
+bool joint_frame::rebind(target * const t[], int32_t n, int32_t rows, graph_pair & g) {
+    if (!g.updatable || g.exec[0] == nullptr || g.exec[1] == nullptr) {
+        return false;
+    }
+    std::string uerr;
+    for (int32_t c = 0; c < 2; ++c) {
+        std::vector<std::unique_ptr<model::pass_card>> lane;
+        model::joint_pass jp;
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", uerr) ||
+            !lanes(t, n, rows, c, lane, jp, uerr)) {
+            return false;
+        }
+        model::graph_rec rec;
+        rec.begin_update(&g.ops[c], static_cast<cudaGraphExec_t>(g.exec[c]));
+        model::use_counters u = model::pass_graph_counters(*jp.o[0]);
+        const model::step_status ss = model::pass_joint_enqueue(jp, u, uerr);
+        const bool match = rec.end();
+        if (ss != model::step_status::ok || !match) {
+            return false;
+        }
+    }
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
+    ++updates_;
     return true;
 }
 
@@ -367,17 +408,21 @@ bool joint_frame::verify_graphs(target * const t[], int32_t n, int32_t rows, gra
     if (eager_) {
         return true;
     }
+    std::vector<int32_t> cur_slots(static_cast<size_t>(n));
     std::vector<int32_t> key;
+    key.reserve(size_t(2 + 2 * n));
+    key.push_back(n);
+    key.push_back(rows);
     for (int32_t k = 0; k < n; ++k) {
-        key.push_back(t[k]->slot_index());
+        cur_slots[size_t(k)] = t[k]->slot_index();
         key.push_back(t[k]->variant());
         key.push_back(t[k]->expert_map());
     }
-    key.push_back(rows);
-    for (graph_pair & q : cache_) {
-        if (q.key == key) {
-            g = &q;
-        }
+    g = cached(cache_, key);
+    if (g != nullptr && g->slots != cur_slots && !rebind(t, n, rows, *g)) {
+        drop(*g);
+        cache_.erase(cache_.begin() + (g - cache_.data()));
+        g = nullptr;
     }
     if (g == nullptr) {
         if (static_cast<int32_t>(cache_.size()) >= cache_max_) {
@@ -761,6 +806,10 @@ joint_frame::graph_pair * joint_frame::cached(std::vector<graph_pair> & cache, c
 bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const std::vector<int32_t> & key,
                                 graph_pair & g, std::string & err) {
     g.key = key;
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
     size_t free0[2] = {0, 0}, free1[2] = {0, 0}, total = 0;
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -769,6 +818,7 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
             return false;
         }
     }
+    bool rec_ok[2] = {false, false};
     for (int32_t c = 0; c < 2; ++c) {
         model::draft_joint j;
         draft_lanes(t, n, c, j);
@@ -777,8 +827,11 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
             !cuda_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "joint draft begin capture", err)) {
             return false;
         }
+        model::graph_rec rec;
+        rec.begin_capture(&g.ops[c]);
         model::use_counters u = model::draft_graph_counters(draft_step_kind, d);
         const model::step_status ss = model::draft_joint_enqueue(j, d, u, err);
+        rec_ok[c] = rec.end();
         cudaGraph_t graph = nullptr;
         const cudaError_t e = cudaStreamEndCapture(s, &graph);
         if (ss != model::step_status::ok || !cuda_ok(e, "joint draft end capture", err)) {
@@ -802,6 +855,7 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
         }
         g.exec[c] = x;
     }
+    g.updatable = rec_ok[0] && rec_ok[1];
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !cuda_ok(cudaMemGetInfo(&free1[c], &total), "memory info", err)) {
@@ -813,6 +867,34 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
     return true;
 }
 
+bool joint_frame::rebind_draft(target * const t[], int32_t n, int32_t d, graph_pair & g) {
+    if (!g.updatable || g.exec[0] == nullptr || g.exec[1] == nullptr) {
+        return false;
+    }
+    std::string uerr;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", uerr)) {
+            return false;
+        }
+        model::draft_joint j;
+        draft_lanes(t, n, c, j);
+        model::graph_rec rec;
+        rec.begin_update(&g.ops[c], static_cast<cudaGraphExec_t>(g.exec[c]));
+        model::use_counters u = model::draft_graph_counters(draft_step_kind, d);
+        const model::step_status ss = model::draft_joint_enqueue(j, d, u, uerr);
+        const bool match = rec.end();
+        if (ss != model::step_status::ok || !match) {
+            return false;
+        }
+    }
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
+    ++draft_updates_;
+    return true;
+}
+
 bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
                         std::string & err) {
     if (!ready() || n < 2 || n > fn::xchg::max_lanes || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
@@ -820,17 +902,17 @@ bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r
                          "draft forms");
     }
     if (n <= 4) {
-        return draft_group(t, n, d, r, ok, why, err);
+        return draft_group(t, n, d, 0, r, ok, why, err);
     }
     // QFFL11: draft_joint packs U users into lane 0's solo 5-row buffers (X-DRAFT-IN, T-GREEDY, samp_a, d.logits);
     // for U = 5..8 split into two graphed <= 4-lane sub-batches (3+2, 3+3, 4+3, 4+4) so every slot stays batched.
     const int32_t n0 = (n + 1) / 2;
     const int32_t n1 = n - n0;
-    if (!draft_group(t, n0, d, r, ok, why, err)) {
+    if (!draft_group(t, n0, d, 0, r, ok, why, err)) {
         return false;
     }
     std::string err1;
-    if (!draft_group(t + n0, n1, d, r + n0, ok + n0, why + n0, err1)) {
+    if (!draft_group(t + n0, n1, d, 1, r + n0, ok + n0, why + n0, err1)) {
         // First half already launched and completed; fall back to lone draft for the second half so no member is lost.
         for (int32_t k = n0; k < n; ++k) {
             ok[k] = t[k]->draft_step(d, r[k], why[k]);
@@ -839,22 +921,25 @@ bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r
     return true;
 }
 
-bool joint_frame::draft_group(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
-                              std::string & err) {
+bool joint_frame::draft_group(target * const t[], int32_t n, int32_t d, int32_t part, round_result r[], bool ok[],
+                              std::string why[], std::string & err) {
     nvtx_phase ph("joint.draft.stage");
     if (!ready() || n < 2 || n > 4 || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
         return fail(err, "joint draft: no frame, members outside 2 .. 4, d outside 1 .. 4, mixed pick kinds or mixed "
                          "draft forms");
     }
-    std::vector<int32_t> key;
+    std::vector<int32_t> cur_slots(static_cast<size_t>(n));
     for (int32_t k = 0; k < n; ++k) {
-        key.push_back(t[k]->slot_index());
+        cur_slots[size_t(k)] = t[k]->slot_index();
     }
-    key.push_back(d);
-    key.push_back(t[0]->draft_sparse() ? 1 : 0);
-    key.push_back(t[0]->draft_pick_sampled() ? 1 : 0); // FMU4: the pick kind
+    const std::vector<int32_t> key = {part, n, d, t[0]->draft_sparse() ? 1 : 0, t[0]->draft_pick_sampled() ? 1 : 0};
     capture_failed_ = false;  // TTTS3: as verify's and catch-up's, so the split latches a failed draft capture
     graph_pair * g = eager_ ? nullptr : cached(dcache_, key);
+    if (g != nullptr && g->slots != cur_slots && !rebind_draft(t, n, d, *g)) {
+        drop(*g);
+        dcache_.erase(dcache_.begin() + (g - dcache_.data()));
+        g = nullptr;
+    }
     if (g == nullptr && !eager_) {
         if (static_cast<int32_t>(dcache_.size()) >= cache_max_) {
             auto lru = std::min_element(dcache_.begin(), dcache_.end(),
@@ -968,6 +1053,10 @@ bool joint_frame::catchup_lanes(target * const t[], int32_t n, int32_t c,
 bool joint_frame::capture_catchup(target * const t[], int32_t n, const std::vector<int32_t> & key, graph_pair & g,
                                   std::string & err) {
     g.key = key;
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
     size_t free0[2] = {0, 0}, free1[2] = {0, 0}, total = 0;
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -976,6 +1065,7 @@ bool joint_frame::capture_catchup(target * const t[], int32_t n, const std::vect
             return false;
         }
     }
+    bool rec_ok[2] = {false, false};
     for (int32_t c = 0; c < 2; ++c) {
         std::vector<std::unique_ptr<model::pass_card>> lane;
         model::catchup_joint j;
@@ -988,8 +1078,11 @@ bool joint_frame::capture_catchup(target * const t[], int32_t n, const std::vect
                      err)) {
             return false;
         }
+        model::graph_rec rec;
+        rec.begin_capture(&g.ops[c]);
         model::use_counters u = model::catchup_joint_counters();
         const model::step_status ss = model::catchup_joint_enqueue(j, u, err);
+        rec_ok[c] = rec.end();
         cudaGraph_t graph = nullptr;
         const cudaError_t e = cudaStreamEndCapture(s, &graph);
         if (ss != model::step_status::ok || !cuda_ok(e, "joint catch-up end capture", err)) {
@@ -1019,6 +1112,7 @@ bool joint_frame::capture_catchup(target * const t[], int32_t n, const std::vect
         }
         g.exec[c] = x;
     }
+    g.updatable = rec_ok[0] && rec_ok[1];
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !cuda_ok(cudaMemGetInfo(&free1[c], &total), "memory info", err)) {
@@ -1027,6 +1121,35 @@ bool joint_frame::capture_catchup(target * const t[], int32_t n, const std::vect
         g.bytes[c] = static_cast<int64_t>(free0[c]) - static_cast<int64_t>(free1[c]);
     }
     ++catchup_captures_;
+    return true;
+}
+
+bool joint_frame::rebind_catchup(target * const t[], int32_t n, graph_pair & g) {
+    if (!g.updatable || g.exec[0] == nullptr || g.exec[1] == nullptr) {
+        return false;
+    }
+    std::string uerr;
+    for (int32_t c = 0; c < 2; ++c) {
+        std::vector<std::unique_ptr<model::pass_card>> lane;
+        model::catchup_joint j;
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", uerr) ||
+            !catchup_lanes(t, n, c, lane, j, uerr)) {
+            return false;
+        }
+        model::graph_rec rec;
+        rec.begin_update(&g.ops[c], static_cast<cudaGraphExec_t>(g.exec[c]));
+        model::use_counters u = model::catchup_joint_counters();
+        const model::step_status ss = model::catchup_joint_enqueue(j, u, uerr);
+        const bool match = rec.end();
+        if (ss != model::step_status::ok || !match) {
+            return false;
+        }
+    }
+    g.slots.resize(size_t(n));
+    for (int32_t k = 0; k < n; ++k) {
+        g.slots[size_t(k)] = t[k]->slot_index();
+    }
+    ++catchup_updates_;
     return true;
 }
 
@@ -1042,12 +1165,17 @@ bool joint_frame::catchup(target * const t[], int32_t n, const int32_t rows[], r
             return fail(err, "joint catch-up: a member's rows outside 1 .. 5");
         }
     }
-    std::vector<int32_t> key;
+    std::vector<int32_t> cur_slots(static_cast<size_t>(n));
     for (int32_t k = 0; k < n; ++k) {
-        key.push_back(t[k]->slot_index());
+        cur_slots[size_t(k)] = t[k]->slot_index();
     }
-    key.push_back(t[0]->draft_sparse() ? 1 : 0);
+    const std::vector<int32_t> key = {n, t[0]->draft_sparse() ? 1 : 0};
     graph_pair * g = eager_ ? nullptr : cached(ccache_, key);
+    if (g != nullptr && g->slots != cur_slots && !rebind_catchup(t, n, *g)) {
+        drop(*g);
+        ccache_.erase(ccache_.begin() + (g - ccache_.data()));
+        g = nullptr;
+    }
     if (g == nullptr && !eager_) {
         if (static_cast<int32_t>(ccache_.size()) >= cache_max_) {
             auto lru = std::min_element(ccache_.begin(), ccache_.end(),

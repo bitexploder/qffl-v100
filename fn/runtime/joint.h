@@ -15,6 +15,7 @@
 //
 // Host code only.
 
+#include "fn/model/graph_rec.h"
 #include "fn/model/model.h"
 #include "fn/model/pass.h"
 #include "fn/runtime/target.h"
@@ -117,6 +118,7 @@ class joint_frame {
                std::string & err);
     static bool draft_fits(target * const t[], int32_t n);
     int32_t draft_captures() const { return draft_captures_; }
+    int64_t draft_updates() const { return draft_updates_; }
     int64_t draft_rounds() const { return draft_rounds_; }
 
     // FMS2 (build item 2): one joint catch-up of n (2..4) members t[k], each a catch-up of rows[k] (1..5) from its
@@ -130,6 +132,7 @@ class joint_frame {
                  std::string & err);
     static bool catchup_fits(target * const t[], int32_t n);
     int32_t catchup_captures() const { return catchup_captures_; }
+    int64_t catchup_updates() const { return catchup_updates_; }
     int64_t catchup_rounds() const { return catchup_rounds_; }
     // TEST ONLY (state-test mu1 catchup): each joint catch-up capture's node list written to dir (empty: none), one
     // file a card, named by its lanes and draft form
@@ -139,6 +142,7 @@ class joint_frame {
     int64_t bytes(int32_t card) const { return bytes_[card]; }
     int64_t graph_bytes(int32_t card) const;
     int32_t captures() const { return captures_; }
+    int64_t updates() const { return updates_; }
     int64_t rounds() const { return rounds_; }
 
     // the last verify (FMS2: or joint catch-up; TTTS3: or joint draft) did not launch because its membership's graphs
@@ -155,11 +159,14 @@ class joint_frame {
   private:
     int32_t test_fail_captures_ = 0;
     struct graph_pair {
-        std::vector<int32_t> key;  // per lane: slot, variant, expert map; FMS13: then R (verify graphs)
-        void * graph[2] = {nullptr, nullptr};
-        void * exec[2] = {nullptr, nullptr};
-        int64_t bytes[2] = {0, 0};
-        uint64_t used = 0;
+        std::vector<int32_t>        key;    // shape key: verify [n, rows, var, ex], draft [part, n, d, form, pick], catchup [n, form]
+        std::vector<int32_t>        slots;  // active slot indices currently bound in exec[0..1]
+        std::vector<model::grec_op> ops[2];
+        bool                        updatable = false;
+        void *                      graph[2]  = {nullptr, nullptr};
+        void *                      exec[2]   = {nullptr, nullptr};
+        int64_t                     bytes[2]  = {0, 0};
+        uint64_t                    used      = 0;
     };
 
     bool         lanes(target * const                                   t[],
@@ -179,12 +186,15 @@ class joint_frame {
     void draft_lanes(target * const t[], int32_t n, int32_t c, model::draft_joint & j);
     bool capture_draft(target * const t[], int32_t n, int32_t d, const std::vector<int32_t> & key, graph_pair & g,
                        std::string & err);
-    bool draft_group(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
-                     std::string & err);
+    bool draft_group(target * const t[], int32_t n, int32_t d, int32_t part, round_result r[], bool ok[],
+                     std::string why[], std::string & err);
     bool catchup_lanes(target * const t[], int32_t n, int32_t c, std::vector<std::unique_ptr<model::pass_card>> & lane,
                        model::catchup_joint & j, std::string & err);
     bool capture_catchup(target * const t[], int32_t n, const std::vector<int32_t> & key, graph_pair & g,
                          std::string & err);
+    bool rebind(target * const t[], int32_t n, int32_t rows, graph_pair & g);
+    bool rebind_draft(target * const t[], int32_t n, int32_t d, graph_pair & g);
+    bool rebind_catchup(target * const t[], int32_t n, graph_pair & g);
     graph_pair * cached(std::vector<graph_pair> & cache, const std::vector<int32_t> & key);
     bool         verify_graphs(target * const t[], int32_t n, int32_t rows, graph_pair *& g, std::string & err);
     void drop(graph_pair & g);
@@ -217,9 +227,12 @@ class joint_frame {
     int64_t nodes_[2] = {0, 0};
     int32_t last_lanes_ = 0;
     int32_t captures_ = 0;
+    int64_t updates_ = 0;
     int32_t draft_captures_ = 0;
+    int64_t draft_updates_ = 0;
     int64_t draft_rounds_ = 0;
     int32_t catchup_captures_ = 0;
+    int64_t catchup_updates_ = 0;
     int64_t catchup_rounds_ = 0;
     int64_t rounds_ = 0;
     bool capture_failed_ = false;

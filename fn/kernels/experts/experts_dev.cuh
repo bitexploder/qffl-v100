@@ -78,11 +78,20 @@ constexpr int32_t kvalues_off = 17408;
 constexpr int32_t n_item_k = n_ff_card / 64; // 5 (FN38), 4 (Q4-35B)
 
 __host__ __device__ constexpr int32_t down_chunks(fmt f) {
-    return f == fmt::q2_0 ? 1 : f == fmt::q6_k ? 3 : f == fmt::q8_0 ? 4 : 2;
+    return (f == fmt::q2_0 || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_xxs ||
+            f == fmt::iq3_s)
+               ? 1
+           : f == fmt::q6_k ? 3
+           : f == fmt::q8_0 ? 4
+                            : 2;
 }
 // bytes of item j5's d entry of one output row
 __host__ __device__ constexpr int32_t down_d_bytes(fmt f) {
-    return f == fmt::q2_0 ? 2 : (f == fmt::q5_1 || f == fmt::q5_k) ? 16 : f == fmt::q6_k ? 8 : 4;
+    return (f == fmt::q2_0 || f == fmt::iq2_xxs)                       ? 2
+           : (f == fmt::q5_1 || f == fmt::q5_k || f == fmt::iq3_xxs ||
+              f == fmt::iq3_s)                                         ? 16
+           : (f == fmt::q6_k || f == fmt::iq2_s)                       ? 8
+                                                                       : 4;
 }
 
 // ---- the distinct experts of the launch (both kernels): experts_meta.cuh's meta, read at entry (XB2) ----------
@@ -143,6 +152,18 @@ __device__ __forceinline__ void iq2_signed(uint32_t g32, uint32_t s8, uint32_t &
                                              (s8 & 0xaau) * 0x00820820u);
     lo = prmt(pos, neg, sel);
     hi = prmt(pos, neg, sel >> 16);
+}
+
+// QFFL-GSQ: an IQ1_M 2-bit packed grid entry (8 weights in {-1, 0, +1} encoded as c = g + 1 in {0, 1, 2}) to 8 exact
+// signed int8 bytes 8 * (g + delta) = 8 * g +/- 1 (in {-9, -7, -1, +1, +7, +9}); dmask = delta_neg ? 0x4444u : 0u.
+__device__ __forceinline__ void iq1_signed(uint32_t g16, uint32_t dmask, uint32_t & lo, uint32_t & hi) {
+    constexpr uint32_t pos = 0x000901f9u, neg = 0x0007fff7u;
+    const uint32_t b0 = g16 & 0xffu;
+    const uint32_t b1 = (g16 >> 8) & 0xffu;
+    const uint32_t sel0 = (((b0 & 0x33u) * 0x11u) & 0x0303u) | (((b0 & 0xccu) * 0x44u) & 0x3030u) | dmask;
+    const uint32_t sel1 = (((b1 & 0x33u) * 0x11u) & 0x0303u) | (((b1 & 0xccu) * 0x44u) & 0x3030u) | dmask;
+    lo = prmt(pos, neg, sel0);
+    hi = prmt(pos, neg, sel1);
 }
 
 // The masks of a 7-bit sign group (IQ2_XXS, IQ2_XS, IQ3_XXS): ksigns_iq2xs without the table, the eighth sign being
@@ -229,6 +250,28 @@ bool gate_up_q8_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate
 bool gate_up_q2_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_q4_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_iq1_m(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_lanes_iq1_m(fmt                        f,
+                         fn::dense::fmt             fg,
+                         fn::dense::fmt             fu,
+                         int32_t                    lanes,
+                         int32_t                    rows,
+                         const gate_up_lanes_args & a,
+                         cudaStream_t               st);
+bool gate_up_group_iq2(fmt                        f,
+                       fn::dense::fmt             fg,
+                       fn::dense::fmt             fu,
+                       int32_t                    lanes,
+                       int32_t                    rows,
+                       const gate_up_lanes_args & a,
+                       cudaStream_t               st);
+bool gate_up_group_iq3(fmt                        f,
+                       fn::dense::fmt             fg,
+                       fn::dense::fmt             fu,
+                       int32_t                    lanes,
+                       int32_t                    rows,
+                       const gate_up_lanes_args & a,
+                       cudaStream_t               st);
 // ME10: the pair launches (gate_up_pair) of the IQ2 and IQ3 bodies at B = 4 and 5; the caller checked the arguments
 bool gate_up_pair_iq2(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_pair_args & a,
                       cudaStream_t st);

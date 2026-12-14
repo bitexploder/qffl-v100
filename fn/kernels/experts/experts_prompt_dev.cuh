@@ -41,7 +41,8 @@ struct gu_layout {
 };
 
 __host__ __device__ constexpr gu_layout gu_layout_of(fmt f) {
-    return f == fmt::iq2_xxs   ? gu_layout{66, 4, false, false}
+    return f == fmt::iq1_m     ? gu_layout{66, 4, false, false}
+           : f == fmt::iq2_xxs ? gu_layout{66, 4, false, false}
            : f == fmt::iq2_xs  ? gu_layout{74, 4, true, false}
            : f == fmt::iq2_s   ? gu_layout{82, 5, false, false}
            : f == fmt::iq3_xxs ? gu_layout{98, 6, false, false}
@@ -60,7 +61,8 @@ __host__ __device__ constexpr int32_t sc8_off(fmt f) {
 __host__ __device__ constexpr int32_t d_off(fmt f) {
     return sc8_off(f) + (gu_layout_of(f).sc8 ? (D / 64) * 64 : 0);
 }
-static_assert(d_off(fmt::iq3_xxs) + (D / 256) * 128 == tile_bytes(fmt::iq3_xxs) &&
+static_assert(d_off(fmt::iq1_m) + (D / 256) * 128 == tile_bytes(fmt::iq1_m) &&
+                  d_off(fmt::iq3_xxs) + (D / 256) * 128 == tile_bytes(fmt::iq3_xxs) &&
                   d_off(fmt::iq3_s) + (D / 256) * 128 == tile_bytes(fmt::iq3_s) &&
                   d_off(fmt::iq2_xxs) + (D / 256) * 128 == tile_bytes(fmt::iq2_xxs) &&
                   d_off(fmt::iq2_xs) + (D / 256) * 128 == tile_bytes(fmt::iq2_xs) &&
@@ -90,33 +92,48 @@ static_assert(ep_tile_bytes(fmt::q4_k) == nt_threads * 148 && ep_tile_bytes(fmt:
                   ep_tile_bytes(fmt::q8_0) == q8_d_off + nt_threads * 16,
               "ME1/QFFL6 gate/up tile bytes (experts_dev.cuh)");
 
-// the grid buffer (experts.h grid_table): iq2xxs, iq2xs, iq2s, iq3xxs, iq3s grids, kvalues_iq4nl
+// the grid buffer (experts.h grid_table): iq2xxs, iq2xs, iq2s, iq3xxs, iq3s grids, kvalues_iq4nl, iq1s_2b
 constexpr int32_t grid_off_iq2xxs = 0, grid_off_iq2xs = 2048, grid_off_iq2s = 6144, grid_off_iq3xxs = 14336,
-                  grid_off_iq3s = 15360, kvalues_off = 17408;
+                  grid_off_iq3s = 15360, kvalues_off = 17408, grid_off_iq1s = 24592;
 
 // The grid tables, built per block from the grid buffer as rep bank-private copies: entry idx of copy c at
 // (idx rep + c) eb bytes, and lane l reads copy l % rep, so a warp's random lookups do not conflict (eb 4: rep 32,
 // each lane its own bank; eb 8: rep 16, each half-warp lane its own bank pair; IQ2_S: rep 8, half the conflicts of
-// one copy). rep x eb is the stride of an index: 128 bytes (64 for IQ2_S).
+// one copy; IQ1_M: eb 2, rep 16, stride 32 B). rep x eb is the stride of an index: 128 bytes (64 for IQ2_S, 32 IQ1_M).
 struct grid_spec {
     int32_t entries, eb, rep, src_off;
 };
 __host__ __device__ constexpr grid_spec grid_of(fmt f) {
-    return f == fmt::iq2_xxs   ? grid_spec{256, 8, 16, grid_off_iq2xxs}
+    return f == fmt::iq1_m     ? grid_spec{2048, 2, 16, grid_off_iq1s}
+           : f == fmt::iq2_xxs ? grid_spec{256, 8, 16, grid_off_iq2xxs}
            : f == fmt::iq2_xs  ? grid_spec{512, 8, 16, grid_off_iq2xs}
            : f == fmt::iq2_s   ? grid_spec{1024, 8, 8, grid_off_iq2s}
            : f == fmt::iq3_xxs ? grid_spec{256, 4, 32, grid_off_iq3xxs}
            : f == fmt::iq3_s   ? grid_spec{512, 4, 32, grid_off_iq3s}
                                : grid_spec{0, 0, 0, 0};
 }
+// QFFL-GSQ-OPT: lighter table replication for ep_down (only 8 K-steps/group vs 64 in gate/up): cuts startup
+// build_tables smem traffic 2x-4x (IQ3_S 64 KiB -> 16 KiB) and shrinks dn_smem(IQ3_S) from 88 KiB -> 40 KiB.
+__host__ __device__ constexpr grid_spec dn_grid_of(fmt f) {
+    return f == fmt::iq2_xxs   ? grid_spec{256, 8, 8, grid_off_iq2xxs}
+           : f == fmt::iq2_xs  ? grid_spec{512, 8, 4, grid_off_iq2xs}
+           : f == fmt::iq2_s   ? grid_spec{1024, 8, 4, grid_off_iq2s}
+           : f == fmt::iq3_xxs ? grid_spec{256, 4, 8, grid_off_iq3xxs}
+           : f == fmt::iq3_s   ? grid_spec{512, 4, 8, grid_off_iq3s}
+                               : grid_spec{0, 0, 0, 0};
+}
 __host__ __device__ constexpr int32_t table_bytes(fmt f) {
     return grid_of(f).entries * grid_of(f).eb * grid_of(f).rep;
+}
+__host__ __device__ constexpr int32_t dn_table_bytes(fmt f) {
+    return dn_grid_of(f).entries * dn_grid_of(f).eb * dn_grid_of(f).rep;
 }
 constexpr int32_t gu_tiles = 4; // gate/up's activation ring (PB3): tile j & 3 for step j, staged two steps ahead
 __host__ __device__ constexpr int32_t gu_smem(fmt f) {
     return gu_tiles * a_tile + 16 * nt_threads + table_bytes(f);
 }
-static_assert(gu_smem(fmt::iq2_s) <= 96 * 1024 && gu_smem(fmt::iq3_s) <= 96 * 1024, "tables fit beside the tiles");
+static_assert(gu_smem(fmt::iq1_m) <= 96 * 1024 && gu_smem(fmt::iq2_s) <= 96 * 1024 && gu_smem(fmt::iq3_s) <= 96 * 1024,
+              "tables fit beside the tiles");
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
@@ -201,12 +218,14 @@ __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, 
 }
 
 // ---- table builders (once per block) -----------------------------------------------------------------------------
-template <fmt F> __device__ void build_tables(uint8_t * tb, const uint8_t * grids) {
-    constexpr grid_spec G = grid_of(F);
+template <fmt F, bool DN = false> __device__ void build_tables(uint8_t * tb, const uint8_t * grids) {
+    constexpr grid_spec G = DN ? dn_grid_of(F) : grid_of(F);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     for (int32_t i = tid; i < G.entries * G.rep; i += static_cast<int32_t>(blockDim.x)) {
         const int32_t idx = i / G.rep;
-        if constexpr (G.eb == 4) {
+        if constexpr (G.eb == 2) {
+            reinterpret_cast<uint16_t *>(tb)[i] = __ldg(reinterpret_cast<const uint16_t *>(grids + G.src_off) + idx);
+        } else if constexpr (G.eb == 4) {
             reinterpret_cast<uint32_t *>(tb)[i] = __ldg(reinterpret_cast<const uint32_t *>(grids + G.src_off) + idx);
         } else {
             reinterpret_cast<uint2 *>(tb)[i] = __ldg(reinterpret_cast<const uint2 *>(grids + G.src_off) + idx);
@@ -243,7 +262,7 @@ template <fmt F> __device__ __forceinline__ gu_col gu_col_of(int32_t rs, int32_t
         const int32_t sc = 3 * h + (i4 < 2 ? 0 : 1), sb = (i4 & 1) ? 12 : 8;
         c.o_a = qc * nt_threads * 16 + rec16 + qb; // q: 8 bytes
         c.o_b = sc * nt_threads * 16 + rec16 + sb; // signs: 4 bytes
-    } else if constexpr (F == fmt::iq2_xxs || F == fmt::iq2_xs) {
+    } else if constexpr (F == fmt::iq1_m || F == fmt::iq2_xxs || F == fmt::iq2_xs) {
         c.o_a = (m >> 1) * nt_threads * 16 + rec16 + 8 * (m & 1); // 8 bytes
     } else {
         c.o_a = (1 + (m >> 1)) * nt_threads * 16 + rec16 + 8 * (m & 1); // q 4 bytes, signs 4 bytes
@@ -274,7 +293,7 @@ template <fmt F> __device__ __forceinline__ gu_raw gu_load(const uint8_t * w, co
         const uint32_t qh = __ldg(w + (o.w + j * 64));
         const uint32_t sc = __ldg(w + (o.w - aux8_off(F) + sc8_off(F) + (j >> 1) * 64));
         r.d |= (qh << 16) | (((sc >> (4 * (j & 1))) & 0xfu) << 24);
-    } else if constexpr (F == fmt::iq2_xxs) {
+    } else if constexpr (F == fmt::iq1_m || F == fmt::iq2_xxs) {
         r.b = 0;
     } else if constexpr (F == fmt::iq2_xs) {
         r.b = __ldg(w + (o.w + j * 64));
@@ -389,7 +408,11 @@ struct gu_scale {
 template <fmt F> __device__ __forceinline__ gu_scale gu_scale_of(const gu_raw & r, int32_t h) {
     const float dh = half_lo(r.d);
     uint32_t s;
-    if constexpr (F == fmt::iq3_xxs) {
+    if constexpr (F == fmt::iq1_m) {
+        const uint32_t sc3 = (r.q.y >> (16 + 3 * h)) & 7u;
+        s = h2_of(dh * static_cast<float>(2u * sc3 + 1u) * 0.125f);
+        return {s, 0u};
+    } else if constexpr (F == fmt::iq3_xxs) {
         s = h2_of(dh * static_cast<float>((r.b >> 27) | 1u) * 0.25f); // d (2 ls + 1) / 4; bit 27 is a sign bit
     } else if constexpr (F == fmt::iq3_s) {
         s = h2_of(dh * static_cast<float>(1u + 2u * (r.d >> 24)));
@@ -408,26 +431,46 @@ __device__ __forceinline__ gu_scale kq_scale(const kq_raw & r) {
     return {h2_of(d * static_cast<float>(r.s & 0xffu)), h2_of(-(dm * static_cast<float>(r.s >> 8)))};
 }
 __host__ __device__ constexpr int32_t task_rows_of(fmt f) {
-    return f == fmt::iq3_xxs || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_s ||
-                   is_kq(f) || f == fmt::q8_0
+    return f == fmt::iq1_m || f == fmt::iq3_xxs || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s ||
+                   f == fmt::iq3_s || is_kq(f) || f == fmt::q8_0
                ? 40
                : 0;
 }
 __host__ __device__ constexpr bool two_scales(fmt f) {
-    return f == fmt::iq2_xs || f == fmt::iq2_s;
+    return f == fmt::iq1_m || f == fmt::iq2_xs || f == fmt::iq2_s;
 }
 
 // Chunk l of the column's sub-block: weights 8 l .. 8 l + 7 as the B fragments of two k4 products, FP16 code x scale
 // rounded once. Each grid byte g under 0x64 is 1024 + g exactly; x s - 1024 s = g s; the sign flips the result's sign
 // bit (exact: rounding is symmetric). tb: the replicated table; lo: this lane's copy offset.
-template <fmt F>
+template <fmt F, bool DN = false>
 __device__ __forceinline__ uint4 gu_chunk(const gu_raw & r, const gu_scale & p, const uint8_t * tb, uint32_t lo,
                                           int32_t l) {
+    constexpr grid_spec G  = DN ? dn_grid_of(F) : grid_of(F);
+    constexpr int32_t   st = G.eb * G.rep;
+    constexpr int32_t   sh = st == 128 ? 7 : st == 64 ? 6 : 5;
+    static_assert((1 << sh) == st, "grid stride power of two");
     constexpr uint32_t c64 = 0x64646464u;
     const auto hw = [&](uint32_t g, uint32_t sel, uint32_t s2, uint32_t c2) {
         return hfma2(__byte_perm(g, c64, sel), s2, c2);
     };
-    if constexpr (F == fmt::iq3_xxs || F == fmt::iq3_s) {
+    if constexpr (F == fmt::iq1_m) {
+        // QFFL-GSQ: 8*grid +/- 1 biased +128 in {0x79,0x81,0x89} (+1/8) or {0x77,0x7f,0x87} (-1/8); under 0x64 minus 1152
+        constexpr uint32_t c1152 = 0x64806480u;
+        const uint32_t qhn = (r.q.y >> (4 * l)) & 0xfu;
+        const uint32_t idx = byte_of(r.q.x, l) | ((qhn & 7u) << 8);
+        const uint32_t pal = (qhn & 8u) != 0u ? 0x00877f77u : 0x00898179u;
+        const uint32_t pk = *reinterpret_cast<const uint16_t *>(tb + ((idx << sh) | lo));
+        const uint32_t s0 = (pk & 0x0003u) | ((pk & 0x000cu) << 2) | ((pk & 0x0030u) << 4) | ((pk & 0x00c0u) << 6);
+        const uint32_t p1 = pk >> 8;
+        const uint32_t s1 = (p1 & 0x0003u) | ((p1 & 0x000cu) << 2) | ((p1 & 0x0030u) << 4) | ((p1 & 0x00c0u) << 6);
+        const uint32_t v0 = __byte_perm(pal, 0u, s0);
+        const uint32_t v1 = __byte_perm(pal, 0u, s1);
+        const auto h1 = [&](uint32_t v, uint32_t sel) {
+            return hmul2(hsub2(__byte_perm(v, c64, sel), c1152), p.s);
+        };
+        return make_uint4(h1(v0, 0x4140), h1(v0, 0x4342), h1(v1, 0x4140), h1(v1, 0x4342));
+    } else if constexpr (F == fmt::iq3_xxs || F == fmt::iq3_s) {
         const uint32_t qw = l < 2 ? r.q.x : r.q.y;
         uint32_t s8, i0, i1;
         if constexpr (F == fmt::iq3_xxs) {
@@ -440,23 +483,23 @@ __device__ __forceinline__ uint4 gu_chunk(const gu_raw & r, const gu_scale & p, 
             i0 = byte_of(qw, 2 * (l & 1)) | (((qh >> (2 * l)) & 1u) << 8);
             i1 = byte_of(qw, 2 * (l & 1) + 1) | (((qh >> (2 * l + 1)) & 1u) << 8);
         }
-        const uint32_t g0 = *reinterpret_cast<const uint32_t *>(tb + ((i0 << 7) | lo));
-        const uint32_t g1 = *reinterpret_cast<const uint32_t *>(tb + ((i1 << 7) | lo));
+        const uint32_t g0 = *reinterpret_cast<const uint32_t *>(tb + ((i0 << sh) | lo));
+        const uint32_t g1 = *reinterpret_cast<const uint32_t *>(tb + ((i1 << sh) | lo));
         return make_uint4(sign_xor(hw(g0, 0x4140, p.s, p.c), s8, 0), sign_xor(hw(g0, 0x4342, p.s, p.c), s8, 1),
                           sign_xor(hw(g1, 0x4140, p.s, p.c), s8, 2), sign_xor(hw(g1, 0x4342, p.s, p.c), s8, 3));
     } else {
         uint32_t s8, idx;
         if constexpr (F == fmt::iq2_xxs) {
             s8 = sign8_of7((r.q.y >> (7 * l)) & 0x7fu);
-            idx = byte_of(r.q.x, l) << 7;
+            idx = byte_of(r.q.x, l) << sh;
         } else if constexpr (F == fmt::iq2_xs) {
             const uint32_t code = ((l < 2 ? r.q.x : r.q.y) >> (16 * (l & 1))) & 0xffffu;
             s8 = sign8_of7(code >> 9);
-            idx = (code & 511u) << 7;
+            idx = (code & 511u) << sh;
         } else {
             const uint32_t qh = r.b & 0xffu;
             s8 = (r.q.y >> (8 * l)) & 0xffu;
-            idx = (byte_of(r.q.x, l) | ((qh << (8 - 2 * l)) & 0x300u)) << 6;
+            idx = (byte_of(r.q.x, l) | ((qh << (8 - 2 * l)) & 0x300u)) << sh;
         }
         const uint32_t s2 = p.s, c2 = p.c;
         const uint2 g = *reinterpret_cast<const uint2 *>(tb + (idx | lo));
@@ -495,13 +538,25 @@ __device__ __forceinline__ uint4 q8_chunk(const q8_raw & r, int32_t l) {
 
 // ---- down: one 32-weight step of one output row -------------------------------------------------------------------
 // EX1's packed down layout (experts.cu): Q2_0 chunks [j5][n] 16 B then d [j5][n] FP16; IQ4_NL chunks [j10][n] 16 B
-// then d [j5][n][2] FP16 (j5 = 64 inputs, j10 = 32).
+// then d [j5][n][2] FP16 (j5 = 64 inputs, j10 = 32); QFFL-GSQ: IQ2/IQ3 1 chunk 16 B + d plane 2/4/8/16/16 B.
+__host__ __device__ constexpr bool is_iq_dn(fmt f) {
+    return f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_xxs || f == fmt::iq3_s;
+}
+__host__ __device__ constexpr int32_t dn_smem(fmt f) {
+    return (n_ff_card / ks) * a_tile + (is_iq_dn(f) ? dn_table_bytes(f) : 0);
+}
+static_assert(dn_smem(fmt::iq2_s) <= 96 * 1024 && dn_smem(fmt::iq3_s) <= 96 * 1024, "down tables fit beside GLU tiles");
+
 __host__ __device__ constexpr int32_t dn_bytes(fmt f) {
-    return f == fmt::q5_1 || f == fmt::q5_k ? n_item_k * D * (2 * 16 + 16) :
-           f == fmt::q6_k                   ? n_item_k * D * (3 * 16 + 8) :
-           f == fmt::q8_0                   ? n_item_k * D * (4 * 16 + 4) :
-           f == fmt::q2_0                   ? n_item_k * D * (1 * 16 + 2) :
-                                              n_item_k * D * (2 * 16 + 4);
+    return f == fmt::iq2_xxs                 ? n_item_k * D * (1 * 16 + 2) :
+           f == fmt::iq2_xs                  ? n_item_k * D * (1 * 16 + 4) :
+           f == fmt::iq2_s                   ? n_item_k * D * (1 * 16 + 8) :
+           f == fmt::iq3_xxs || f == fmt::iq3_s ? n_item_k * D * (1 * 16 + 16) :
+           f == fmt::q5_1 || f == fmt::q5_k  ? n_item_k * D * (2 * 16 + 16) :
+           f == fmt::q6_k                    ? n_item_k * D * (3 * 16 + 8) :
+           f == fmt::q8_0                    ? n_item_k * D * (4 * 16 + 4) :
+           f == fmt::q2_0                    ? n_item_k * D * (1 * 16 + 2) :
+                                               n_item_k * D * (2 * 16 + 4);
 }
 
 struct dn_raw {
@@ -524,8 +579,10 @@ struct dn_raw_q8 {
 };
 template <fmt F>
 using dn_raw_of = std::conditional_t<
-    F == fmt::q5_1 || F == fmt::q5_k, dn_raw_q5,
-    std::conditional_t<F == fmt::q6_k, dn_raw_q6, std::conditional_t<F == fmt::q8_0, dn_raw_q8, dn_raw>>>;
+    is_iq_dn(F), gu_raw,
+    std::conditional_t<
+        F == fmt::q5_1 || F == fmt::q5_k, dn_raw_q5,
+        std::conditional_t<F == fmt::q6_k, dn_raw_q6, std::conditional_t<F == fmt::q8_0, dn_raw_q8, dn_raw>>>>;
 // a staging thread's GLU values of one down step: Q2_0 a and b (16 halves), IQ4_NL a (8 halves)
 struct glu_raw {
     uint4 a, b;
@@ -535,7 +592,34 @@ struct glu_raw {
 template <fmt F>
 __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, int32_t n16, int32_t j) {
     dn_raw_of<F> r;
-    if constexpr (F == fmt::q5_1) {
+    if constexpr (is_iq_dn(F)) {
+        constexpr int32_t d_plane = n_item_k * D * 16;
+        const int32_t j5 = j >> 1, half = j & 1;
+        r.q = __ldg(reinterpret_cast<const uint2 *>(w + (eo + j5 * (D * 16) + n16 + half * 8)));
+        if constexpr (F == fmt::iq2_xxs) {
+            r.d = __ldg(reinterpret_cast<const unsigned short *>(w + (eo + d_plane + j5 * (D * 2) + (n16 >> 3))));
+            r.b = 0u;
+        } else if constexpr (F == fmt::iq2_xs) {
+            const uint32_t dw = __ldg(reinterpret_cast<const uint32_t *>(w + (eo + d_plane + j5 * (D * 4) + (n16 >> 2))));
+            r.d = dw & 0xffffu;
+            r.b = (dw >> (16 + 8 * half)) & 0xffu;
+        } else if constexpr (F == fmt::iq2_s) {
+            const uint2 d2 = __ldg(reinterpret_cast<const uint2 *>(w + (eo + d_plane + j5 * (D * 8) + (n16 >> 1))));
+            r.d = d2.y & 0xffffu;
+            r.b = (d2.x >> (16 * half)) & 0xffffu;
+        } else if constexpr (F == fmt::iq3_xxs) {
+            const int32_t bd = eo + d_plane + j5 * (D * 16) + n16;
+            r.b = __ldg(reinterpret_cast<const uint32_t *>(w + (bd + 4 * half)));
+            r.d = __ldg(reinterpret_cast<const unsigned short *>(w + (bd + 8)));
+        } else { // iq3_s
+            const int32_t bd = eo + d_plane + j5 * (D * 16) + n16;
+            r.b = __ldg(reinterpret_cast<const uint32_t *>(w + (bd + 4 * half)));
+            const uint2 dhi = __ldg(reinterpret_cast<const uint2 *>(w + (bd + 8)));
+            const uint32_t qh = (dhi.x >> (8 * half)) & 0xffu;
+            const uint32_t sc = (dhi.x >> (16 + 4 * half)) & 0xfu;
+            r.d = (dhi.y & 0xffffu) | (qh << 16) | (sc << 24);
+        }
+    } else if constexpr (F == fmt::q5_1) {
         // ME1: the qs as IQ4_NL's, then [j5][n] 16 B: qh0, qh1, d0 | m0 << 16, d1 | m1 << 16
         const int32_t e = eo + 2 * n_item_k * D * 16 + (j >> 1) * (D * 16) + n16 + 4 * (j & 1);
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));

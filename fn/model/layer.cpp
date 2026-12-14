@@ -114,7 +114,8 @@ constexpr struct {
     { "Q4_K",    fn::experts::fmt::q4_k    },
     { "Q5_K",    fn::experts::fmt::q5_k    }, // TTTS2: UD-Q4_K_XL
     { "Q5_1",    fn::experts::fmt::q5_1    },
-    { "Q6_K",    fn::experts::fmt::q6_k    }
+    { "Q6_K",    fn::experts::fmt::q6_k    },
+    { "IQ1_M",   fn::experts::fmt::iq1_m   }
 };
 
 bool expert_fmt(const char * f, int32_t & out) {
@@ -558,7 +559,9 @@ bool gdn_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
     in.conv.w = w.conv1d;
     in.conv.hist = st.conv;
     in.conv.cur = c.cur;
-    if (!dense_launch(c, in, rows, dense_site::gdn_input, "gdn.input", err)) {
+    const dense_site gsite =
+        (w.alpha_q.w == nullptr || w.beta_q.w == nullptr) ? dense_site::gdn_input_bf16 : dense_site::gdn_input;
+    if (!dense_launch(c, in, rows, gsite, "gdn.input", err)) {
         return false;
     }
     fn::gdn::core_args g;
@@ -602,15 +605,17 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
     in.k = D;
     in.n_mats = owner ? 5 : 3;
     in.mats[0] = qmat(w.wq, ws.qfull);
-    in.mats[1] = qmat(w.wk, ws.kv_k);
-    in.mats[2] = qmat(w.wv, ws.kv_v);
+    in.mats[1] = w.wk.w != nullptr ? qmat(w.wk, ws.kv_k) : bmat(w.wk_bf16, HD, ws.kv_k);
+    in.mats[2] = w.wv.w != nullptr ? qmat(w.wv, ws.kv_v) : bmat(w.wv_bf16, HD, ws.kv_v);
     if (owner) {
         in.mats[3] = bmat(w.idx_q, IQ, ws.iq);
         in.mats[4] = bmat(w.idx_k, fn::qsa::head_dim, ws.ik);
     }
     acquire_input(in, c, u);
-    if (!dense_launch(c, in, rows, owner ? dense_site::qsa_input_owner : dense_site::qsa_input_peer, "qsa.input",
-                      err)) {
+    const bool kv_bf16 = w.wk.w == nullptr || w.wv.w == nullptr;
+    const dense_site qsite = owner ? (kv_bf16 ? dense_site::qsa_input_owner_bf16 : dense_site::qsa_input_owner)
+                                   : (kv_bf16 ? dense_site::qsa_input_peer_bf16 : dense_site::qsa_input_peer);
+    if (!dense_launch(c, in, rows, qsite, "qsa.input", err)) {
         return false;
     }
     if (owner) {
@@ -1035,10 +1040,26 @@ bool resolve_weights(const model & m, int32_t layer, int32_t card, layer_weights
             return false;
         }
     } else {
-        if (!f.dense("attn_q.weight", out.wq) || !f.dense("attn_k.weight", out.wk) ||
-            !f.dense("attn_v.weight", out.wv) || !f.dense("attn_output.weight", out.wo) ||
-            !check_dense(out.wq, D, QF, "qsa.q", err) || !check_dense(out.wk, D, HD, "qsa.k", err) ||
-            !check_dense(out.wv, D, HD, "qsa.v", err) || !check_dense(out.wo, int64_t(QH) * HD, D, "qsa.out", err)) {
+        if (!f.dense("attn_q.weight", out.wq) || !f.dense("attn_output.weight", out.wo) ||
+            !check_dense(out.wq, D, QF, "qsa.q", err) || !check_dense(out.wo, int64_t(QH) * HD, D, "qsa.out", err)) {
+            return false;
+        }
+        const int32_t tk = model::find(tname(layer, "attn_k.weight").c_str());
+        const int32_t tv = model::find(tname(layer, "attn_v.weight").c_str());
+        if (tk >= 0 && std::strcmp(m.tp(tk).format, "BF16") == 0) {
+            out.wk_bf16 = reinterpret_cast<const uint16_t *>(f.ptr("attn_k.weight"));
+            if (out.wk_bf16 == nullptr) {
+                return false;
+            }
+        } else if (!f.dense("attn_k.weight", out.wk) || !check_dense(out.wk, D, HD, "qsa.k", err)) {
+            return false;
+        }
+        if (tv >= 0 && std::strcmp(m.tp(tv).format, "BF16") == 0) {
+            out.wv_bf16 = reinterpret_cast<const uint16_t *>(f.ptr("attn_v.weight"));
+            if (out.wv_bf16 == nullptr) {
+                return false;
+            }
+        } else if (!f.dense("attn_v.weight", out.wv) || !check_dense(out.wv, D, HD, "qsa.v", err)) {
             return false;
         }
         out.q_norm = reinterpret_cast<const float *>(f.ptr("attn_q_norm.weight"));
@@ -1208,7 +1229,13 @@ bool pack_dense(model & m, int32_t layer, std::string & err) {
             }
         }
     } else {
-        names = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"};
+        names = {"attn_q.weight", "attn_output.weight"};
+        for (const char * kv : {"attn_k.weight", "attn_v.weight"}) {
+            const int32_t idx = model::find(tname(layer, kv).c_str());
+            if (idx >= 0 && std::strcmp(m.tp(idx).format, "BF16") != 0) {
+                names.push_back(kv);
+            }
+        }
     }
     names.insert(names.end(), {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"});
     for (const char * t : names) {
@@ -1462,8 +1489,13 @@ std::vector<std::pair<dense_site, fn::dense::product_args>> launch_shapes() {
         // SP2 (sparse draft): the step-0 input with the index query, the catch-up's k, v with the index key
         launch(D, {{fmt::q8_0, QF}, {fmt::q8_0, HD}, {fmt::q8_0, HD}, {fmt::bf16, IQ}}),
         launch(D, {{fmt::q8_0, HD}, {fmt::q8_0, HD}, {fmt::bf16, fn::qsa::head_dim}}),
+        // QFFL-GSQ: BF16 alpha/beta and BF16 attn_k/attn_v
+        launch(D, {{fmt::q6_k, GC}, {fmt::q6_k, GV}, {fmt::bf16, GH}, {fmt::bf16, GH}}),
+        launch(D, {{fmt::q4_k, QF}, {fmt::bf16, HD}, {fmt::bf16, HD}, {fmt::bf16, IQ}, {fmt::bf16, fn::qsa::head_dim}}),
+        launch(D, {{fmt::q4_k, QF}, {fmt::bf16, HD}, {fmt::bf16, HD}}),
     };
     v[0].mats[0].e = epi::conv_silu;
+    v[13].mats[0].e = epi::conv_silu;
     v[5].route.logits = 0;
     v[5].route.gate = 1;
     v[10].route.logits = 0;
@@ -1472,7 +1504,8 @@ std::vector<std::pair<dense_site, fn::dense::product_args>> launch_shapes() {
                                dense_site::qsa_input_peer, dense_site::qsa_out,     dense_site::router,
                                dense_site::draft_eh,       dense_site::draft_qkv,   dense_site::draft_kv,
                                dense_site::draft_out,      dense_site::draft_router, dense_site::draft_qkv_idx,
-                               dense_site::draft_kv_idx};
+                               dense_site::draft_kv_idx,   dense_site::gdn_input_bf16,
+                               dense_site::qsa_input_owner_bf16, dense_site::qsa_input_peer_bf16};
     std::vector<std::pair<dense_site, fn::dense::product_args>> out;
     for (size_t i = 0; i < v.size(); ++i) {
         out.emplace_back(site[i], v[i]);
@@ -1521,6 +1554,12 @@ const char * dense_site_name(dense_site site) {
             return "draft_qkv_idx";
         case dense_site::draft_kv_idx:
             return "draft_kv_idx";
+        case dense_site::gdn_input_bf16:
+            return "gdn_input_bf16";
+        case dense_site::qsa_input_owner_bf16:
+            return "qsa_input_owner_bf16";
+        case dense_site::qsa_input_peer_bf16:
+            return "qsa_input_peer_bf16";
         case dense_site::count:
             break;
     }
@@ -1906,7 +1945,22 @@ step_status layer_card_step(card_ctx & c, const layer_weights & w, const layer_s
 
 namespace {
 
-constexpr int32_t joint_sites = static_cast<int32_t>(dense_site::router) + 1; // the target's six sites
+constexpr dense_site k_joint_order[9] = {
+    dense_site::gdn_input,       dense_site::gdn_out,
+    dense_site::qsa_input_owner, dense_site::qsa_input_peer,
+    dense_site::qsa_out,         dense_site::router,
+    dense_site::gdn_input_bf16,  dense_site::qsa_input_owner_bf16,
+    dense_site::qsa_input_peer_bf16,
+};
+
+bool is_joint_site(dense_site site) {
+    for (dense_site s : k_joint_order) {
+        if (s == site) {
+            return true;
+        }
+    }
+    return false;
+}
 
 size_t joint_site_bytes(dense_site site) {
     size_t n = 16;
@@ -1921,8 +1975,11 @@ size_t joint_site_bytes(dense_site site) {
 
 size_t joint_work_offset(dense_site site) {
     int64_t off = 0;
-    for (int32_t i = 0; i < static_cast<int32_t>(site); ++i) {
-        off += align256w(joint_site_bytes(static_cast<dense_site>(i)));
+    for (dense_site k : k_joint_order) {
+        if (k == site) {
+            return static_cast<size_t>(off);
+        }
+        off += align256w(joint_site_bytes(k));
     }
     return static_cast<size_t>(off);
 }
@@ -1954,7 +2011,7 @@ bool joint_launch(joint_lanes & j, fn::dense::product_args a, fn::dense::joint_a
                   const char * piece, std::string & err, bool * sent = nullptr) {
     card_ctx & c0 = *j.lane[0];
     const int32_t i = static_cast<int32_t>(site);
-    if (j.dense_work == nullptr || i < 0 || i >= joint_sites) {
+    if (j.dense_work == nullptr || !is_joint_site(site)) {
         return fail(err, std::string(piece) + ": joint work or site missing");
     }
     a.grids = c0.dense_grids;
@@ -2009,7 +2066,9 @@ bool gdn_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
         ja.conv[k] = {w.conv1d, st[k]->conv, j.lane[k]->cur};
     }
     in.conv = ja.conv[0];
-    if (!joint_launch(j, in, ja, dense_site::gdn_input, "gdn.input", err)) {
+    const dense_site gsite =
+        (w.alpha_q.w == nullptr || w.beta_q.w == nullptr) ? dense_site::gdn_input_bf16 : dense_site::gdn_input;
+    if (!joint_launch(j, in, ja, gsite, "gdn.input", err)) {
         return false;
     }
     // FMS2 (build item 3, W3): every lane's gdn_core in one launch, grid.y = U, each lane on its own arguments and
@@ -2057,14 +2116,17 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
     in.k = D;
     in.n_mats = owner ? 5 : 3;
     in.mats[0] = qmat(w.wq, ws.qfull);
-    in.mats[1] = qmat(w.wk, ws.kv_k);
-    in.mats[2] = qmat(w.wv, ws.kv_v);
+    in.mats[1] = w.wk.w != nullptr ? qmat(w.wk, ws.kv_k) : bmat(w.wk_bf16, HD, ws.kv_k);
+    in.mats[2] = w.wv.w != nullptr ? qmat(w.wv, ws.kv_v) : bmat(w.wv_bf16, HD, ws.kv_v);
     if (owner) {
         in.mats[3] = bmat(w.idx_q, IQ, ws.iq);
         in.mats[4] = bmat(w.idx_k, fn::qsa::head_dim, ws.ik);
     }
     acquire_joint(in, ja, j, u);
-    if (!joint_launch(j, in, ja, owner ? dense_site::qsa_input_owner : dense_site::qsa_input_peer, "qsa.input", err)) {
+    const bool kv_bf16 = w.wk.w == nullptr || w.wv.w == nullptr;
+    const dense_site qsite = owner ? (kv_bf16 ? dense_site::qsa_input_owner_bf16 : dense_site::qsa_input_owner)
+                                   : (kv_bf16 ? dense_site::qsa_input_peer_bf16 : dense_site::qsa_input_peer);
+    if (!joint_launch(j, in, ja, qsite, "qsa.input", err)) {
         return false;
     }
     // FMS2 (build item 3, W3): every lane's selection in one launch a piece: the owner's summary, score, select and
@@ -2198,7 +2260,14 @@ bool ffn_joint(joint_lanes & j, const layer_weights & w, const use_counters & u,
     //   U = 1       -> solo path (72 SMs/user)
     //   UD-Q4_K_XL  -> U = 2, 3 ungrouped lanes (36/24 SMs/user); U >= 4 cross-user grouped gate_up + down
     //   Q8_0 target -> U >= 2 cross-user grouped gate_up + down (1.67 MB/expert makes dedup + 72-SM balancing win at 2u+)
-    const int32_t min_group_lanes = w.ex_gu_fmt == static_cast<int32_t>(fn::experts::fmt::q8_0) ? 2 : 4;
+    const auto gu_f = static_cast<fn::experts::fmt>(w.ex_gu_fmt);
+    const bool gsq_group = w.sh_gate.fmt == static_cast<int32_t>(fn::dense::fmt::q8_0) &&
+                           w.sh_up.fmt == static_cast<int32_t>(fn::dense::fmt::q8_0) &&
+                           w.ex_sh_down_fmt == static_cast<int32_t>(fn::experts::fmt::q8_0) &&
+                           (gu_f == fn::experts::fmt::iq1_m || gu_f == fn::experts::fmt::iq2_xxs ||
+                            gu_f == fn::experts::fmt::iq2_xs || gu_f == fn::experts::fmt::iq2_s ||
+                            gu_f == fn::experts::fmt::iq3_xxs || gu_f == fn::experts::fmt::iq3_s);
+    const int32_t min_group_lanes = (gu_f == fn::experts::fmt::q8_0 || gsq_group) ? 2 : 4;
     const bool    use_group       = j.lanes >= min_group_lanes && (j.lone & joint_lone_experts) == 0 && j.group_meta != nullptr;
     if (use_group) {
         ja.group_meta = j.group_meta;
@@ -2297,7 +2366,7 @@ bool joint_dense_layouts(dense_layouts & out, std::string & err) {
     std::array<bool, n_dense_sites> seen{};
     for (auto & [s, a] : launch_shapes()) {
         const int32_t i = static_cast<int32_t>(s);
-        if (i >= joint_sites) {
+        if (!is_joint_site(s)) {
             continue;
         }
         fn::dense::choose_splits(a);
@@ -2311,16 +2380,16 @@ bool joint_dense_layouts(dense_layouts & out, std::string & err) {
         seen[size_t(i)] = true;
         out[size_t(i)] = l;
     }
-    for (int32_t i = 0; i < joint_sites; ++i) {
-        if (!seen[size_t(i)]) {
-            return fail(err, std::string("joint site ") + dense_site_name(static_cast<dense_site>(i)) + ": no launch");
+    for (dense_site s : k_joint_order) {
+        if (!seen[static_cast<size_t>(s)]) {
+            return fail(err, std::string("joint site ") + dense_site_name(s) + ": no launch");
         }
     }
     return true;
 }
 
 size_t joint_ple_work_offset() {
-    return joint_work_offset(dense_site::router) + align256w(joint_site_bytes(dense_site::router));
+    return joint_work_offset(dense_site::count);
 }
 
 size_t joint_dense_work_bytes() {

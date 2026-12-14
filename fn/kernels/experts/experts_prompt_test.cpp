@@ -34,8 +34,9 @@ constexpr int32_t NE = fn::n_expert;      // 512
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[11] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1}; // fmt's order
+    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+                               wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq1_m}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -1434,6 +1435,105 @@ void q8_gu_ladder_case(ctx & x, const synth & q8_gu, const synth & q8_dn, const 
     }
 }
 
+// QFFL-GSQ: standalone GSQ-RCO IQ3_XXS prompt verification (IQ1_M gate/up + all 5 IQ2/IQ3 down formats) against
+// exact CPU FP64 decode_row + 2-run bitwise determinism (FP32 and FP16 partials)
+void gsq_prompt_case(ctx & x, const synth & gu_s, const synth & dn_s, const case_in & c, const std::string & what) {
+    const int32_t     R = c.cfg.rows, pairs = R * NU;
+    const std::string t = what + " " + fmt_name(gu_s.f) + "/" + fmt_name(dn_s.f);
+    dev_mem ids(c.ids.size() * 4), xh(c.xh.size() * 2), glu(size_t(pairs) * n_ff_card * 2),
+        glu_f32(size_t(pairs) * n_ff_card * 4), part(size_t(pairs) * D * 4), part16(size_t(pairs) * D * 2), err(4);
+    route_dev            rd;
+    std::vector<uint8_t> wh, dh;
+    if (!ids.put(c.ids.data(), ids.n, x.st) || !xh.put(c.xh.data(), xh.n, x.st) ||
+        !packed(gu_s, c.cfg.card, wh) || !packed(dn_s, c.cfg.card, dh)) {
+        x.ok = false;
+        return;
+    }
+    dev_mem w(wh.size()), wd(dh.size());
+    if (!w.put(wh.data(), wh.size(), x.st) || !wd.put(dh.data(), dh.size(), x.st)) {
+        x.ok = false;
+        return;
+    }
+    std::vector<uint16_t> r16[2], rp16;
+    std::vector<float>    r32[2], rp[2];
+    for (int32_t run = 0; run < 2; ++run) {
+        r16[run].assign(size_t(pairs) * n_ff_card, 0);
+        r32[run].assign(size_t(pairs) * n_ff_card, 0.0f);
+        rp[run].assign(size_t(pairs) * D, 0.0f);
+        const ep_gate_up_args a  = { w.p, x.grids->p, xh.as<uint16_t>(), rd.view(), glu.as<uint16_t>(), glu_f32.as<float>() };
+        const ep_down_args    da = { wd.p, x.grids->p, glu.as<uint16_t>(), rd.view(), part.as<float>() };
+        if (!x.check(ep_group(R, ep_task_rows(gu_s.f), ids.as<int32_t>(), rd.view(), nullptr, x.st) &&
+                         ep_gate_up(gu_s.f, R, a, x.st) && ep_down(dn_s.f, R, da, x.st) && x.sync("gsq per-task"),
+                     t + ": per-task enqueued") ||
+            !glu.get(r16[run].data(), glu.n, x.st) || !glu_f32.get(r32[run].data(), glu_f32.n, x.st) ||
+            !part.get(rp[run].data(), part.n, x.st)) {
+            x.ok = false;
+            return;
+        }
+    }
+    x.check(r16[0] == r16[1] && std::memcmp(r32[0].data(), r32[1].data(), r32[0].size() * 4) == 0 &&
+                std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) == 0,
+            t + ": second run bitwise identical");
+    // FP16 partials path check
+    uint32_t zero_err = 0, got_err = 0;
+    rp16.assign(size_t(pairs) * D, 0);
+    ep_down_args da16 = { wd.p, x.grids->p, glu.as<uint16_t>(), rd.view(), nullptr };
+    da16.part16       = part16.as<uint16_t>();
+    da16.err          = err.as<uint32_t>();
+    da16.err_bit      = 1u;
+    if (!err.put(&zero_err, 4, x.st) || !x.check(ep_down(dn_s.f, R, da16, x.st) && x.sync("gsq part16"), t + ": part16") ||
+        !part16.get(rp16.data(), part16.n, x.st) || !err.get(&got_err, 4, x.st)) {
+        x.ok = false;
+        return;
+    }
+    x.check(got_err == 0u, t + ": part16 no overflow");
+    // Exact CPU FP64 check on sampled rows (every 8th row)
+    const ep_sort      hs = ep_sort_pairs(c.ids);
+    std::vector<float> wd_row(D);
+    std::vector<float> dn_row(NFF);
+    err_acc            efp64_gu, efp64_dn, efp16_dn;
+    for (int32_t sp = 0; sp < pairs; ++sp) {
+        const int32_t orig_p = hs.sorted[size_t(sp)];
+        const int32_t row    = orig_p / NU;
+        if (row % 8 != 0) {
+            continue;
+        }
+        const int32_t   e   = c.ids[size_t(orig_p)];
+        const int32_t   syn = e % n_synth;
+        const uint8_t * eb  = gu_s.expert(syn);
+        const double *  xr  = c.xd.data() + size_t(row) * D;
+        for (int32_t ch = 0; ch < n_ff_card; ++ch) {
+            const uint8_t * gr = eb + size_t(c.cfg.card * n_ff_card + ch) * gu_s.row_bytes;
+            const uint8_t * ur = eb + size_t(NFF + c.cfg.card * n_ff_card + ch) * gu_s.row_bytes;
+            double gs = 0.0, us = 0.0;
+            fn::quant::decode_row(to_quant(gu_s.f), gr, wd_row.data(), D);
+            for (int32_t k = 0; k < D; ++k) {
+                gs += static_cast<double>(wd_row[size_t(k)]) * xr[size_t(k)];
+            }
+            fn::quant::decode_row(to_quant(gu_s.f), ur, wd_row.data(), D);
+            for (int32_t k = 0; k < D; ++k) {
+                us += static_cast<double>(wd_row[size_t(k)]) * xr[size_t(k)];
+            }
+            const double ref = gs / (1.0 + std::exp(-gs)) * us;
+            efp64_gu.add(r32[0][size_t(sp) * n_ff_card + size_t(ch)], ref);
+        }
+        const uint8_t * db = dn_s.expert(syn);
+        const uint16_t * g16 = r16[0].data() + size_t(sp) * n_ff_card;
+        for (int32_t col = 0; col < D; col += 16) {
+            fn::quant::decode_row(to_quant(dn_s.f), db + size_t(col) * dn_s.row_bytes, dn_row.data(), NFF);
+            double acc = 0.0;
+            for (int32_t k = 0; k < n_ff_card; ++k) {
+                acc += static_cast<double>(dn_row[size_t(c.cfg.card * n_ff_card + k)]) * f16_to_double(g16[k]);
+            }
+            efp64_dn.add(rp[0][size_t(sp) * D + size_t(col)], acc);
+            efp16_dn.add(fn::quant::f16_to_f32(rp16[size_t(sp) * D + size_t(col)]), acc);
+        }
+    }
+    report("GLU against exact CPU FP64", t, efp64_gu, x);
+    report("down F32 against exact CPU FP64", t, efp64_dn, x);
+    report("down F16 against exact CPU FP64", t, efp16_dn, x);
+}
+
 bool parse_formats(const char * s, std::vector<fmt> & gus, std::vector<fmt> & dns) {
     const std::string str(s);
     for (int32_t i = 0; i < n_fmt; ++i) {
@@ -1461,6 +1561,40 @@ int fnfl_ep_test(int device, const char * rows, const char * formats, const char
     ctx x;
     x.full = strcmp(mode, "san") != 0;
     x.dir = dir;
+    if (strcmp(formats, "gsq") == 0) {
+        if ((strcmp(mode, "full") != 0 && strcmp(mode, "san") != 0) ||
+            !cuda_ok(cudaSetDevice(device), "cudaSetDevice") ||
+            !cuda_ok(cudaStreamCreateWithFlags(&x.st, cudaStreamNonBlocking), "stream")) {
+            return 1;
+        }
+        std::vector<uint8_t> g;
+        x.grids = std::make_unique<dev_mem>(grid_bytes);
+        synth iq1_gu;
+        if (!grid_buffer(g) || !x.grids->put(g.data(), g.size(), x.st) ||
+            !load_synth(fmt::iq1_m, syn_dir, iq1_gu, true, false)) {
+            cudaStreamDestroy(x.st);
+            return 1;
+        }
+        x.check(ep_prompt_attributes(), "ep_prompt_attributes (incl. GSQ IQ1_M + IQ2/IQ3 down)");
+        const fmt dn_fmts[5] = { fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s };
+        for (const fmt df : dn_fmts) {
+            synth dn_s;
+            if (!load_synth(df, syn_dir, dn_s, true, true)) {
+                cudaStreamDestroy(x.st);
+                return 1;
+            }
+            for (const int32_t r : x.full ? std::vector<int32_t>{ 64, 512 } : std::vector<int32_t>{ 64 }) {
+                gsq_prompt_case(x, iq1_gu, dn_s, skewed_inputs(r), "gsq skewed R " + std::to_string(r));
+            }
+        }
+        cudaStreamDestroy(x.st);
+        if (x.ok) {
+            printf("ep-test: PASS (%d checks)\n", x.n_checks);
+            return 0;
+        }
+        printf("ep-test: FAIL\n");
+        return 1;
+    }
     if (strcmp(formats, "q8_skew") == 0) {
         if ((strcmp(mode, "full") != 0 && strcmp(mode, "san") != 0) ||
             !cuda_ok(cudaSetDevice(device), "cudaSetDevice") ||

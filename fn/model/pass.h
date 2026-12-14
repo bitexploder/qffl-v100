@@ -105,6 +105,7 @@ struct pass_card {
     bool                out_q6      = false;   // Q4-35B: output.weight Q6_K
     bool                embd_q8     = false;   // TTTS2: token_embd Q8_0 (UD-Q4_K_XL), else IQ3_S
     bool                embd_iq4_nl = false;   // Q4-35B: token_embd IQ4_NL
+    bool                embd_bf16   = false;   // QFFL-GSQ: token_embd BF16
     float * carry = nullptr;         // [5][4][1280] the hidden carry (FC-HEAD3)
     float * head_mom = nullptr;      // [5][1300]
     uint32_t * pair_own = nullptr;   // [5][2]

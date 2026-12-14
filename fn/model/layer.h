@@ -93,6 +93,8 @@ struct layer_weights {
     const float * ssm_norm = nullptr; // [128]
     // QSA
     dense_weight wq, wk, wv, wo;
+    const uint16_t * wk_bf16 = nullptr; // [HD][D] BF16 (QFFL-GSQ; null when quantized)
+    const uint16_t * wv_bf16 = nullptr; // [HD][D] BF16 (QFFL-GSQ; null when quantized)
     const float * q_norm = nullptr; // [256]
     const float * k_norm = nullptr;
     const uint16_t * idx_q = nullptr; // [512][2560] BF16 (index owner)
@@ -248,6 +250,9 @@ enum class dense_site : int32_t {
     draft_router,
     draft_qkv_idx, // SP2
     draft_kv_idx,  // SP2
+    gdn_input_bf16,       // QFFL-GSQ: BF16 alpha/beta
+    qsa_input_owner_bf16, // QFFL-GSQ: BF16 attn_k/attn_v
+    qsa_input_peer_bf16,  // QFFL-GSQ: BF16 attn_k/attn_v
     count
 };
 constexpr int32_t n_dense_sites = static_cast<int32_t>(dense_site::count);

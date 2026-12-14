@@ -658,12 +658,12 @@ void part_b_fmu2(rt::engine & e, rt::request_options ro, bool eager, bool first,
                     caps(1) && jf->rounds() == 2;
     put("D FMU2 four members in one joint round (d + 1 tokens each); the membership's graphs reused", d2,
         got + "; captures " + std::to_string(jf->captures()) + ", rounds " + std::to_string(jf->rounds()));
-    // D3: another lane order is another membership; two members; the least recently used pair out (cache 2)
-    const bool d3 = call({2, 0, 3, 1}, {1, 1, 1, 1}, got) && caps(2) && call({3, 1}, {1, 1}, got) && caps(3) &&
-                    call({0, 1, 2, 3}, {1, 1, 1, 1}, got) && caps(4) && call({3, 1}, {1, 1}, got) && caps(4);
-    put("D FMU2 lane orders and two-member rounds: a capture each new membership, two pairs kept (least recently used "
-        "out)",
-        d3, got + "; captures " + std::to_string(jf->captures()));
+    // D3: another lane order rebinds the four-lane shape in place; two members capture one new shape; both shapes stay
+    // cached and rebind without recapturing
+    const bool d3 = call({2, 0, 3, 1}, {1, 1, 1, 1}, got) && caps(1) && call({3, 1}, {1, 1}, got) && caps(2) &&
+                    call({0, 1, 2, 3}, {1, 1, 1, 1}, got) && caps(2) && call({3, 1}, {1, 1}, got) && caps(2);
+    put("D FMU2 lane orders and two-member rounds: shape graphs rebound in place across permutations and subsets",
+        d3, got + "; captures " + std::to_string(jf->captures()) + ", updates " + std::to_string(jf->updates()));
     // D4: three members beside a slot whose step is its bootstrap (alone)
     ok = read(2);
     const bool d4 = ok && call({0, 1, 2, 3}, {1, 1, 0, 1}, got) && call({2, 3}, {1, 1}, got);

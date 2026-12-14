@@ -42,7 +42,7 @@ struct row_dec {
 // FMS4: the formats whose decoders write signed grid words into row_dec::g: IQ3_S (item 1, its grid bytes are odd)
 // and the three IQ2 formats (item 2, their selector tables)
 __host__ __device__ constexpr bool signed_words(fmt f) {
-    return f == fmt::iq3_s || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;
+    return f == fmt::iq3_s || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq1_m;
 }
 
 // A row's integer sums over its sub-block: lo over words 0..3 and hi over 4..7 (SPLIT), or lo over all 8. SGN: rd.g
@@ -205,6 +205,20 @@ dec_iq2_s(row_dec & rd, uint32_t qs, uint32_t sg, uint32_t qh, uint32_t sc, floa
     rd.dw1 = dh * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
 }
 
+// QFFL-GSQ: IQ1_M decoder from 2-bit packed iq1s_grid (2048 x 2 B = 4 KiB). q.x = qs[4], q.y = qh0 | qh1<<8 | sc6<<16
+__device__ __forceinline__ void dec_iq1_m(row_dec & rd, uint2 q, float dh, const uint32_t * grid) {
+    const uint16_t * const g16 = reinterpret_cast<const uint16_t *>(grid);
+#pragma unroll
+    for (int32_t l = 0; l < 4; ++l) {
+        const uint32_t qh_nib = (q.y >> (4 * l)) & 0xfu;
+        const uint32_t idx    = __byte_perm(q.x, 0, 0x4440 + l) | ((qh_nib & 7u) << 8);
+        const uint32_t dmask  = (qh_nib & 8u) != 0u ? 0x4444u : 0u;
+        iq1_signed(g16[idx], dmask, rd.g[2 * l], rd.g[2 * l + 1]);
+    }
+    rd.dw0 = dh * static_cast<float>(2u * ((q.y >> 16) & 7u) + 1u) * 0.125f;
+    rd.dw1 = dh * static_cast<float>(2u * ((q.y >> 19) & 7u) + 1u) * 0.125f;
+}
+
 // XB2 (c): a taken chunk's byte pair (x, y), one byte a row (row m < 4: byte m of x; else byte m - 4 of y), taken by
 // two byte permutes into lo = [x0 y0 x1 y1], hi = [x2 y2 x3 y3]: real consumers where the chunk is taken. A plain
 // copy of the pair (what holding the words compiled to) was placed by the compiler right after the chunk's load, so
@@ -256,6 +270,11 @@ template <> struct gu_codec<fmt::iq2_xxs> {
     static __device__ __forceinline__ uint4
     load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
     template <typename O>
@@ -313,6 +332,18 @@ template <> struct gu_codec<fmt::iq2_xs> {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        if (q == 1) {
+            uint4       v = { 0, 0, 0, 0 };
+            const uint2 x = __ldg(reinterpret_cast<const uint2 *>(tl + aux8_off + rec * 8 + z));
+            v.x           = x.x;
+            v.y           = x.y;
+            return v;
+        }
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
     template <typename O>
     static __device__ __forceinline__ void take(int32_t       q,
                                                 const uint4 & v,
@@ -361,6 +392,11 @@ template <> struct gu_codec<fmt::iq2_s> {
     static __device__ __forceinline__ uint4
     load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
     template <typename O>
@@ -415,6 +451,11 @@ template <> struct gu_codec<fmt::iq3_xxs> {
     static __device__ __forceinline__ uint4
     load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
     template <typename O>
@@ -487,6 +528,25 @@ template <> struct gu_codec<fmt::iq3_s> {
             return v;
         }
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        if (q == 1) {
+            uint4 v = { 0, 0, 0, 0 };
+            {
+                const uint2 x = __ldg(reinterpret_cast<const uint2 *>(tl + aux8_off + rec * 8 + z));
+                v.x           = x.x;
+                v.y           = x.y;
+            }
+            {
+                const uint2 x = __ldg(reinterpret_cast<const uint2 *>(tl + sc8_off + ((j >> 1) * 8 + rs) * 8 + z));
+                v.z           = x.x;
+                v.w           = x.y;
+            }
+            return v;
+        }
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
     template <typename O>
@@ -621,6 +681,11 @@ template <> struct gu_codec<fmt::q2_0> {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
     // int_rows: a chunk taken against every routed row's codes, the row's integer sums finished by row_out_q8 (the
     // kernel's own arrays and values, passed as they are: through a unit struct the compiler placed the partials'
     // addresses differently, TTTS3 sass/b1..b4)
@@ -694,6 +759,11 @@ template <> struct gu_codec<fmt::q4_k> {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
     template <typename O>
     static __device__ __forceinline__ void take(int32_t       q,
                                                 const uint4 & v,
@@ -764,6 +834,11 @@ template <> struct gu_codec<fmt::q5_k> {
         return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
     }
 
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
     template <typename O>
     static __device__ __forceinline__ void take(int32_t       q,
                                                 const uint4 & v,
@@ -811,6 +886,56 @@ template <> struct gu_codec<fmt::q5_k> {
     }
 };
 
+// QFFL-GSQ: IQ1_M routed gate/up: chunk c = [row 2c: qs 4 B, qh 2 B, sc6 1 B, pad 1 B][row 2c+1: 8 B]
+template <> struct gu_codec<fmt::iq1_m> {
+    static constexpr fmt     f           = fmt::iq1_m;
+    static constexpr int32_t block_bytes = 66, chunks = 4, grid_off = 24592, grid_len = 4096;
+    static constexpr bool    aux8 = false, sc8 = false, kq = false;
+    static constexpr int32_t NA = 0, CC = 1 + NA + chunks;
+    static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
+                             sc8_off = aux8_off, d_off = sc8_off;
+    static constexpr bool    split = true, sgn = true, int_rows = false, code_sums = false, b4_two_copies = false;
+    static constexpr int32_t max_b  = 5;
+    static constexpr int32_t body_b = 1;
+    using row                       = row_dec;
+
+    static __device__ __forceinline__ int64_t chunk_off(int32_t q, int32_t rec, int32_t, int32_t sb, int32_t rs) {
+        return q == 0 ? d_off + (sb * 8 + rs) * 16 : (int64_t(q - 1 - NA) * gu_threads + rec) * 16;
+    }
+
+    static __device__ __forceinline__ uint4
+    load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    static __device__ __forceinline__ uint4
+    load_ldg(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldg(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    template <typename O>
+    static __device__ __forceinline__ void take(int32_t          q,
+                                                const uint4 &    v,
+                                                const float (&dh8)[8],
+                                                float (&)[8],
+                                                bytes8 &,
+                                                bytes8 &,
+                                                uint4 &,
+                                                row_dec &        rd,
+                                                const uint32_t * grid,
+                                                int32_t,
+                                                int32_t          rs,
+                                                O &&             out) {
+        const int32_t c = q - 1 - NA;
+#pragma unroll
+        for (int32_t h = 0; h < 2; ++h) {
+            const uint2 qq = h == 0 ? make_uint2(v.x, v.y) : make_uint2(v.z, v.w);
+            dec_iq1_m(rd, qq, dh8[2 * c + h], grid);
+            out(rd, rs + 8 * (2 * c + h));
+        }
+    }
+};
+
 // ---- the packed gate/up layouts from the codecs (the host's packing, the tables' buffer) ---------------------------
 struct gu_layout {
     int32_t block_bytes;  // packed bytes per 256 weights (GGUF's but for the K-quants, 4 more: the scales unpacked)
@@ -841,10 +966,11 @@ __host__ __device__ constexpr bool is_kq(fmt f) {
 }
 
 __host__ __device__ constexpr gu_layout gu_layout_k(fmt f) {
-    return f == fmt::q4_k ? gu_layout_c<fmt::q4_k>() :
-           f == fmt::q5_k ? gu_layout_c<fmt::q5_k>() :
-           f == fmt::q2_0 ? gu_layout_c<fmt::q2_0>() :
-                            gu_layout_of(f);
+    return f == fmt::q4_k  ? gu_layout_c<fmt::q4_k>() :
+           f == fmt::q5_k  ? gu_layout_c<fmt::q5_k>() :
+           f == fmt::q2_0  ? gu_layout_c<fmt::q2_0>() :
+           f == fmt::iq1_m ? gu_layout_c<fmt::iq1_m>() :
+                             gu_layout_of(f);
 }
 
 __host__ __device__ constexpr int64_t tile_bytes(fmt f) {
@@ -877,8 +1003,10 @@ static_assert(kvalues_off + 16 == gu_layout_of(fmt::iq2_xxs).grid_off &&
                   gu_layout_of(fmt::iq2_xs).grid_off + gu_layout_of(fmt::iq2_xs).grid_len ==
                       gu_layout_of(fmt::iq2_s).grid_off &&
                   gu_layout_of(fmt::iq2_s).grid_off + gu_layout_of(fmt::iq2_s).grid_len ==
+                      gu_layout_k(fmt::iq1_m).grid_off &&
+                  gu_layout_k(fmt::iq1_m).grid_off + gu_layout_k(fmt::iq1_m).grid_len ==
                       static_cast<int32_t>(grid_bytes),
-              "grid buffer layout: the IQ2 selector tables after kvalues_iq4nl");
+              "grid buffer layout: the IQ2 selector tables and IQ1S 2-bit table after kvalues_iq4nl");
 
 // each codec's offsets against the layout's (one place a format: the two forms agree)
 template <fmt F> constexpr bool gu_codec_ok() {
@@ -889,7 +1017,8 @@ template <fmt F> constexpr bool gu_codec_ok() {
 
 static_assert(gu_codec_ok<fmt::iq2_xxs>() && gu_codec_ok<fmt::iq2_xs>() && gu_codec_ok<fmt::iq2_s>() &&
                   gu_codec_ok<fmt::iq3_xxs>() && gu_codec_ok<fmt::iq3_s>() && gu_codec_ok<fmt::q8_0>() &&
-                  gu_codec_ok<fmt::q2_0>() && gu_codec_ok<fmt::q4_k>() && gu_codec_ok<fmt::q5_k>(),
+                  gu_codec_ok<fmt::q2_0>() && gu_codec_ok<fmt::q4_k>() && gu_codec_ok<fmt::q5_k>() &&
+                  gu_codec_ok<fmt::iq1_m>(),
               "the codecs' offsets are the layout's");
 static_assert(d_off(fmt::iq2_xxs) + (D / 256) * 8 * 16 == tile_bytes(fmt::iq2_xxs), "IQ2_XXS tile bytes");
 static_assert(d_off(fmt::iq2_xs) + (D / 256) * 8 * 16 == tile_bytes(fmt::iq2_xs), "IQ2_XS tile bytes");
@@ -925,6 +1054,8 @@ constexpr int32_t gu_body_b(fmt f) {
             return gu_codec<fmt::q4_k>::body_b;
         case fmt::q5_k:
             return gu_codec<fmt::q5_k>::body_b;
+        case fmt::iq1_m:
+            return gu_codec<fmt::iq1_m>::body_b;
         default:
             return 0;
     }

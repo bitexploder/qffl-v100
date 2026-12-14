@@ -16,6 +16,7 @@ extern const uint64_t iq2s_grid[1024];
 extern const uint32_t iq3xxs_grid[256];
 extern const uint32_t iq3s_grid[512];
 extern const int8_t kvalues_iq4nl[16];
+extern const uint64_t iq1s_grid[2048];
 
 // grid_table()'s sources in its order, and their bytes
 extern const void * const grid_src[6];

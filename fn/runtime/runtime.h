@@ -170,11 +170,11 @@ struct engine_config {
     // ME3 (fn/cache_settings.h, with experts only): the prefiller's known-token short reads (rows; 0 none) and its
     // largest bulk chunk; the loan's startup check runs once the prefiller exists
     int32_t short_read = 0, prompt_chunk = 8192;
-    // FMU2: the joint verify round for 2..4 generating slots on resident TP (step_joint; eager: phased, no graphs);
-    // joint_cache, the membership graph pairs kept (1 .. 8); joint_x16 (FMS2 item 7): the joint rounds' X-A and X-F in
+    // FMU2: the joint verify round for 2..8 generating slots on resident TP (step_joint; eager: phased, no graphs);
+    // joint_cache, the shape graph pairs kept (1 .. 64); joint_x16 (FMS2 item 7): the joint rounds' X-A and X-F in
     // 16 bits (FP16, judged by joint-kl; off: every lane bitwise its lone round)
     bool joint = true;
-    int32_t joint_cache = 4;
+    int32_t joint_cache = 32;
     bool    joint_x16       = false;  // off: FMS2 load 1's joint-kl missed its top-1 line (335 vs the yardstick's 295)
     // joint_router_tc (FMS5): the joint rounds' router launch on the tensor cores (fn::dense joint_args::router_tc:
     // each logit within 2^-14 of FP64's sum |w x|, judged by joint-kl); off: the joint product, bitwise the lone round

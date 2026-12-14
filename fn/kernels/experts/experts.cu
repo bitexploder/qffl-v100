@@ -4,6 +4,7 @@
 #include "fn/kernels/experts/experts_dev.cuh"
 #include "fn/kernels/experts/experts_group_meta.cuh"
 #include "fn/kernels/experts/experts_inst.h"
+#include "fn/kernels/experts/grids.h"
 #include "fn/kernels/experts/profiles.h"
 #include "fn/xchg/xchg.cuh"
 #include "fn/xchg/xchg.h"
@@ -37,6 +38,7 @@ template <int C> struct dn_smem {
     float wts[meta_c<C>::slots]; // the router weights [B][n_used], read in the final sum
     float sg[C];                 // the shared expert's weights [B]
     meta_c<C> m;
+    alignas(16) uint32_t grid[1024]; // QFFL-GSQ: IQ2/IQ3 down lookup table (<= 4 KiB)
 };
 static_assert(sizeof(dn_smem<5>) <= 96 * 1024, "down's shared memory [C]");
 
@@ -377,6 +379,13 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
         kv[2] = t.z;
         kv[3] = t.w;
     }
+    if constexpr (dn_codec<F>::grid_len > 0) {
+        constexpr int32_t ng16 = dn_codec<F>::grid_len / 16;
+        for (int32_t i = tid; i < ng16; i += NT) {
+            reinterpret_cast<uint4 *>(s.grid)[i] =
+                __ldg(reinterpret_cast<const uint4 *>(a.grids + dn_codec<F>::grid_off) + i);
+        }
+    }
     if (tid < 32) {
         load_meta(a.meta, s.m, tid, 32); // XB2: the meta gate_up wrote (experts_meta.cuh)
     } else if (tid < 32 + B * n_used) {
@@ -591,6 +600,13 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
         kv[2] = t.z;
         kv[3] = t.w;
     }
+    if constexpr (dn_codec<F>::grid_len > 0) {
+        constexpr int32_t ng16 = dn_codec<F>::grid_len / 16;
+        for (int32_t i = tid; i < ng16; i += NT) {
+            reinterpret_cast<uint4 *>(s.grid)[i] =
+                __ldg(reinterpret_cast<const uint4 *>(a.grids + dn_codec<F>::grid_off) + i);
+        }
+    }
     if (tid < 32) {
         load_meta(a.meta, s.m, tid, 32);
     } else if (tid < 32 + B * n_used) {
@@ -715,31 +731,37 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
 // QFFL2 V3: P = 4 everywhere (all U = 2..4, LR = 2..5) by reading GLU codes directly via L1-broadcast __ldg
 // instead of staging s.act (saves 39-49 KB smem, fits <= 93.7 KiB even at U=4, LR=5, 100% bitwise identical).
 template <fmt F, int U, int LR> struct dn_group_smem {
-    static constexpr int32_t SL        = (n_used + 1) * LR;
-    static constexpr int32_t GS        = U * SL;
-    static constexpr bool    need_asum = (F == fmt::q5_k);
-    float   da[GS][n_group];
-    int32_t asum[need_asum ? GS : 1][n_group];
-    float   part[GS][n_item_k][max_rows_block];
-    float   wts[U * LR * n_used];
-    float   sg[U * LR];
-    uint8_t row_slot[U * LR][n_used];
-    int32_t lane_n_slots[U];
+    static constexpr int32_t SL         = (n_used + 1) * LR;
+    static constexpr int32_t GS         = U * SL;
+    static constexpr bool    need_asum  = (F == fmt::q5_k);
+    static constexpr int32_t grid_words = (dn_codec<F>::grid_len > 0 ? dn_codec<F>::grid_len / 4 : 1);
+    float    da[GS][n_group];
+    int32_t  asum[need_asum ? GS : 1][n_group];
+    float    part[GS][n_item_k][max_rows_block];
+    float    wts[U * LR * n_used];
+    float    sg[U * LR];
+    uint8_t        row_slot[U * LR][n_used];
+    int32_t        lane_n_slots[U];
+    const int8_t * glu_ptrs[U];
+    alignas(16) uint32_t grid[grid_words];
 };
 
 // QFFL11: P = 1 per-warp-expert shared memory for U = 5..8 (1 warp owns all 4 j5 chunks of each unique expert in
 // order 0..3 -> 4x smaller part[], 43.0 KiB at 8u LR=4 Q8_0, 65.0 KiB at 8u LR=5 Q5_K, bitwise identical sum order).
 template <fmt F, int U, int LR> struct dn_group_smem_p1 {
-    static constexpr int32_t SL        = (n_used + 1) * LR;
-    static constexpr int32_t GS        = U * SL;
-    static constexpr bool    need_asum = (F == fmt::q5_k);
-    float   da[GS][n_group];
-    int32_t asum[need_asum ? GS : 1][n_group];
-    float   part[GS][max_rows_block];
-    float   wts[U * LR * n_used];
-    float   sg[U * LR];
-    uint8_t row_slot[U * LR][n_used];
-    int32_t lane_n_slots[U];
+    static constexpr int32_t SL         = (n_used + 1) * LR;
+    static constexpr int32_t GS         = U * SL;
+    static constexpr bool    need_asum  = (F == fmt::q5_k);
+    static constexpr int32_t grid_words = (dn_codec<F>::grid_len > 0 ? dn_codec<F>::grid_len / 4 : 1);
+    float    da[GS][n_group];
+    int32_t  asum[need_asum ? GS : 1][n_group];
+    float    part[GS][max_rows_block];
+    float    wts[U * LR * n_used];
+    float    sg[U * LR];
+    uint8_t        row_slot[U * LR][n_used];
+    int32_t        lane_n_slots[U];
+    const int8_t * glu_ptrs[U];
+    alignas(16) uint32_t grid[grid_words];
 };
 
 template <fmt F, int U, int LR>
@@ -749,7 +771,9 @@ template <fmt F, fmt FS, int U, int LR, int DEPTH>
 __global__ void __launch_bounds__(512, 1)
     down_group_kernel(const __grid_constant__ down_lanes_kargs_n<(U <= 4 ? 4 : max_lanes)> p,
                       const uint8_t * group_meta_ptr) {
-    static_assert(F == fmt::q5_k || F == fmt::q6_k || F == fmt::q8_0, "QFFL2/QFFL6 grouped down supports Q5_K, Q6_K and Q8_0");
+    static_assert(F == fmt::q5_k || F == fmt::q6_k || F == fmt::q8_0 || F == fmt::iq2_xxs || F == fmt::iq2_xs ||
+                      F == fmt::iq2_s || F == fmt::iq3_xxs || F == fmt::iq3_s,
+                  "QFFL2/QFFL6/QFFL-GSQ grouped down supports Q5_K, Q6_K, Q8_0 and IQ2/IQ3");
     static_assert(FS == fmt::q8_0, "QFFL2 grouped down supports Q8_0 shared expert");
     static_assert(DEPTH == 2 && n_item_k == 4, "2-deep ping-pong ring over 4 j5 chunks");
     constexpr bool    P1 = (U >= 5);
@@ -880,8 +904,16 @@ __global__ void __launch_bounds__(512, 1)
         const int32_t b   = row - ln * LR;
         s.sg[row]         = __ldg(p.s[ln].a.sg + b);
     } else if (tid < U * LR * n_used + U * LR + U) {
-        const int32_t ln  = tid - U * LR * n_used - U * LR;
+        const int32_t ln   = tid - U * LR * n_used - U * LR;
         s.lane_n_slots[ln] = __ldg(&gm->lane_n_slots[ln]);
+        s.glu_ptrs[ln]     = p.s[ln].a.glu.codes;
+    }
+    if constexpr (dn_codec<F>::grid_len > 0) {
+        constexpr int32_t ng16 = dn_codec<F>::grid_len / 16;
+        for (int32_t i = tid; i < ng16; i += NT) {
+            reinterpret_cast<uint4 *>(s.grid)[i] =
+                __ldg(reinterpret_cast<const uint4 *>(p.s[0].a.grids + dn_codec<F>::grid_off) + i);
+        }
     }
     __syncthreads();
 
@@ -1131,10 +1163,23 @@ constexpr dn_entry q2d_dn_table[] = {
 #undef FN_EXPERTS_DN_ENTRY
 };
 static_assert(sizeof(q2d_dn_table) / sizeof(q2d_dn_table[0]) == n_draft_q2_down_inst, "the Q2 draft's down");
+// QFFL-GSQ: GSQ-RCO IQ3_XXS lists
+constexpr gu_entry gsq_gu_table[] = {
+#define FN_EXPERTS_GU_ENTRY(rf, sgf, suf, layer) {fmt::rf, fn::dense::fmt::sgf, fn::dense::fmt::suf, layer},
+    FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_ENTRY)
+#undef FN_EXPERTS_GU_ENTRY
+};
+static_assert(sizeof(gsq_gu_table) / sizeof(gsq_gu_table[0]) == n_gsq_gate_up_inst, "GSQ gate/up");
+constexpr dn_entry gsq_dn_table[] = {
+#define FN_EXPERTS_DN_ENTRY(rf, sf, layer) {fmt::rf, fmt::sf, layer},
+    FN_EXPERTS_GSQ_DOWN_INSTANCES(FN_EXPERTS_DN_ENTRY)
+#undef FN_EXPERTS_DN_ENTRY
+};
+static_assert(sizeof(gsq_dn_table) / sizeof(gsq_dn_table[0]) == n_gsq_down_inst, "GSQ down");
 
-// GGUF's bytes of 256 weights (the packed layout's but for the K-quants, whose scales are unpacked)
+// GGUF's bytes of 256 weights (the packed layout's but for the K-quants and IQ1_M)
 int32_t gguf_block_bytes(fmt f) {
-    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : gu_layout_k(f).block_bytes;
+    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : f == fmt::iq1_m ? 56 : gu_layout_k(f).block_bytes;
 }
 // get_scale_min_k4 (ggml-quants.c): sub-block j's 6-bit scale and min from a K-quant superblock's 12 scale bytes
 void scale_min_k4(int32_t j, const uint8_t * q, uint8_t & sc, uint8_t & mn) {
@@ -1180,6 +1225,8 @@ const char * fmt_name(fmt f) {
             return "Q5_1";
         case fmt::q6_k:
             return "Q6_K";
+        case fmt::iq1_m:
+            return "IQ1_M";
     }
     return "?";
 }
@@ -1206,13 +1253,18 @@ int64_t gate_up_bytes(fmt f) {
 }
 
 int64_t down_bytes(fmt f) {
-    return f == fmt::q2_0   ? dn_codec<fmt::q2_0>::expert_bytes :
-           f == fmt::iq4_nl ? dn_codec<fmt::iq4_nl>::expert_bytes :
-           f == fmt::q8_0   ? dn_codec<fmt::q8_0>::expert_bytes :
-           f == fmt::q5_1   ? dn_codec<fmt::q5_1>::expert_bytes :
-           f == fmt::q5_k   ? dn_codec<fmt::q5_k>::expert_bytes :
-           f == fmt::q6_k   ? dn_codec<fmt::q6_k>::expert_bytes :
-                              0;
+    return f == fmt::q2_0    ? dn_codec<fmt::q2_0>::expert_bytes :
+           f == fmt::iq4_nl  ? dn_codec<fmt::iq4_nl>::expert_bytes :
+           f == fmt::q8_0    ? dn_codec<fmt::q8_0>::expert_bytes :
+           f == fmt::q5_1    ? dn_codec<fmt::q5_1>::expert_bytes :
+           f == fmt::q5_k    ? dn_codec<fmt::q5_k>::expert_bytes :
+           f == fmt::q6_k    ? dn_codec<fmt::q6_k>::expert_bytes :
+           f == fmt::iq2_xxs ? dn_codec<fmt::iq2_xxs>::expert_bytes :
+           f == fmt::iq2_xs  ? dn_codec<fmt::iq2_xs>::expert_bytes :
+           f == fmt::iq2_s   ? dn_codec<fmt::iq2_s>::expert_bytes :
+           f == fmt::iq3_xxs ? dn_codec<fmt::iq3_xxs>::expert_bytes :
+           f == fmt::iq3_s   ? dn_codec<fmt::iq3_s>::expert_bytes :
+                               0;
 }
 
 bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * dst) {
@@ -1241,6 +1293,19 @@ bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * 
             std::memcpy(dst + off, &w, 4); // little-endian, as the kernels read it
             off += 4;
         }
+    }
+    // QFFL-GSQ: 2-bit packed iq1s_grid (2048 x 2 B = 4096 B, c_k = grid[k] + 1 in {0, 1, 2})
+    for (int32_t e = 0; e < 2048; ++e) {
+        uint16_t w = 0;
+        for (int32_t k = 0; k < 8; ++k) {
+            const int8_t v = static_cast<int8_t>((iq1s_grid[e] >> (8 * k)) & 0xffu);
+            if (v < -1 || v > 1) {
+                return false;
+            }
+            w |= static_cast<uint16_t>(v + 1) << (2 * k);
+        }
+        std::memcpy(dst + off, &w, 2);
+        off += 2;
     }
     return off == grid_bytes;
 }
@@ -1353,10 +1418,29 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
                         }
                         break;
                     }
+                    case fmt::iq1_m: {
+                        // QFFL-GSQ: block_iq1_m (56 B): qs[32] at 0, qh[16] at 32, scales[8] (4 u16) at 48
+                        uint16_t scw[4];
+                        std::memcpy(scw, blk + 48, 8);
+                        const uint8_t sc6 = static_cast<uint8_t>((scw[ib / 2] >> (6 * (ib % 2))) & 0x3fu);
+                        uint8_t r8[8];
+                        std::memcpy(r8, blk + 4 * ib, 4);
+                        std::memcpy(r8 + 4, blk + 32 + 2 * ib, 2);
+                        r8[6] = sc6;
+                        r8[7] = 0;
+                        put(mc(mrow / 2, 8 * (mrow & 1)), r8, 8);
+                        if (ib == 0) {
+                            const uint16_t d_u16 = static_cast<uint16_t>((scw[0] >> 12) | ((scw[1] >> 8) & 0x00f0u) |
+                                                                         ((scw[2] >> 4) & 0x0f00u) | (scw[3] & 0xf000u));
+                            put(tile + d_off(f) + (sbk * 8 + rs) * 16 + 2 * mrow,
+                                reinterpret_cast<const uint8_t *>(&d_u16), 2);
+                        }
+                        break;
+                    }
                     default:
                         return false;
                 }
-                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0) {
+                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0 && f != fmt::iq1_m) {
                     put(tile + d_off(f) + (sbk * 8 + rs) * 16 + 2 * mrow, blk, 2); // d
                 }
             }
@@ -1366,6 +1450,66 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
 }
 
 bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst) {
+    if (f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_xxs || f == fmt::iq3_s) {
+        const int32_t bb = gu_layout_of(f).block_bytes;
+        if (n_ff_card % 256 != 0 || down_rows_ == nullptr || dst == nullptr ||
+            row_bytes < size_t(n_ff_card / 256) * size_t(bb)) {
+            return false;
+        }
+        const int64_t d_plane = int64_t(n_item_k) * D * 16;
+        const int32_t db      = down_d_bytes(f);
+        for (int32_t n = 0; n < D; ++n) {
+            const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+            for (int32_t sb = 0; sb < n_ff_card / 256; ++sb) {
+                const uint8_t * blk = row + size_t(sb) * size_t(bb);
+                for (int32_t p = 0; p < 4; ++p) {
+                    const int32_t j5  = 4 * sb + p;
+                    const int32_t ib0 = 2 * p, ib1 = 2 * p + 1;
+                    uint8_t *     ch  = dst + (int64_t(j5) * D + n) * 16;
+                    uint8_t *     de  = dst + d_plane + (int64_t(j5) * D + n) * db;
+                    if (f == fmt::iq2_xxs) {
+                        put(ch, blk + 2 + 16 * p, 16);
+                        put(de, blk, 2);
+                    } else if (f == fmt::iq2_xs) {
+                        put(ch, blk + 2 + 16 * p, 16);
+                        put(de, blk, 2);
+                        de[2] = blk[66 + ib0];
+                        de[3] = blk[66 + ib1];
+                    } else if (f == fmt::iq2_s) {
+                        put(ch + 0, blk + 2 + 4 * ib0, 4);
+                        put(ch + 4, blk + 34 + 4 * ib0, 4);
+                        put(ch + 8, blk + 2 + 4 * ib1, 4);
+                        put(ch + 12, blk + 34 + 4 * ib1, 4);
+                        de[0] = blk[66 + ib0];
+                        de[1] = blk[74 + ib0];
+                        de[2] = blk[66 + ib1];
+                        de[3] = blk[74 + ib1];
+                        put(de + 4, blk, 2);
+                        de[6] = 0;
+                        de[7] = 0;
+                    } else if (f == fmt::iq3_xxs) {
+                        put(ch, blk + 2 + 16 * p, 16);
+                        put(de + 0, blk + 66 + 4 * ib0, 4);
+                        put(de + 4, blk + 66 + 4 * ib1, 4);
+                        put(de + 8, blk, 2);
+                        std::memset(de + 10, 0, 6);
+                    } else { // iq3_s
+                        put(ch, blk + 2 + 16 * p, 16);
+                        put(de + 0, blk + 74 + 4 * ib0, 4);
+                        put(de + 4, blk + 74 + 4 * ib1, 4);
+                        de[8]  = blk[66 + ib0];
+                        de[9]  = blk[66 + ib1];
+                        de[10] = blk[106 + p];
+                        de[11] = 0;
+                        put(de + 12, blk, 2);
+                        de[14] = 0;
+                        de[15] = 0;
+                    }
+                }
+            }
+        }
+        return true;
+    }
     if (f == fmt::q5_k) { // Q4-35B: n_ff_card / 256 superblocks of 176 bytes a row
         if (n_ff_card % 256 != 0 || down_rows_ == nullptr || dst == nullptr ||
             row_bytes < size_t(n_ff_card / 256) * 176) {
@@ -1595,9 +1739,13 @@ bool gate_up_lanes_supported(fmt                        f,
     // (FMS13; the IQ3 body is B = 4 and 5, its lone launch at B <= 3 the per-triple kernel), with a profiled triple
     const int32_t body_b = gu_body_b(f);
     const bool iq2 = f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;  // SP4 H2: the IQ2 body also under map 2
-    if (body_b == 0 || lanes < 2 || lanes > max_lanes || rows < std::max(body_b, 2) || rows > max_rows ||
+    const bool grouped = a.group_meta != nullptr && fg == fn::dense::fmt::q8_0 && fu == fn::dense::fmt::q8_0 &&
+                         (f == fmt::q4_k || f == fmt::q5_k || f == fmt::q8_0 || f == fmt::iq1_m || iq2 ||
+                          f == fmt::iq3_xxs || f == fmt::iq3_s);
+    const int32_t min_rows = grouped ? 2 : std::max(body_b, 2);
+    if (body_b == 0 || lanes < 2 || lanes > max_lanes || rows < min_rows || rows > max_rows ||
         !compiled_gu(f, fg, fu) || !null_or_aligned(a.group_meta, 16) ||
-        (lanes > 4 && a.group_meta == nullptr)) {
+        (lanes > 4 && !grouped) || (f == fmt::iq1_m && !grouped)) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {
@@ -1637,10 +1785,14 @@ bool gate_up_lanes(fmt                        f,
         }
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool gsq_group = a.group_meta != nullptr && fg == fn::dense::fmt::q8_0 && fu == fn::dense::fmt::q8_0;
     switch (f) {  // the routed format's family body
+        case fmt::iq1_m:
+            return detail::gate_up_lanes_iq1_m(f, fg, fu, lanes, rows, a, st);
         case fmt::iq3_xxs:
         case fmt::iq3_s:
-            return detail::gate_up_lanes_iq3(f, fg, fu, lanes, rows, a, st);
+            return gsq_group ? detail::gate_up_group_iq3(f, fg, fu, lanes, rows, a, st)
+                             : detail::gate_up_lanes_iq3(f, fg, fu, lanes, rows, a, st);
         case fmt::q4_k:
             return detail::gate_up_lanes_q4_k(f, fg, fu, lanes, rows, a, st);
         case fmt::q5_k:
@@ -1648,7 +1800,8 @@ bool gate_up_lanes(fmt                        f,
         case fmt::q8_0:
             return detail::gate_up_lanes_q8_0(f, fg, fu, lanes, rows, a, st);
         default:
-            return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
+            return gsq_group ? detail::gate_up_group_iq2(f, fg, fu, lanes, rows, a, st)
+                             : detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
     }
 }
 
@@ -1677,6 +1830,8 @@ bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const ga
             return detail::gate_up_q4_k(fg, fu, rows, a, st);
         case fmt::q5_k:
             return detail::gate_up_q5_k(fg, fu, rows, a, st);
+        case fmt::iq1_m:
+            return detail::gate_up_iq1_m(fg, fu, rows, a, st);
         default:
             return false;
     }
@@ -1776,6 +1931,7 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
     FN_EXPERTS_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)
     FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // ME1: the Q4 candidate's (Q8_0's entry is the deployed one's)
     FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // ME7: the Q2 draft's
+    FN_EXPERTS_GSQ_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // QFFL-GSQ: IQ2/IQ3 down with Q8_0 shared
 #undef FN_EXPERTS_DN_CASE
     return false;
 }
@@ -1950,7 +2106,9 @@ bool down_lanes_send(fmt                     f,
     k.peer_half = peer_half;
     k.x16_err = peer != nullptr ? x16_err : nullptr;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (a.group_meta != nullptr && fs == fmt::q8_0 && (f == fmt::q5_k || f == fmt::q6_k || f == fmt::q8_0)) {
+    if (a.group_meta != nullptr && fs == fmt::q8_0 &&
+        (f == fmt::q5_k || f == fmt::q6_k || f == fmt::q8_0 || f == fmt::iq2_xxs || f == fmt::iq2_xs ||
+         f == fmt::iq2_s || f == fmt::iq3_xxs || f == fmt::iq3_s)) {
         bool same_w = true;
         for (int32_t i = 1; i < lanes; ++i) {
             same_w = same_w && a.s[i].w == a.s[0].w && a.s[i].sh_w == a.s[0].sh_w;
@@ -1962,7 +2120,22 @@ bool down_lanes_send(fmt                     f,
             if (f == fmt::q6_k) {
                 return down_group_of<fmt::q6_k, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
             }
-            return down_group_of<fmt::q8_0, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            if (f == fmt::q8_0) {
+                return down_group_of<fmt::q8_0, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            if (f == fmt::iq2_xxs) {
+                return down_group_of<fmt::iq2_xxs, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            if (f == fmt::iq2_xs) {
+                return down_group_of<fmt::iq2_xs, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            if (f == fmt::iq2_s) {
+                return down_group_of<fmt::iq2_s, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            if (f == fmt::iq3_xxs) {
+                return down_group_of<fmt::iq3_xxs, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
+            }
+            return down_group_of<fmt::iq3_s, fmt::q8_0>(lanes, rows, k, a.group_meta, st);
         }
     }
 #define FN_EXPERTS_DN_CASE(rf, sf, layer)                               \
@@ -1973,6 +2146,7 @@ bool down_lanes_send(fmt                     f,
     }
     FN_EXPERTS_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)
     FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)  // TTTS3 item 4: Q5_1 (Q8_0's entry is the deployed one's)
+    FN_EXPERTS_GSQ_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // QFFL-GSQ: IQ2/IQ3 down ungrouped lanes (U = 2..4)
 #undef FN_EXPERTS_DN_CASE
     return false;
 }
@@ -2046,6 +2220,27 @@ bool draft_q2_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer) {
     f = q2d_dn_table[i].f;
     fs = q2d_dn_table[i].fs;
     first_layer = q2d_dn_table[i].layer;
+    return true;
+}
+
+bool gsq_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer) {
+    if (i < 0 || i >= n_gsq_gate_up_inst) {
+        return false;
+    }
+    f = gsq_gu_table[i].f;
+    fg = gsq_gu_table[i].fg;
+    fu = gsq_gu_table[i].fu;
+    first_layer = gsq_gu_table[i].layer;
+    return true;
+}
+
+bool gsq_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer) {
+    if (i < 0 || i >= n_gsq_down_inst) {
+        return false;
+    }
+    f = gsq_dn_table[i].f;
+    fs = gsq_dn_table[i].fs;
+    first_layer = gsq_dn_table[i].layer;
     return true;
 }
 

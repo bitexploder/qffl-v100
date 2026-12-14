@@ -211,7 +211,9 @@ constexpr int64_t gdn_end = gdn_ab_s_at + al(int64_t(2 * GH) * 4) / 2;
 constexpr int64_t qsa_out_at = al(conv_qsa) / 2;
 constexpr int64_t qsa_idx_at = qsa_out_at + al(int64_t(D) * GV * 2) / 2;
 constexpr int64_t qsa_idx_s_at = qsa_idx_at + al(int64_t(640) * D * 2) / 2;
-constexpr int64_t qsa_end = qsa_idx_s_at + al(int64_t(640) * 4) / 2;
+constexpr int64_t qsa_kv_at = qsa_idx_s_at + al(int64_t(640) * 4) / 2;
+constexpr int64_t qsa_kv_s_at = qsa_kv_at + al(int64_t(512) * D * 2) / 2;
+constexpr int64_t qsa_end = qsa_kv_s_at + al(int64_t(512) * 4) / 2;
 constexpr int64_t ffn_down_at = al(conv_ffn) / 2;
 constexpr int64_t ffn_router_at = ffn_down_at + al(int64_t(D) * FFS * 2) / 2;
 constexpr int64_t ffn_router_s_at = ffn_router_at + al(int64_t(NE + 8) * D * 2) / 2;
@@ -296,7 +298,7 @@ struct prompt_path::card_arena {
     // scales (hct_scales), and the BF16 products' column scales: GDN alpha | beta [48], the QSA index q | k [640]
     // (the index owner's), the router | shared gate | 7 zeros [520]; the draft's index k [128]
     std::vector<fn::hc::hct_weights> hc_prep_attn, hc_prep_ffn;
-    std::vector<float *>             ab_s, idx_s, rt_s;
+    std::vector<float *>             ab_s, idx_s, kv_s, rt_s;
     float *                          dik_s = nullptr;
 };
 
@@ -353,7 +355,8 @@ int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, i
 namespace {
 
 // APF1 Part 4: the prepared data's bytes a card (prompt_path::prepare; card_arena's hc_prep_*, ab_s .. dik_s)
-constexpr int64_t prep_layer_bytes = al(int64_t(2 * GH) * 4) + al(int64_t(640) * 4) + al(int64_t(NE + 8) * 4);
+constexpr int64_t prep_layer_bytes =
+    al(int64_t(2 * GH) * 4) + al(int64_t(640) * 4) + al(int64_t(512) * 4) + al(int64_t(NE + 8) * 4);
 
 int64_t prep_bytes() {
     return int64_t(2) * fn::n_layer * fn::hc::hct_scale_bytes() + int64_t(fn::n_layer) * prep_layer_bytes +
@@ -630,10 +633,36 @@ fn::model::lad_cfg prompt_path::lad_route(const fn::model::lad_key & key, int32_
             fn::model::lad_rank(key.fam, std::max(1, rows), key.k, key.n, lad_model_of(key));
         return r.ranked.empty() ? fn::model::lad_cfg{} : r.ranked.front().cfg;
     }
-    // the table is the UD-Q4_K_XL file's (prompt-tune's calibration): another file (IQ3_XXS) runs the retained routes
-    // wherever its keys would match. The pick at the rung, the retained route where its split does not fit the
-    // workspace at these rows
-    return lad_on_ ? fn::model::lad_lookup(key, rows, lad_model_of(key)) : fn::model::lad_cfg{};
+    // Use the measured table when available; otherwise fall back to the analytical cost model for the pipelined
+    // on-the-fly loaders (dense BF16 / Q8_0 / Q8_0/EX1, and small-row HC <= 64) to eliminate pd_convert/hct_convert
+    // and enable split-K saturation at small/medium reads.
+    if (lad_on_) {
+        const fn::model::lad_cfg c = fn::model::lad_lookup(key, rows, lad_model_of(key));
+        if (!c.retained()) {
+            return c;
+        }
+    }
+    const bool dense_fb = key.fam == fn::model::lad_fam::dense &&
+                          (key.fmt == "BF16" || key.fmt == "Q8_0" || key.fmt == "Q8_0/EX1");
+    const bool hc_fb    = (key.fam == fn::model::lad_fam::hc_down || key.fam == fn::model::lad_fam::hc_up) && rows <= 64;
+    if (dense_fb || hc_fb) {
+        const fn::model::lad_model & m     = lad_model_of(key);
+        const int32_t                ri    = fn::model::lad_rung_index(rows);
+        const int32_t                qrows = ri >= 0 ? fn::model::lad_rungs[ri] : 1;
+        const int32_t                rmax  = hc_fb ? (ri < 0 ? 7 : ri < 4 ? fn::model::lad_rungs[ri + 1] - 1 : 64) :
+                                                     (ri < 0 ? 7 :
+                                                      ri + 1 < fn::model::lad_n_rungs ? fn::model::lad_rungs[ri + 1] - 1 :
+                                                                                        prompt_chunk_rows);
+        const fn::model::lad_ranking r     = fn::model::lad_rank(key.fam, qrows, key.k, key.n, m);
+        for (const fn::model::lad_cand & c : r.ranked) {
+            if (fn::model::lad_fits(c.cfg, std::max(rows, rmax), key.n, m)) {
+                return c.cfg;
+            }
+        }
+        const fn::model::lad_ranking r_exact = fn::model::lad_rank(key.fam, std::max(1, rows), key.k, key.n, m);
+        return r_exact.ranked.empty() ? fn::model::lad_cfg{} : r_exact.ranked.front().cfg;
+    }
+    return {};
 }
 
 bool prompt_path::lad_retained_any(const fn::model::lad_key & key,
@@ -778,9 +807,11 @@ prompt_path::prompt_path() = default;
 // APF2: a unit's graph: its executable and its operations in capture order (empty ops: not replayable by update)
 // (the captured graph kept with it: the noted nodes are the graph's, which the executable's updates name)
 struct prompt_path::unit_graph_entry {
-    cudaGraph_t                     graph = nullptr;
-    cudaGraphExec_t                 exec  = nullptr;
+    cudaGraph_t                     graph     = nullptr;
+    cudaGraphExec_t                 exec      = nullptr;
     std::vector<fn::model::grec_op> ops;
+    int64_t                         nodes     = 0;
+    uint64_t                        used      = 0;
     bool                            updatable = false;
 
     ~unit_graph_entry() {
@@ -792,6 +823,65 @@ struct prompt_path::unit_graph_entry {
         }
     }
 };
+
+namespace {
+
+constexpr int32_t ugraph_max_entries = 2400;
+constexpr int64_t ugraph_max_nodes   = 80000;
+
+uint64_t pt256_bit(int32_t rows, int32_t nn) {
+    if (nn < 512 || rows < 256) {
+        return 0;
+    }
+    return ((rows + 127) / 128) * ((nn + 255) / 256) >= 72 ? 1 : 0;
+}
+
+uint64_t qsa_key_bits(int64_t pos0, int32_t rows, int32_t n_cells, bool ring_mode) {
+    const int32_t sub_slab = fn::qsa::prompt_sub_slab(n_cells);
+    const int32_t n_sub    = (rows + sub_slab - 1) / sub_slab;
+    int32_t       n_score  = 0;
+    for (int32_t m = 0; m < n_sub; ++m) {
+        const int32_t sr0 = m * sub_slab;
+        const int32_t sn  = std::min(sub_slab, rows - sr0);
+        if ((pos0 + sr0 + sn) / fn::qsa::ratio > fn::qsa::top_blocks) {
+            ++n_score;
+        }
+    }
+    const int64_t  end     = pos0 + rows;
+    const uint64_t ua_nz   = (end / fn::qsa::ratio > pos0 / fn::qsa::ratio) ? 1 : 0;
+    const int64_t  tail_lo = std::max(pos0, (end / fn::qsa::ratio) * fn::qsa::ratio);
+    const uint64_t tail_nz = (ring_mode && end - tail_lo > 0) ? 1 : 0;
+    return (uint64_t(n_sub) << 16) | (uint64_t(n_score) << 4) | (ua_nz << 1) | tail_nz;
+}
+
+}  // namespace
+
+void prompt_path::drop_ugraph(uint64_t key) {
+    const auto it = ugraphs_.find(key);
+    if (it != ugraphs_.end()) {
+        graph_nodes_ = std::max<int64_t>(0, graph_nodes_ - it->second->nodes);
+        ugraphs_.erase(it);
+    }
+}
+
+void prompt_path::put_ugraph(uint64_t key, std::shared_ptr<unit_graph_entry> ne) {
+    drop_ugraph(key);
+    while (!ugraphs_.empty() &&
+           (static_cast<int32_t>(ugraphs_.size()) >= ugraph_max_entries ||
+            graph_nodes_ + ne->nodes > ugraph_max_nodes)) {
+        auto lru = ugraphs_.begin();
+        for (auto it = std::next(lru); it != ugraphs_.end(); ++it) {
+            if (it->second->used < lru->second->used) {
+                lru = it;
+            }
+        }
+        graph_nodes_ = std::max<int64_t>(0, graph_nodes_ - lru->second->nodes);
+        ugraphs_.erase(lru);
+    }
+    ne->used = ++ugraph_clock_;
+    graph_nodes_ += ne->nodes;
+    ugraphs_[key] = std::move(ne);
+}
 
 prompt_path::~prompt_path() {
     ugraphs_.clear();
@@ -1099,6 +1189,7 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         for (int32_t l = 0; l < fn::n_layer; ++l) {
             a.ab_s.push_back(r.take<float>(int64_t(2 * GH) * 4));
             a.idx_s.push_back(r.take<float>(int64_t(640) * 4));
+            a.kv_s.push_back(r.take<float>(int64_t(512) * 4));
             a.rt_s.push_back(r.take<float>(int64_t(NE + 8) * 4));
         }
         a.dik_s                    = r.take<float>(int64_t(128) * 4);
@@ -1194,7 +1285,10 @@ bool prompt_path::prepare(std::string & err) {
                   !fn::dense::pd_bf16_scales(w.beta, GH, D, a.ab_s[size_t(l)] + GH, s))) ||
                 (!gdn && c == w.index_owner &&
                  (!fn::dense::pd_bf16_scales(w.idx_q, 512, D, a.idx_s[size_t(l)], s) ||
-                  !fn::dense::pd_bf16_scales(w.idx_k, 128, D, a.idx_s[size_t(l)] + 512, s)))) {
+                  !fn::dense::pd_bf16_scales(w.idx_k, 128, D, a.idx_s[size_t(l)] + 512, s))) ||
+                (!gdn && w.wk_bf16 != nullptr &&
+                 (!fn::dense::pd_bf16_scales(w.wk_bf16, 256, D, a.kv_s[size_t(l)], s) ||
+                  !fn::dense::pd_bf16_scales(w.wv_bf16, 256, D, a.kv_s[size_t(l)] + 256, s)))) {
                 return err.empty() ? fail(err, "prompt: the prepared column scales") : false;
             }
             if (w.router_f16) {
@@ -1541,6 +1635,7 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
             ea.err = a.err;
             ea.q8      = p_[k]->embd_q8;     // TTTS2
             ea.iq4_nl  = p_[k]->embd_iq4_nl; // Q4-35B
+            ea.bf16    = p_[k]->embd_bf16;   // QFFL-GSQ
             if (phase == 0) {
                 if (!m_->single && lk.any_copied[k] &&
                     !cuda_ok(cudaStreamWaitEvent(s, static_cast<cudaEvent_t>(lk.copied[k]), 0), "emb reuse", err)) {
@@ -1652,19 +1747,39 @@ uint64_t prompt_path::period_key(const prompt_chunk & c, int32_t l0, int32_t l1)
     mix(uint64_t(l1));
     const int32_t np = prompt_pieces(c);
     mix(uint64_t(np));
+    int32_t qsa_l = -1;
+    for (int32_t l = l0; l < l1; ++l) {
+        if (l % fn::full_attn_interval == fn::full_attn_interval - 1) {
+            qsa_l = l;
+            break;
+        }
+    }
+    const int32_t qsa_cells = qsa_l >= 0 && p_[0] != nullptr ? p_[0]->s[qsa_l].n_cells : fn::qsa::max_cells;
+    const bool    qsa_ring  = qsa_l >= 0 && p_[0] != nullptr && p_[0]->c.kv == nullptr &&
+                              p_[0]->s[qsa_l].idx_ring_mask != 0u;
     for (int32_t i = 0; i < np; ++i) {
-        const int32_t r = prompt_piece_rows(c, i);
+        const int32_t r    = prompt_piece_rows(c, i);
+        const int64_t pos0 = c.start + prompt_piece_r0(c, i);
         mix(static_cast<uint64_t>(fn::model::lad_rung_index(r)) + 1);
-        mix(uint64_t(r <= 64 ? 1 : (r >= 256 ? 3 : 2)));
+        mix(uint64_t(r <= 8 ? 0 : r <= 16 ? 1 : r <= 32 ? 2 : r <= 64 ? 3 : r <= 128 ? 4 : r < 256 ? 5 : 6));
+        const uint64_t pmask = pt256_bit(r, 4 * D) | (pt256_bit(r, GC + GV) << 1) | (pt256_bit(r, QF + 512) << 2) |
+                               (pt256_bit(r, QF) << 3) | (pt256_bit(r, D) << 4) | (pt256_bit(r, 2 * FFS) << 5) |
+                               (pt256_bit(r, 640) << 6) | (pt256_bit(r, NE + 8) << 7);
+        mix(pmask);
+        mix(static_cast<uint64_t>(fn::model::lad_rung_index(prompt_expert_rows(r)) + 1));
+        if (qsa_l >= 0) {
+            mix(qsa_key_bits(pos0, r, qsa_cells, qsa_ring));
+        }
     }
     mix(uint64_t(force_.dense) | uint64_t(force_.hc) << 4 | uint64_t(force_.expert) << 8);
     mix(uint64_t(c.planes[0] != nullptr ? 1 : 0));
     return h;
 }
 
-// APF2: a unit graph's key: the unit (layer, sublayer, piece), its rows' rung, and for piece 0 (whose conversions
-// follow every piece's route) the chunk's pieces' rungs; the forced routes. Only the capture count depends on it: a
-// replay checks its operations against the graph's (graph_rec) and captures again on any difference
+// APF2: a unit graph's key: the unit (layer, sublayer, piece == 0 vs > 0), its rows' rung and pt_256 / QSA / expert
+// topology bits, and when lad_on_ or force_.dense == 1 the chunk's piece-rung bitmask on converting units; the forced
+// routes. Only the capture count depends on it: a replay checks its operations against the graph's (graph_rec) and
+// captures again on any difference
 uint64_t prompt_path::unit_key(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j) const {
     uint64_t   h   = 1469598103934665603ull;
     const auto mix = [&](uint64_t v) {
@@ -1672,14 +1787,38 @@ uint64_t prompt_path::unit_key(const prompt_chunk & c, int32_t l, int32_t sub, i
     };
     mix(uint64_t(l));
     mix(uint64_t(sub));
-    mix(uint64_t(j));
-    mix(static_cast<uint64_t>(fn::model::lad_rung_index(prompt_piece_rows(c, j))) + 1);
-    if (j == 0) {
+    mix(uint64_t(j == 0 ? 0 : 1));
+    const int32_t rj   = prompt_piece_rows(c, j);
+    const int64_t pos0 = c.start + prompt_piece_r0(c, j);
+    mix(static_cast<uint64_t>(fn::model::lad_rung_index(rj)) + 1);
+    mix(uint64_t(rj <= 8 ? 0 : rj <= 16 ? 1 : rj <= 32 ? 2 : rj <= 64 ? 3 : rj <= 128 ? 4 : rj < 256 ? 5 : 6));
+    const bool gdn   = l % fn::full_attn_interval != fn::full_attn_interval - 1;
+    uint64_t   pmask = 0;
+    if (sub == 0 && gdn) {
+        pmask = pt256_bit(rj, GC + GV) | (pt256_bit(rj, D) << 1) | (l == 1 ? pt256_bit(rj, 4 * D) << 2 : 0);
+    } else if (sub == 0) {
+        pmask = pt256_bit(rj, QF + 512) | (pt256_bit(rj, QF) << 1) | (pt256_bit(rj, 640) << 2) |
+                (pt256_bit(rj, D) << 3);
+    } else {
+        pmask = pt256_bit(rj, 2 * FFS) | (pt256_bit(rj, D) << 1) | (pt256_bit(rj, NE + 8) << 2);
+    }
+    mix(pmask);
+    if ((j == 0 || (l == 1 && sub == 0)) && (lad_on_ || force_.dense == 1)) {
+        uint64_t rmask = 0;
         for (int32_t i = 0; i < prompt_pieces(c); ++i) {
-            mix(uint64_t(fn::model::lad_rung_index(prompt_piece_rows(c, i)) + 1) << 8);
+            rmask |= 1ull << static_cast<uint32_t>(fn::model::lad_rung_index(prompt_piece_rows(c, i)) + 1);
         }
+        mix(rmask << 8);
+    }
+    if (sub == 0 && !gdn) {
+        const int32_t n_cells   = p_[0] != nullptr ? p_[0]->s[l].n_cells : fn::qsa::max_cells;
+        const bool    ring_mode = p_[0] != nullptr && p_[0]->c.kv == nullptr && p_[0]->s[l].idx_ring_mask != 0u;
+        mix(qsa_key_bits(pos0, rj, n_cells, ring_mode));
+    } else if (sub == 1) {
+        mix(static_cast<uint64_t>(fn::model::lad_rung_index(prompt_expert_rows(rj)) + 1));
     }
     mix(uint64_t(force_.dense) | uint64_t(force_.hc) << 4 | uint64_t(force_.expert) << 8);
+    mix(uint64_t(c.planes[0] != nullptr ? 1 : 0));
     return h;
 }
 
@@ -1776,11 +1915,12 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
         capturing_       = false;
         const bool match = rec.end();
         if (ok && match) {
-            x = ge->exec;
+            ge->used = ++ugraph_clock_;
+            x        = ge->exec;
             note(&route_counts::graph_updated);
         } else {
             restore();
-            ugraphs_.erase(key);
+            drop_ugraph(key);
             ge = nullptr;
         }
     }
@@ -1818,10 +1958,10 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
             !cuda_ok(cudaGraphInstantiate(&ne->exec, g, 0), "graph instantiate", err)) {
             return false;
         }
-        graph_nodes_ += static_cast<int64_t>(nodes);
+        ne->nodes = static_cast<int64_t>(nodes);
         note(&route_counts::graph_captures);
-        x             = ne->exec;
-        ugraphs_[key] = ne;
+        x = ne->exec;
+        put_ugraph(key, ne);
     }
     if (!dev(0) || !cuda_ok(cudaGraphLaunch(x, st[0]), "graph launch", err)) {
         return false;
@@ -1934,11 +2074,12 @@ bool prompt_path::period_graph(const prompt_chunk & c, int32_t l0, int32_t l1, s
         capturing_       = false;
         const bool match = rec.end();
         if (ok && match) {
-            x = ge->exec;
+            ge->used = ++ugraph_clock_;
+            x        = ge->exec;
             note(&route_counts::graph_updated);
         } else {
             restore();
-            ugraphs_.erase(key);
+            drop_ugraph(key);
             ge = nullptr;
         }
     }
@@ -1977,10 +2118,10 @@ bool prompt_path::period_graph(const prompt_chunk & c, int32_t l0, int32_t l1, s
             !cuda_ok(cudaGraphInstantiate(&ne->exec, g, 0), "graph instantiate", err)) {
             return false;
         }
-        graph_nodes_ += static_cast<int64_t>(nodes);
+        ne->nodes = static_cast<int64_t>(nodes);
         note(&route_counts::graph_captures);
-        x             = ne->exec;
-        ugraphs_[key] = ne;
+        x = ne->exec;
+        put_ugraph(key, ne);
     }
     if (!dev(0) || !cuda_ok(cudaGraphLaunch(x, st[0]), "graph launch", err)) {
         return false;
@@ -2100,7 +2241,12 @@ std::vector<fn::model::lad_key> prompt_ladder_keys(const pass_card &  p,
             }
             dense_run_keys({ &w.ssm_out }, GV, 0, k);
         } else {
-            dense_run_keys({ &w.wq, &w.wk, &w.wv }, D, 0, k);
+            if (w.wk.w != nullptr && w.wv.w != nullptr) {
+                dense_run_keys({ &w.wq, &w.wk, &w.wv }, D, 0, k);
+            } else {
+                dense_run_keys({ &w.wq }, D, 0, k);
+                k.push_back(bf(D, 512));
+            }
             k.push_back(prompt_dense_key(w.wo.fmt, 0, GV, D));
             if (card == w.index_owner) {
                 k.push_back(bf(D, 640));
@@ -2404,16 +2550,19 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 const fn::hc::hct_weights & hp = sub == 0 ? a.hc_prep_attn[size_t(l)] : a.hc_prep_ffn[size_t(l)];
                 const fn::model::lad_key    kd = prompt_hc_key(false, ha.w.q8), ku = prompt_hc_key(true, ha.w.q8);
                 const fn::model::lad_cfg    cd = lad_route(kd, n, force_.hc), cu = lad_route(ku, n, force_.hc);
-                const bool                  hz = !cd.retained() && !cu.retained();
-                const bool hconv = h == 0 && (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));
+                // Fused HC (hct_mix_ladder: split-K tiles at <= 64 rows, 8-warp fused + coalesced epilogue at > 64)
+                // eliminates all 80 hct_convert passes (784 MB HBM write+read/chunk) with bitwise-identical outputs.
+                const bool use_fused = force_.hc != 2;
+                const bool hz        = !cd.retained() || !cu.retained();
+                const bool hconv     = !use_fused && h == 0;
                 fn::hc::hct_route hr;
                 hr.down_tile   = cd.tile;
                 hr.down_splits = cd.splits;
                 hr.up_tile     = cu.tile;
                 hr.up_splits   = cu.splits;
                 if ((hconv && !fn::hc::hct_convert(ha.w, a.hct, s)) ||
-                    (hz ? !fn::hc::hct_mix_ladder(ha, cb, hp, hs, hr, a.lws, s) :
-                          !fn::hc::hct_mix(ha, cb, a.hct, hs, s)) ||
+                    (use_fused ? !fn::hc::hct_mix_ladder(ha, cb, hp, hs, hr, a.lws, s) :
+                                 !fn::hc::hct_mix(ha, cb, a.hct, hs, s)) ||
                     (fold && !freed())) {
                     return err.empty() ? fail(err, "prompt: HC") : false;
                 }
@@ -2509,9 +2658,13 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 for (int32_t r = 0; r < nr; ++r) {
                     const fn::model::lad_key key =
                         prompt_dense_key(w[ri[r]]->fmt, static_cast<int32_t>(lay), kk, rcol[r + 1] - rcol[r]);
-                    cfg[r] = lad_route(key, n, force_.dense);
+                    bool run_ok = true;
+                    for (int32_t i = ri[r]; i < ri[r + 1]; ++i) {
+                        run_ok = run_ok && w[i]->n_out >= 32 && w[i]->n_out % 32 == 0;
+                    }
+                    cfg[r] = run_ok ? lad_route(key, n, force_.dense) : fn::model::lad_cfg{};
                     ladder = ladder && !cfg[r].retained();
-                    conv   = conv || dconv(key);
+                    conv   = conv || !run_ok || dconv(key);
                 }
                 int32_t nn = 0;
                 for (const dense_weight * dw : ws) {
@@ -2676,12 +2829,22 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 float *    iq  = bi.take<float>(int64_t(n) * 512 * 4);
                 float *    ik  = bi.take<float>(int64_t(n) * 128 * 4);
                 uint8_t *  wsb = bi.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
-                if (w.wq.n_out != QF || w.wk.n_out != 256 || w.wv.n_out != 256 || w.wo.n_out != D || w.wo.k != GV) {
+                if (w.wq.n_out != QF || (w.wk.w != nullptr && w.wk.n_out != 256) ||
+                    (w.wv.w != nullptr && w.wv.n_out != 256) || w.wo.n_out != D || w.wo.k != GV) {
                     return fail(err, "prompt: QSA weight shapes");
                 }
-                const fn::dense::pt_seg in[3] = {{qfull, QF, QF}, {kk, 256, QF + 256}, {vv, 256, QF + 512}};
-                if (!dprod({ &w.wq, &w.wk, &w.wv }, 0, D, mx, in, 3) ||
-                    !to16(w.wo, qsa_out_at, dconv(prompt_dense_key(w.wo.fmt, 0, GV, D)))) {
+                bool qsa_in_ok = false;
+                if (w.wk.w != nullptr && w.wv.w != nullptr) {
+                    const fn::dense::pt_seg in[3] = {{qfull, QF, QF}, {kk, 256, QF + 256}, {vv, 256, QF + 512}};
+                    qsa_in_ok = dprod({ &w.wq, &w.wk, &w.wv }, 0, D, mx, in, 3);
+                } else {
+                    const fn::dense::pt_seg in_q[1] = {{qfull, QF, QF}};
+                    const fn::dense::pt_seg in_kv[2] = {{kk, 256, 256}, {vv, 256, 512}};
+                    qsa_in_ok = dprod({ &w.wq }, 0, D, mx, in_q, 1) &&
+                                bprod(w.wk_bf16, 256, w.wv_bf16, 256, 512, qsa_kv_at, qsa_kv_s_at, a.kv_s[size_t(l)],
+                                      mx, in_kv, 2);
+                }
+                if (!qsa_in_ok || !to16(w.wo, qsa_out_at, dconv(prompt_dense_key(w.wo.fmt, 0, GV, D)))) {
                     return fail(err, "prompt: QSA input");
                 }
                 const fn::dense::pt_seg ix[2] = {{iq, 512, 512}, {ik, 128, 640}};
@@ -3209,7 +3372,8 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
             return prompt_dense_key(dw != nullptr ? dw->fmt : static_cast<int32_t>(fn::dense::fmt::bf16), 0, kk, nn);
         };
         const auto dtc = [&](const fn::dense::pt_args & pt, const dense_weight * dw) {
-            const fn::model::lad_cfg cfg = lad_route(dkey(dw, pt.k, pt.n), pt.rows, force_.dense);
+            const bool               ok  = dw == nullptr || (dw->n_out >= 32 && dw->n_out % 32 == 0);
+            const fn::model::lad_cfg cfg = ok ? lad_route(dkey(dw, pt.k, pt.n), pt.rows, force_.dense) : fn::model::lad_cfg{};
             if (cfg.retained()) {
                 note(&route_counts::dense_retained);
                 return fn::dense::pd_tc(pt, s);

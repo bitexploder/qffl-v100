@@ -38,6 +38,7 @@ constexpr int32_t n_super = n_own / 256; // IQ3_S superblocks of a card's row (5
 constexpr int32_t super_bytes = 110;     // block_iq3_s
 constexpr int32_t row_bytes = n_super * super_bytes;
 constexpr int32_t iq4_nl_row_bytes = n_own / 32 * 18; // Q4-35B: IQ4_NL card row (576 B)
+constexpr int32_t bf16_row_bytes   = n_own * 2;       // QFFL-GSQ: BF16 card row (2048 B)
 constexpr int32_t max_rows = 5; // SP2
 constexpr uint32_t err_token = fn::xchg::err_token; // an ID outside [0, V) reached the kernel
 
@@ -53,6 +54,7 @@ struct args {
     // value d * q, one exact product (fn/quant's decode_q8_0); grids unused
     bool            q8     = false;
     bool            iq4_nl = false; // Q4-35B: IQ4_NL table, [V][iq4_nl_row_bytes] bytes; grids unused
+    bool            bf16   = false; // QFFL-GSQ: BF16 table, [V][bf16_row_bytes] bytes; grids unused
 };
 
 // Host check before upload: every ID in [0, V). False (with a message naming the row and ID) otherwise.
@@ -82,6 +84,7 @@ struct rows_args {
     uint32_t *      err     = nullptr;
     bool            q8      = false;    // TTTS2: as args::q8
     bool            iq4_nl  = false;    // Q4-35B: as args::iq4_nl
+    bool            bf16    = false;    // QFFL-GSQ: as args::bf16
 };
 
 constexpr int32_t q8_row_bytes = n_own / 32 * 34;  // TTTS2: a card's Q8_0 row

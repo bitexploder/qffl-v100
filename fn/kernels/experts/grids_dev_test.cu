@@ -65,7 +65,7 @@ int64_t fnfl_grid_sel_device(const uint8_t * buf, int dev) {
     }
     sel_args a{};
     uint8_t * d_sel = nullptr;
-    const size_t sel_bytes = fn::experts::grid_bytes - static_cast<size_t>(gu_layout_of(fmt::iq2_xxs).grid_off);
+    const size_t sel_bytes = 1024 + 2048 + 4096;
     const int32_t sel0 = gu_layout_of(fmt::iq2_xxs).grid_off;
     if (!cuda_ok(cudaMalloc(&d_sel, sel_bytes), "cudaMalloc") ||
         !cuda_ok(cudaMalloc(&a.out, size_t(n_cases) * sizeof(uint2)), "cudaMalloc")) {

@@ -134,6 +134,7 @@ bool embed(pass_card & p, const int32_t * tok, int32_t rows, std::string & err) 
     a.err = p.c.rings->err(p.c.card);
     a.q8     = p.embd_q8;
     a.iq4_nl = p.embd_iq4_nl;
+    a.bf16   = p.embd_bf16;
     return fn::embed::embed(rows, a, p.c.stream) ? true : fail(err, "draft embed");
 }
 

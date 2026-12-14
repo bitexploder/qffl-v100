@@ -38,7 +38,7 @@ template <fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr bool extra_iq3s
     return (FG == dfmt::iq3_s || FU == dfmt::iq3_s) && F != fmt::iq3_s;
 }
 template <fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr int32_t gu_grid_len() {
-    return gu_layout_of(F).grid_len + (extra_iq3s<F, FG, FU>() ? 2048 : 0);
+    return gu_codec<F>::grid_len + (extra_iq3s<F, FG, FU>() ? 2048 : 0);
 }
 // XB2 (d): a block's units in its rank order, routed then shared (U16 each, at most gu_max_ranks: 410 units over 72
 // blocks; SP2, capacity 5: 510 units, 8 ranks), then the routed count and the total (U16)
@@ -503,13 +503,15 @@ static_assert(pairs_are(gu_iq2::pairs,
                           pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq4_xs),
                           pair_key(dfmt::iq3_s, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::iq3_s),
                           pair_key(dfmt::q4_k, dfmt::q5_k), pair_key(dfmt::q5_k, dfmt::q4_k),
-                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::iq4_xs, dfmt::iq4_xs) }),
+                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
+                          pair_key(dfmt::q8_0, dfmt::q8_0) }),
               "the IQ2 body's pairs");
 static_assert(pairs_are(gu_iq3::pairs,
                         { pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq3_s),
                           pair_key(dfmt::q4_k, dfmt::iq3_s), pair_key(dfmt::iq3_s, dfmt::q4_k),
                           pair_key(dfmt::q6_k, dfmt::iq3_s), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
-                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs) }),
+                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs),
+                          pair_key(dfmt::q8_0, dfmt::q8_0) }),
               "the IQ3 body's pairs");
 
 // the family's shared pair for key (gate x 16 + up): body(gate, up) as integral constants, one block-uniform switch
@@ -1521,6 +1523,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                     FN_GU_PAIR(q5_k, q4_k)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(iq4_xs, iq4_xs)
+                    FN_GU_PAIR(q8_0, q8_0)
                     default:
                         break;
                 }
@@ -1739,6 +1742,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     deployed = deployed || (F == fmt::rf && fg == dfmt::sgf && fu == dfmt::suf);
             FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+            FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
             if (!deployed) {
                 return false;
@@ -1761,6 +1765,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
         }                                                                                                              \
     }
                 FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+                FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
                 return false;
             }
@@ -1776,6 +1781,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
         }                                                                                                              \
     }
             FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+            FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
             return false;
         }
@@ -1783,6 +1789,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     deployed = deployed || (F == fmt::rf && fg == dfmt::sgf && fu == dfmt::suf);
         FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+        FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
         if (!deployed) {
             return false;
@@ -1812,6 +1819,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     deployed = deployed || (F == fmt::rf && fg == dfmt::sgf && fu == dfmt::suf);
                 FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+                FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
                 if (!deployed) {
                     return false;
@@ -1830,6 +1838,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
         }                                                                                                              \
     }
         FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+        FN_EXPERTS_GSQ_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
         return false;
     }
@@ -1845,6 +1854,11 @@ template <fmt F> bool gate_up_for(dfmt fg, dfmt fu, int32_t rows, const gate_up_
     }
         FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
+        return false;
+    } else if constexpr (F == fmt::iq1_m) { // QFFL-GSQ: IQ1_M routed gate/up with Q8_0 shared
+        if (fg == dfmt::q8_0 && fu == dfmt::q8_0) {
+            return gate_up_rows<fmt::iq1_m, dfmt::q8_0, dfmt::q8_0>(rows, a, st);
+        }
         return false;
     } else if constexpr (is_kq(F)) {
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
