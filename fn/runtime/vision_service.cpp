@@ -527,6 +527,9 @@ bool vision_service::borrow(std::string & err) {
     if (borrowed_) {
         return true;
     }
+    // VIS1: err_ is never cleared between requests and the loop below reads any pre-existing text as a failure;
+    // start empty so a refusal from an earlier request cannot disable every later image turn
+    err.clear();
     if (m_ == nullptr) {
         return fail(err, "no model: nothing to borrow for");
     }
