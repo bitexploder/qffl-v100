@@ -292,7 +292,9 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
         const size_t free0_before = gpu_free_bytes(dev0);
         const size_t free1_before = gpu_free_bytes(dev1);
 
-        // Whole encode: matches resident reference bitwise and frees borrowed GPU arenas back to exact baseline
+        // Whole encode: a stale error from an earlier request must not block borrow; matches resident reference
+        // bitwise and frees borrowed GPU arenas back to exact baseline
+        herr = "stale refusal from an earlier request";
         model::prompt_chunk ch;
         ch.start = 0;
         ch.rows  = ra;
@@ -300,8 +302,10 @@ int vision_service_test(int32_t dev0, int32_t dev1, const char * mmproj, const c
         const size_t free0_after = gpu_free_bytes(dev0);
         const size_t free1_after = gpu_free_bytes(dev1);
         const bool   no_leak     = free0_after == free0_before && free1_after == free1_before;
-        check(enc_ok && supplied_ok(ch, 0, dev0, ref, 0, T / 2) && supplied_ok(ch, 1, dev1, ref, 0, T / 2) && no_leak,
-              std::string(label) + ": encode matches resident reference bitwise and returns borrowed VRAM to baseline" +
+        check(enc_ok && herr.empty() && supplied_ok(ch, 0, dev0, ref, 0, T / 2) &&
+                  supplied_ok(ch, 1, dev1, ref, 0, T / 2) && no_leak,
+              std::string(label) +
+                  ": stale error cleared; encode matches resident reference bitwise and returns borrowed VRAM to baseline" +
                   (enc_ok ? std::string() : ": " + herr));
 
         // Sliced encode + mid-encode forget() error/abort cleanup (04d6cad leak-fix verification) + clean retry
