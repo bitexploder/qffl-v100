@@ -52,6 +52,8 @@
 // no left recursion. Cap the distinct stack states and the work spent in one expansion call, and
 // reject (throw, caught by the C ABI wrapper as nullptr) instead of stalling the inference loop.
 #define MAX_GRAMMAR_STACKS 8192
+// Allow five full independent closures, but bound their union even for huge alternations.
+#define MAX_GRAMMAR_BATCH_STACKS (5 * MAX_GRAMMAR_STACKS)
 #define MAX_GRAMMAR_ADVANCE_STEPS 262144
 
 //
@@ -967,6 +969,16 @@ struct llama_grammar_stack_less {
 };
 using llama_grammar_stack_set = std::set<llama_grammar_stack, llama_grammar_stack_less>;
 
+static bool llama_grammar_batch_insert(llama_grammar_stack_set & seen, const llama_grammar_stack & stack) {
+    if (seen.size() >= MAX_GRAMMAR_BATCH_STACKS) {
+        if (seen.count(stack)) {
+            return false;
+        }
+        throw std::runtime_error("grammar stack expansion exceeds the maximum batch size");
+    }
+    return seen.insert(stack).second;
+}
+
 // transforms a grammar pushdown stack into N possible stacks, all ending
 // at a character range (terminal element).
 //
@@ -999,7 +1011,7 @@ static void llama_grammar_advance_stack(
             throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
         }
         const llama_grammar_stack & curr_stack = *curr_stack_it;
-        if (!new_seen.insert(curr_stack).second) {
+        if (!llama_grammar_batch_insert(new_seen, curr_stack)) {
             continue;
         }
 
@@ -1742,7 +1754,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
     if (code_points.size() == 1) {
         for (const auto & stack : grammar.stacks) {
             if (!stack.empty() && stack.back()->type != LLAMA_GRETYPE_TOKEN &&
-                    stack.back()->type != LLAMA_GRETYPE_TOKEN_NOT && stacks_new_seen.insert(stack).second) {
+                    stack.back()->type != LLAMA_GRETYPE_TOKEN_NOT && llama_grammar_batch_insert(stacks_new_seen, stack)) {
                 stacks_new.emplace_back(stack);
             }
         }
@@ -2349,7 +2361,7 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
                 llama_grammar_advance_stack(ctx.rules, after, batch, edge_seen);
             } else {
                 for (const auto & t : llama_grammar_walk_next(ctx, *s)) {
-                    if (edge_seen.insert(t).second) {
+                    if (llama_grammar_batch_insert(edge_seen, t)) {
                         next.push_back(&t);
                     }
                 }

@@ -746,6 +746,25 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
         report(h && mask_allows(h, x[0]) && llama_grammar_accept_token_id(h, x[0]),
                "grammar runtime: K=11 five token-ID branches mask and accept both allow x");
         llama_grammar_free(h);
+
+        // Each branch fits the per-call limit, but the combined expansion must stop early.
+        root = "root ::= \"x\" r0 \"b\"";
+        for (int i = 1; i < 1000; ++i) {
+            root += " | \"x\" r0 \"b\"";
+        }
+        exp.replace(0, exp.find('\n'), root);
+        std::vector<uint32_t> words((size_t(llama_vocab_n_tokens(vocab)) + 31) / 32);
+        const auto t0 = std::chrono::steady_clock::now();
+        h = init(exp);
+        const bool mask_failed = h && !llama_grammar_mask(h, words.data(), words.size());
+        const bool accept_failed = h && x.size() == 1 && !llama_grammar_accept_token_id(h, x[0]);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        report(mask_failed && accept_failed && ms < 2000,
+               "grammar runtime: K=11 1000 branches hit batch limit cleanly within 2s",
+               "mask failed " + std::to_string(mask_failed) + ", accept failed " + std::to_string(accept_failed) +
+                   ", ms " + std::to_string(ms));
+        llama_grammar_free(h);
     }
     {
         // left recursion reachable only through nullable prefixes: B -> D (nullable) and C -> A
