@@ -571,7 +571,7 @@ static void validate_openai_strict_schema(const json & schema, const std::string
         fail("must be a JSON object");
     }
     static const char * const unsupported[] = {
-        "allOf", "not", "if", "then", "else", "patternProperties", "dependentRequired",
+        "allOf", "oneOf", "not", "if", "then", "else", "patternProperties", "dependentRequired",
         "dependentSchemas", "dependencies", "propertyNames", "unevaluatedProperties", "prefixItems",
         "contains", "minContains", "maxContains", "$ref", "$defs", "definitions", "additionalItems",
         "contentSchema", "minProperties", "maxProperties", "uniqueItems", "multipleOf",
@@ -582,15 +582,13 @@ static void validate_openai_strict_schema(const json & schema, const std::string
         }
     }
 
-    for (const char * key : { "anyOf", "oneOf" }) {
-        if (schema.contains(key) && !schema.at(key).is_null()) {
-            const json & alternatives = schema.at(key);
-            if (!alternatives.is_array() || alternatives.empty()) {
-                fail(std::string("\"") + key + "\" must be a non-empty array of schemas");
-            }
-            for (size_t i = 0; i < alternatives.size(); ++i) {
-                validate_openai_strict_schema(alternatives[i], path + "/" + key + "/" + std::to_string(i), depth + 1);
-            }
+    if (schema.contains("anyOf") && !schema.at("anyOf").is_null()) {
+        const json & alternatives = schema.at("anyOf");
+        if (!alternatives.is_array() || alternatives.empty()) {
+            fail("\"anyOf\" must be a non-empty array of schemas");
+        }
+        for (size_t i = 0; i < alternatives.size(); ++i) {
+            validate_openai_strict_schema(alternatives[i], path + "/anyOf/" + std::to_string(i), depth + 1);
         }
     }
 
@@ -982,6 +980,15 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     } catch (const std::exception & e) {
         throw std::invalid_argument(e.what());
     }
+    // Qwen3-Coder and other thinking templates emit a reasoning-open tag in the generation prompt,
+    // but their grammar omits the reasoning wrapper when reasoning_format is "none", so the
+    // generation_prompt prefill would be rejected against the schema. Require reasoning extraction
+    // for schema-constrained output on a thinking template at admission (clean 400).
+    if (!json_schema.is_null() && chat_params.supports_thinking &&
+            inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE) {
+        throw std::invalid_argument(
+            "reasoning_format \"none\" is not supported with constrained output on a thinking template; use a reasoning format that extracts reasoning");
+    }
 
     const bool constraint_requested = !json_schema.is_null() || !grammar.empty();
     if (constraint_requested && chat_params.grammar.empty()) {
@@ -1059,6 +1066,10 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
             throw std::invalid_argument(
                 "ignore_eos is not supported with constrained output");
         }
+        // Template-derived stop strings (e.g. a template's </assistant>) can appear legally inside
+        // a JSON string value and would truncate constrained output before the grammar completes.
+        // The grammar mask itself terminates generation (EOG is allowed only when complete).
+        llama_params["stop"] = json::array();
     }
 
     // GLFL16 thinking budget: the request's (its aliases validated), else the server's default; the engine counts the

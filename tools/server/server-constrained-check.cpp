@@ -10,6 +10,7 @@
 #include "src/llama-grammar.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -425,6 +426,63 @@ int differential_mask_checks(const constrained_check_ctx & c) {
         }
     }
 
+    // Mixed char rule + token-ID rule: a multi-character token must not satisfy a literal prefix
+    // and then match the token-ID rule on its leftover characters. The mask (reference and fast)
+    // and accept must all reject it.
+    {
+        llama_token multi = -1;
+        for (int32_t t = 0; t < n_tokens; ++t) {
+            if (llama_vocab_is_eog(vocab, t)) {
+                continue;
+            }
+            const std::string piece = common_token_to_piece(vocab, t, true);
+            if (piece.size() < 2) {
+                continue;
+            }
+            const unsigned char c0 = static_cast<unsigned char>(piece[0]);
+            if (!std::isalnum(c0)) {
+                continue;
+            }
+            bool ascii = true;
+            for (unsigned char ch : piece) {
+                if (ch < 0x21 || ch > 0x7e) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                multi = t;
+                break;
+            }
+        }
+        report(multi >= 0, "diff mixed char/token: found a multi-character vocabulary token");
+        if (multi >= 0) {
+            const std::string piece = common_token_to_piece(vocab, multi, true);
+            const char        first = piece[0];
+            const std::string gbnf  = std::string("root ::= \"") + (first == '"' || first == '\\' ? std::string("\\") : std::string()) +
+                                      first + "\" <[" + std::to_string(multi) + "]>";
+            llama_grammar * g = llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+            if (g == nullptr) {
+                ++st.mismatches;
+                if (st.first.empty()) {
+                    st.first = "diff mixed char/token: grammar failed to init";
+                }
+                report(false, "diff mixed char/token: grammar initializes");
+            } else {
+                int step = 0;
+                mask_state_diff(vocab, g, "diff mixed char/token", step, st);
+                const bool mask_allowed = mask_allows(g, multi);
+                llama_grammar_free(g);
+                llama_grammar * g2 = llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+                const bool accepted = g2 != nullptr && llama_grammar_accept_token_id(g2, multi);
+                llama_grammar_free(g2);
+                report(!mask_allowed && !accepted,
+                       "diff mixed char/token: leftover characters after a char rule reject the token in mask and accept",
+                       "mask_allowed " + std::to_string(mask_allowed) + ", accepted " + std::to_string(accepted));
+            }
+        }
+    }
+
     // UTF-8 split tokens: enter a mid-codepoint grammar state and compare masks there
     {
         llama_token lead_tok = -1;
@@ -565,6 +623,21 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
         llama_grammar * h = init(many);
         report(h == nullptr, "grammar runtime: rejects expansion beyond MAX_GRAMMAR_RULES (9 x {0,2000})");
         llama_grammar_free(h);
+    }
+    {
+        // K chained nullable pairs expand to 2^K stacks in advance_stack; the cap must reject it
+        // quickly instead of stalling the inference loop.
+        std::string exp = "root ::= r0 \"z\"\n";
+        for (int i = 0; i < 24; ++i) {
+            exp += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " r" + std::to_string(i + 1) + "\n";
+        }
+        exp += "r24 ::= \"a\"?\n";
+        llama_grammar * h = init(exp);
+        report(h == nullptr, "grammar runtime: rejects exponential nullable stack expansion (K=24)");
+        llama_grammar_free(h);
+        llama_grammar * ok = init("root ::= \"ok\"");
+        report(ok != nullptr, "grammar runtime: ordinary grammar still initializes after stack-cap rejection");
+        llama_grammar_free(ok);
     }
     {
         // left recursion reachable only through nullable prefixes: B -> D (nullable) and C -> A
@@ -841,6 +914,18 @@ int admission_checks(const constrained_check_ctx & c) {
     expect_chat_400(c, "admission: invalid schema type is rejected",
                     chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"not-a-real-type"})"), false) } }),
                     "unrecognized type");
+    expect_chat_400(c, "admission: schema rejects number minimum constraints",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"number","minimum":10})"), false) } }),
+                    "minimum");
+    expect_chat_400(c, "admission: schema rejects oneOf",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"oneOf":[{"type":"string"},{"type":"integer"}]})"), false) } }),
+                    "oneOf");
+    expect_chat_400(c, "admission: schema rejects pattern combined with enum",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"string","enum":["a"],"pattern":"^a$"})"), false) } }),
+                    "pattern");
+    expect_chat_400(c, "admission: schema rejects exclusiveMinimum overflow",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","exclusiveMinimum":9223372036854775807})"), false) } }),
+                    "exclusiveMinimum");
 
     // stop strings / ignore_eos / reasoning budgets on enforceable output
     expect_chat_400(c, "admission: json_object rejects a non-empty string stop",
@@ -968,6 +1053,35 @@ int admission_checks(const constrained_check_ctx & c) {
     expect_direct_400(c, "admission: direct unanchored pattern is rejected",
                       direct_body({ { "json_schema", json::parse(R"({"type":"string","pattern":"x"})") } }),
                       "pattern");
+    expect_direct_ok(c, "admission: direct json_schema clears a caller-supplied generation_prompt",
+                     direct_body({ { "json_schema", json::parse(R"({"const":true})") }, { "generation_prompt", "true" } }),
+                     [](const task_params & p) {
+                         return p.sampling.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT &&
+                                p.sampling.generation_prompt.empty() && p.chat_parser_params.generation_prompt.empty();
+                     });
+    {
+        const auto prev_fmt = c.opt.reasoning_format;
+        c.opt.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+        expect_chat_400(c, "admission: schema rejects reasoning_format none on a thinking template",
+                        chat_body({ { "response_format", json_schema_rf(schema, false) } }),
+                        "reasoning_format");
+        c.opt.reasoning_format = prev_fmt;
+    }
+    {
+        const auto prev_pure = c.opt.force_pure_content;
+        c.opt.force_pure_content = true;
+        const outcome o = run_chat(c, chat_body({ { "response_format", json_schema_rf(schema, false) } }));
+        bool ok = o.status == 200 && o.has_params;
+        if (ok) {
+            server_grammar::server_slot_grammar sg;
+            std::string err;
+            ok = sg.init(c.vocab, common_grammar_value(o.params.sampling.grammar), o.params.sampling.grammar.type,
+                         o.params.chat_parser_params.generation_prompt, fnfl_token_mask_words(), err);
+        }
+        report(ok, "admission: pure-content schema grammar consumes the template generation prefix",
+               ok ? "" : describe(o));
+        c.opt.force_pure_content = prev_pure;
+    }
     expect_direct_ok(c, "admission: direct empty json_schema means any object",
                      direct_body({ { "json_schema", json::object() } }),
                      [](const task_params & p) {

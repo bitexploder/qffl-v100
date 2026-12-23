@@ -69,6 +69,10 @@ struct llama_grammar_candidate {
     const uint32_t     * code_points;
     llama_partial_utf8   partial_utf8;
     llama_token          id;
+    // false once a character-consuming rule has advanced within this candidate token; a token-ID
+    // rule can only be satisfied at the start of a token, or after the candidate's characters are
+    // exhausted at a token boundary (it then waits for the NEXT token's id)
+    bool                 at_start = true;
 };
 
 using llama_grammar_rule  = std::vector<      llama_grammar_element>;

@@ -41,6 +41,19 @@
 // (parse_alternates + parse_sequence); real grammars nest a handful deep.
 #define MAX_GRAMMAR_GROUP_DEPTH 64
 
+// QFFL: bound on the total number of grammar elements (an element is one char/rule-ref/alt/end).
+// Repetition desugaring copies the preceding elements; without this cap a long literal repeated
+// {2000} would allocate billions of elements before the rule-count check could see it.
+#define MAX_GRAMMAR_ELEMENTS 131072
+
+// QFFL: bound on stack expansion. `llama_grammar_advance_stack` enumerates every way a stack can
+// expand through nullable/alternating rule references; K chained nullable pairs (`r0 ::= r1 r1`,
+// `r1 ::= r2 r2`, ...) produce O(2^K) distinct stacks while passing every parser bound and having
+// no left recursion. Cap the distinct stack states and the work spent in one expansion call, and
+// reject (throw, caught by the C ABI wrapper as nullptr) instead of stalling the inference loop.
+#define MAX_GRAMMAR_STACKS 8192
+#define MAX_GRAMMAR_ADVANCE_STEPS 262144
+
 //
 // helpers
 //
@@ -491,10 +504,11 @@ const char * llama_grammar_parser::parse_sequence(
     const char * pos = src;
     uint64_t n_prev_rules = 1;
 
-    // QFFL: contract for the lambda below: max_times == UINT64_MAX means "no maximum" (the `*`
-    // and `+` desugars pass it explicitly; `{m,n}` passes a parsed bound or UINT64_MAX).
-    auto handle_repetitions = [&](uint64_t min_times, uint64_t max_times) {
-        bool no_max = max_times == UINT64_MAX;
+    // QFFL: contract for the lambda below: has_max == false means "no maximum" (`*` and `+`
+    // desugars); `{m,n}` always passes has_max == true, so an explicit `{0,18446744073709551615}`
+    // is a finite bound that is rejected as oversized rather than aliasing the omitted sentinel.
+    auto handle_repetitions = [&](uint64_t min_times, bool has_max, uint64_t max_times) {
+        const bool no_max = !has_max;
         if (last_sym_start == rule.size()) {
             throw std::runtime_error(std::string("expecting preceding item to */+/?/{ at ") + pos);
         }
@@ -531,6 +545,24 @@ const char * llama_grammar_parser::parse_sequence(
             throw std::runtime_error("number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity");
         }
 
+        // QFFL: bound element expansion before allocating it. Repeating the previous elements
+        // min_times times and synthesizing n_opt trailing rules can each grow the grammar by more
+        // than MAX_GRAMMAR_ELEMENTS; check with division so no product can overflow.
+        const uint64_t min_repeat_extra = min_times > 0 ? min_times - 1 : 0;
+        const uint64_t prev_size = uint64_t(prev_rule.size());
+        if (rule.size() > MAX_GRAMMAR_ELEMENTS ||
+                (prev_size > 0 && min_repeat_extra > MAX_GRAMMAR_ELEMENTS / prev_size) ||
+                (prev_size > 0 && min_repeat_extra * prev_size > MAX_GRAMMAR_ELEMENTS - rule.size())) {
+            throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce the number of repetitions or literal length");
+        }
+        // QFFL: max_times < min_times is rejected at parse time (the "{m,n}" branch throws), so
+        // max_times - min_times below cannot wrap; keep the assertion documenting that.
+        GGML_ASSERT(no_max || max_times >= min_times);
+        const uint64_t n_opt = no_max ? 1 : max_times - min_times;
+        if (n_opt > 0 && (prev_size + 2 > MAX_GRAMMAR_ELEMENTS / n_opt)) {
+            throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce the number of repetitions or literal length");
+        }
+
         if (min_times == 0) {
             rule.resize(last_sym_start);
         } else {
@@ -539,13 +571,11 @@ const char * llama_grammar_parser::parse_sequence(
                 rule.insert(rule.end(), prev_rule.begin(), prev_rule.end());
             }
         }
+        if (rule.size() > MAX_GRAMMAR_ELEMENTS) {
+            throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce the number of repetitions or literal length");
+        }
 
         uint32_t last_rec_rule_id = 0;
-        // QFFL: max_times < min_times is rejected at parse time (the "{m,n}" branch throws), so
-        // max_times - min_times below cannot wrap; keep the assertion documenting that.
-        GGML_ASSERT(no_max || max_times >= min_times);
-        auto n_opt = no_max ? 1 : max_times - min_times;
-
         llama_grammar_rule rec_rule(prev_rule);
         for (uint64_t i = 0; i < n_opt; i++) {
             rec_rule.resize(prev_rule.size());
@@ -560,6 +590,9 @@ const char * llama_grammar_parser::parse_sequence(
         }
         if (n_opt > 0) {
             rule.push_back({LLAMA_GRETYPE_RULE_REF, last_rec_rule_id});
+        }
+        if (rule.size() > MAX_GRAMMAR_ELEMENTS) {
+            throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce the number of repetitions or literal length");
         }
         n_prev_rules *= total_rules;
         GGML_ASSERT(n_prev_rules >= 1);
@@ -577,6 +610,9 @@ const char * llama_grammar_parser::parse_sequence(
                 auto char_pair = parse_char(pos);
                      pos       = char_pair.second;
                 rule.push_back({LLAMA_GRETYPE_CHAR, char_pair.first});
+                if (rule.size() > MAX_GRAMMAR_ELEMENTS) {
+                    throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce literal length");
+                }
             }
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '[') { // char range(s)
@@ -599,6 +635,9 @@ const char * llama_grammar_parser::parse_sequence(
                     : start_type;
 
                 rule.push_back({type, char_pair.first});
+                if (rule.size() > MAX_GRAMMAR_ELEMENTS) {
+                    throw std::runtime_error("grammar expands beyond the maximum number of elements, please reduce char-class length");
+                }
                 if (pos[0] == '-' && pos[1] != ']') {
                     if (!pos[1]) {
                         throw std::runtime_error("unexpected end of input");
@@ -655,13 +694,13 @@ const char * llama_grammar_parser::parse_sequence(
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '*') {
             pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(0, UINT64_MAX);
+            handle_repetitions(0, false, 0);
         } else if (*pos == '+') {
             pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(1, UINT64_MAX);
+            handle_repetitions(1, false, 0);
         } else if (*pos == '?') {
             pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(0, 1);
+            handle_repetitions(0, true, 1);
         } else if (*pos == '{') {
             pos = parse_space(pos + 1, is_nested);
 
@@ -672,7 +711,8 @@ const char * llama_grammar_parser::parse_sequence(
             uint64_t min_times = std::stoull(std::string(pos, int_end - pos));
             pos = parse_space(int_end, is_nested);
 
-            uint64_t max_times = UINT64_MAX; // default: no max limit
+            bool     has_max   = true;
+            uint64_t max_times = 0;
 
             if (*pos == '}') {
                 max_times = min_times;
@@ -684,6 +724,8 @@ const char * llama_grammar_parser::parse_sequence(
                     const char * int_end = parse_int(pos);
                     max_times = std::stoull(std::string(pos, int_end - pos));
                     pos = parse_space(int_end, is_nested);
+                } else {
+                    has_max = false; // "{m,}" has no upper bound
                 }
 
                 if (*pos != '}') {
@@ -696,16 +738,18 @@ const char * llama_grammar_parser::parse_sequence(
             if (min_times > MAX_REPETITION_THRESHOLD) {
                 throw std::runtime_error(std::string("number of repetitions exceeds sane defaults, please reduce the number of repetitions"));
             }
-            if (max_times != UINT64_MAX && max_times > MAX_REPETITION_THRESHOLD) {
+            if (has_max && max_times > MAX_REPETITION_THRESHOLD) {
                 // QFFL: a finite max above the threshold used to be silently clamped to UINT64_MAX
                 // (i.e. treated as unbounded), which turns "{2001,3000}" into "2001 or more".
-                // Reject it instead of changing the meaning of the grammar.
+                // Reject it instead of changing the meaning of the grammar. Because has_max
+                // distinguishes an omitted bound from an explicit one, an explicit
+                // "{0,18446744073709551615}" is rejected here too instead of aliasing the sentinel.
                 throw std::runtime_error(std::string("number of repetitions exceeds sane defaults, please reduce the number of repetitions"));
             }
-            if (max_times < min_times) {
+            if (has_max && max_times < min_times) {
                 throw std::runtime_error(std::string("expecting the upper repetition bound to be >= the lower bound at ") + pos);
             }
-            handle_repetitions(min_times, max_times);
+            handle_repetitions(min_times, has_max, max_times);
         } else {
             break;
         }
@@ -919,8 +963,18 @@ static void llama_grammar_advance_stack(
     };
 
     std::set<llama_grammar_stack, decltype(stack_cmp)> seen(stack_cmp);
+    // QFFL: dedupe outputs through a set too (the previous linear find over new_stacks was
+    // quadratic) and bound both distinct states and work per expansion call.
+    std::set<llama_grammar_stack, decltype(stack_cmp)> new_seen(stack_cmp);
+    for (const auto & existing : new_stacks) {
+        new_seen.insert(existing);
+    }
+    size_t steps = 0;
 
     while (!todo.empty()) {
+        if (++steps > MAX_GRAMMAR_ADVANCE_STEPS || seen.size() > MAX_GRAMMAR_STACKS) {
+            throw std::runtime_error("grammar stack expansion exceeds the maximum size (grammar is too ambiguous)");
+        }
         llama_grammar_stack curr_stack_candidate = std::move(todo.back());
         todo.pop_back();
 
@@ -931,7 +985,10 @@ static void llama_grammar_advance_stack(
         const llama_grammar_stack & curr_stack = *curr_stack_it;
 
         if (curr_stack.empty()) {
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
+            if (new_seen.insert(curr_stack).second) {
+                if (new_stacks.size() >= MAX_GRAMMAR_STACKS) {
+                    throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
+                }
                 new_stacks.emplace_back(curr_stack);
             }
             continue;
@@ -954,6 +1011,9 @@ static void llama_grammar_advance_stack(
                     // if alternate is nonempty, add to stack
                     next_stack.push_back(subpos);
                 }
+                if (todo.size() + seen.size() >= MAX_GRAMMAR_STACKS) {
+                    throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
+                }
                 todo.push_back(std::move(next_stack));
                 while (!llama_grammar_is_end_of_sequence(subpos)) {
                     // scan to end of alternate def
@@ -973,7 +1033,10 @@ static void llama_grammar_advance_stack(
         case LLAMA_GRETYPE_CHAR_ANY:
         case LLAMA_GRETYPE_TOKEN:
         case LLAMA_GRETYPE_TOKEN_NOT:
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
+            if (new_seen.insert(curr_stack).second) {
+                if (new_stacks.size() >= MAX_GRAMMAR_STACKS) {
+                    throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
+                }
                 // only add the stack if it's not a duplicate of one we already have
                 new_stacks.emplace_back(curr_stack);
             }
@@ -1188,7 +1251,10 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
 
     const llama_grammar_element * stack_pos = stack.back();
 
-    // if the top of the stack is a token rule, then we only need to check the token id
+    // if the top of the stack is a token rule, then we only need to check the token id -- but
+    // only at a token boundary. Once char rules have consumed part of the current token, a
+    // token-id rule cannot match the leftover characters of that same token (accept_token
+    // rejects it), so mask and accept agree the token is rejected.
     if (stack_pos->type == LLAMA_GRETYPE_TOKEN || stack_pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
         for (const auto & tok : candidates) {
             if (*tok.code_points == 0) {
@@ -1197,7 +1263,7 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
                 if (tok.partial_utf8.n_remain != 0) {
                     rejects.push_back(tok);
                 }
-            } else if (!llama_grammar_match_token(stack_pos, tok.id)) {
+            } else if (!tok.at_start || !llama_grammar_match_token(stack_pos, tok.id)) {
                 rejects.push_back(tok);
             }
         }
@@ -1216,7 +1282,7 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
                 rejects.push_back(tok);
             }
         } else if (llama_grammar_match_char(stack_pos, *tok.code_points).first) {
-            next_candidates.push_back({ tok.index, tok.code_points + 1, tok.partial_utf8, tok.id });
+            next_candidates.push_back({ tok.index, tok.code_points + 1, tok.partial_utf8, tok.id, false });
         } else {
             rejects.push_back(tok);
         }
@@ -1234,7 +1300,7 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
 
     auto next_rejects = llama_grammar_reject_candidates(rules, next_stacks, next_candidates);
     for (const auto & tok : next_rejects) {
-        rejects.push_back({ tok.index, tok.code_points - 1, tok.partial_utf8, tok.id });
+        rejects.push_back({ tok.index, tok.code_points - 1, tok.partial_utf8, tok.id, tok.at_start });
     }
 
     return rejects;
@@ -2137,7 +2203,7 @@ static bool llama_grammar_stack_top_is_token(const llama_grammar_stack * s) {
 }
 
 static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
-        const std::vector<const llama_grammar_stack *> & stacks) {
+        const std::vector<const llama_grammar_stack *> & stacks, bool token_boundary) {
     const auto & n = ctx.cache.trie_nodes[node];
 
     // pieces whose code points end at this node take the exhausted-piece test
@@ -2163,12 +2229,15 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
         }
     }
 
-    // token-topped stacks judge pieces by token id alone, per piece
+    // token-topped stacks judge pieces by token id alone, per piece -- only at a token boundary
+    // (the start of the piece); a token top reached after char consumption rejects leftover chars
     bool token_tops = false;
-    for (const auto * s : stacks) {
-        if (llama_grammar_stack_top_is_token(s)) {
-            token_tops = true;
-            break;
+    if (token_boundary) {
+        for (const auto * s : stacks) {
+            if (llama_grammar_stack_top_is_token(s)) {
+                token_tops = true;
+                break;
+            }
         }
     }
 
@@ -2213,7 +2282,7 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
         }
 
         if (!next.empty()) {
-            llama_grammar_walk(ctx, child, next);
+            llama_grammar_walk(ctx, child, next, false);
         }
         ctx.set_release(next_idx);
     }
@@ -2594,7 +2663,7 @@ bool llama_grammar_mask(const struct llama_grammar * grammar, uint32_t * words, 
             for (const auto & stack : grammar->stacks) {
                 root_set.push_back(&stack);
             }
-            llama_grammar_walk(ctx, 0, root_set);
+            llama_grammar_walk(ctx, 0, root_set, true);
         } else if (grammar->partial_utf8.n_remain == 0) {
             // fast path, insurance fallback: some stack shape the walk does not handle. No such
             // shape is known to be producible (advance_stack never leaves a rule reference or an

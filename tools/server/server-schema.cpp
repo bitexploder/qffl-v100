@@ -582,6 +582,14 @@ task_params eval_llama_cmpl_schema(
         grammar_nonempty && server_grammar::server_slot_grammar::is_enforceable(grammar_type, params.sampling.grammar_lazy);
     if (enforceable_grammar) {
         const bool from_chat = data.contains("__qffl_internal_grammar_type");
+        if (!from_chat) {
+            // A raw /completion request may send its own generation_prompt; it must not be
+            // prefilled into the grammar ({"const": true} + generation_prompt "true" would
+            // complete the grammar before the first generated token). Only the chat template's
+            // internal generation prompt is trusted for prefill.
+            params.chat_parser_params.generation_prompt.clear();
+            params.sampling.generation_prompt.clear();
+        }
         bool nonempty_antiprompt = false;
         for (const auto & word : params.antiprompt) {
             if (!word.empty()) {

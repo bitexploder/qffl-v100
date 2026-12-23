@@ -1327,7 +1327,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         // prompt/generation_prompt/format/parser, so without this the schema/grammar the caller asked
         // for would be silently dropped (the autoparser never runs on this path to set data.grammar)
         if (!inputs.json_schema.empty()) {
-            data.grammar      = json_schema_to_grammar(json::parse(inputs.json_schema), /*force_gbnf=*/true);
+            // The grammar is prefilled with data.generation_prompt (OUTPUT_FORMAT), so its root must
+            // consume that trusted template prefix before the JSON schema, matching the parser.
+            const auto schema_json = json::parse(inputs.json_schema);
+            data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+                const auto doc   = common_chat_schema_from_json(schema_json);
+                const auto inner = builder.add_schema("schema", *doc.root);
+                builder.add_rule("root", gbnf_format_literal(data.generation_prompt) + " " + inner);
+            });
             data.grammar_lazy = false;
         } else if (!inputs.grammar.empty()) {
             data.grammar      = inputs.grammar;
