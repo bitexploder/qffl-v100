@@ -786,6 +786,25 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
                "mask failed " + std::to_string(mask_failed) + ", accept failed " + std::to_string(accept_failed) +
                    ", ms " + std::to_string(ms));
         llama_grammar_free(h);
+
+        // Each named ID selects a different small branch plus the same expensive TOKEN_NOT
+        // closure. No individual batch exceeds its cap, but the sweep as a whole must stop.
+        root = "root ::= ";
+        for (int id = 1; id <= 1000; ++id) {
+            root += "<[" + std::to_string(id) + "]> \"a\" | ";
+        }
+        root += "!<[1]> r0 \"z\"";
+        exp.replace(0, exp.find('\n'), root);
+        const auto sweep_start = std::chrono::steady_clock::now();
+        h = init(exp);
+        const bool sweep_failed = h && !llama_grammar_mask(h, words.data(), words.size());
+        const auto sweep_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - sweep_start).count();
+        report(sweep_failed && sweep_ms < 2000,
+               "grammar runtime: K=11 1000 named IDs hit cumulative token sweep limit within 2s",
+               "init " + std::to_string(h != nullptr) + ", mask failed " + std::to_string(sweep_failed) +
+                   ", ms " + std::to_string(sweep_ms));
+        llama_grammar_free(h);
     }
     {
         // left recursion reachable only through nullable prefixes: B -> D (nullable) and C -> A

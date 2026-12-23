@@ -2239,6 +2239,7 @@ static void llama_grammar_walk_token_sweep(llama_grammar_walk_ctx & ctx,
     enum verdict { unknown, unmatched, allowed, over_limit };
     std::map<uint32_t, verdict> named;
     verdict other = unknown;
+    size_t sweep_states = 0;
     for (const auto * s : tops) {
         named.emplace(s->back()->value, unknown);
     }
@@ -2260,6 +2261,12 @@ static void llama_grammar_walk_token_sweep(llama_grammar_walk_ctx & ctx,
                 }
             } catch (const std::runtime_error &) {
                 result = over_limit;
+            }
+            // Charge each distinct matching set once, including work before a per-ID failure.
+            // Exhausting the sweep budget invalidates the whole mask, not just this ID.
+            sweep_states += seen.size();
+            if (sweep_states > MAX_GRAMMAR_ADVANCE_STEPS) {
+                throw std::runtime_error("grammar token sweep exceeds the cumulative expansion limit");
             }
         }
         if (result == allowed) {
