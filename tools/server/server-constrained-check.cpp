@@ -616,6 +616,9 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
     const auto init = [&](const std::string & gbnf) {
         return llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
     };
+    const auto bit_set = [](const std::vector<uint32_t> & words, llama_token t) {
+        return ((words[(size_t) t >> 5] >> (t & 31)) & 1u) != 0;
+    };
 
     // malformed / resource-exhausting grammars are rejected as nullptr
     const char * const malformed[] = {
@@ -747,13 +750,31 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
                "grammar runtime: K=11 five token-ID branches mask and accept both allow x");
         llama_grammar_free(h);
 
+        std::vector<uint32_t> words((size_t(llama_vocab_n_tokens(vocab)) + 31) / 32);
+        if (x.size() == 1) {
+            for (char suffix = 'g'; suffix <= 'k'; ++suffix) {
+                root += " | <[" + std::to_string(x[0]) + "]> r0 \"" + suffix + "\"";
+            }
+            exp.replace(0, exp.find('\n'), root);
+        }
+        const auto token_start = std::chrono::steady_clock::now();
+        h = x.size() == 1 ? init(exp) : nullptr;
+        const bool masked = h && llama_grammar_mask(h, words.data(), words.size()) && !bit_set(words, x[0]);
+        const bool rejected = h && !llama_grammar_accept_token_id(h, x[0]);
+        const auto token_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - token_start).count();
+        report(masked && rejected && token_ms < 2000,
+               "grammar runtime: K=11 ten token-ID branches mask and accept both reject x within 2s",
+               "masked " + std::to_string(masked) + ", rejected " + std::to_string(rejected) +
+                   ", ms " + std::to_string(token_ms));
+        llama_grammar_free(h);
+
         // Each branch fits the per-call limit, but the combined expansion must stop early.
         root = "root ::= \"x\" r0 \"b\"";
         for (int i = 1; i < 1000; ++i) {
             root += " | \"x\" r0 \"b\"";
         }
         exp.replace(0, exp.find('\n'), root);
-        std::vector<uint32_t> words((size_t(llama_vocab_n_tokens(vocab)) + 31) / 32);
         const auto t0 = std::chrono::steady_clock::now();
         h = init(exp);
         const bool mask_failed = h && !llama_grammar_mask(h, words.data(), words.size());
@@ -790,9 +811,6 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
     // mask contract: exact bit meanings, deterministic recompute, EOG only at completion, zero tail
     const auto token_ids = [&](const std::string & text) {
         return common_tokenize(vocab, text, /* add_special */ false, /* parse_special */ false);
-    };
-    const auto bit_set = [](const std::vector<uint32_t> & words, llama_token t) {
-        return ((words[(size_t) t >> 5] >> (t & 31)) & 1u) != 0;
     };
     const int32_t n_tokens = llama_vocab_n_tokens(vocab);
     const size_t  n_words  = (size_t(n_tokens) + 31) / 32;

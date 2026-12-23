@@ -1700,6 +1700,15 @@ void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string 
     }
 }
 
+static void llama_grammar_advance_token_top(const llama_grammar_rules & rules, const llama_grammar_stack & stack,
+        llama_grammar_stacks & next, llama_grammar_stack_set & seen) {
+    llama_grammar_stack after(stack.begin(), stack.end() - 1);
+    if (!llama_grammar_is_end_of_sequence(stack.back() + 1)) {
+        after.push_back(stack.back() + 1);
+    }
+    llama_grammar_advance_stack(rules, after, next, seen);
+}
+
 void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token token, const std::string & piece) {
     // Note terminating 0 in decoded string
     const auto   decoded     = decode_utf8(piece, grammar.partial_utf8);
@@ -1742,11 +1751,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
 
         if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
             if (llama_grammar_match_token(pos, token)) {
-                llama_grammar_stack new_stack(stack.begin(), stack.end() - 1);
-                if (!llama_grammar_is_end_of_sequence(pos + 1)) {
-                    new_stack.push_back(pos + 1);
-                }
-                llama_grammar_advance_stack(grammar.rules, new_stack, stacks_new, stacks_new_seen);
+                llama_grammar_advance_token_top(grammar.rules, stack, stacks_new, stacks_new_seen);
             }
         }
     }
@@ -2184,8 +2189,7 @@ struct llama_grammar_walk_ctx {
 
     // when non-null, only the pieces at these sorted positions still need a verdict from the
     // walk (the others were certified allowed by a self-looping stack and already have their
-    // bits set); a subtree with no pending position is skipped -- unless a token-topped stack is
-    // live, whose id-based acceptance the certify pass does not cover
+    // bits set); a subtree with no pending position is skipped. Token tops run separately.
     const std::vector<uint32_t> * pending = nullptr;
 
     llama_grammar_walk_ctx(const llama_grammar_rules & r, const llama_grammar_piece_cache & c, uint32_t * w)
@@ -2228,30 +2232,46 @@ static const llama_grammar_stacks & llama_grammar_walk_next(
     return entry.first->second;
 }
 
-// set the bit of every piece in a trie subtree whose token id matches the token element (a
-// token-topped stack accepts a piece on id alone). Only called on the children of the node whose
-// stack set holds the token top: pieces that end at that node itself take the exhausted-piece
-// test instead.
-static void llama_grammar_walk_token_sweep(llama_grammar_walk_ctx & ctx, uint32_t node, const llama_grammar_element * pos) {
-    const auto & n = ctx.cache.trie_nodes[node];
-
-    for (uint32_t p = n.pos_lo; p < n.pos_lo + n.end_count; p++) {
-        if (llama_grammar_match_token(pos, llama_token(ctx.cache.sorted_ids[p]))) {
-            ctx.set_bit(llama_token(ctx.cache.sorted_ids[p]));
+// Each ID named by TOKEN or TOKEN_NOT selects a distinct set of matching root stacks.
+// All other IDs select exactly the same TOKEN_NOT stacks, so expand that batch just once.
+static void llama_grammar_walk_token_sweep(llama_grammar_walk_ctx & ctx,
+        const std::vector<const llama_grammar_stack *> & tops) {
+    enum verdict { unknown, unmatched, allowed, over_limit };
+    std::map<uint32_t, verdict> named;
+    verdict other = unknown;
+    for (const auto * s : tops) {
+        named.emplace(s->back()->value, unknown);
+    }
+    // Only valid pieces, including incomplete lead bytes. Run after the character walk so
+    // a failed token batch also vetoes any bit set by a parallel character path.
+    for (uint32_t id : ctx.cache.sorted_ids) {
+        auto it = named.find(id);
+        verdict & result = it == named.end() ? other : it->second;
+        if (result == unknown) {
+            llama_grammar_stacks next;
+            llama_grammar_stack_set seen;
+            result = unmatched;
+            try {
+                for (const auto * s : tops) {
+                    if (llama_grammar_match_token(s->back(), llama_token(id))) {
+                        llama_grammar_advance_token_top(ctx.rules, *s, next, seen);
+                        result = allowed;
+                    }
+                }
+            } catch (const std::runtime_error &) {
+                result = over_limit;
+            }
+        }
+        if (result == allowed) {
+            ctx.set_bit(llama_token(id));
+        } else if (result == over_limit) {
+            ctx.words[id >> 5] &= ~(1u << (id & 31));
         }
     }
-    for (uint32_t ci = n.first_child; ci < n.first_child + n.n_children; ci++) {
-        llama_grammar_walk_token_sweep(ctx, ctx.cache.trie_children[ci].node, pos);
-    }
-}
-
-static bool llama_grammar_stack_top_is_token(const llama_grammar_stack * s) {
-    return !s->empty() &&
-        (s->back()->type == LLAMA_GRETYPE_TOKEN || s->back()->type == LLAMA_GRETYPE_TOKEN_NOT);
 }
 
 static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
-        const std::vector<const llama_grammar_stack *> & stacks, bool token_boundary) {
+        const std::vector<const llama_grammar_stack *> & stacks) {
     const auto & n = ctx.cache.trie_nodes[node];
 
     // pieces whose code points end at this node take the exhausted-piece test
@@ -2259,41 +2279,15 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
         const llama_partial_utf8 & partial = ctx.cache.partials[p];
         const llama_token           tok_id = llama_token(ctx.cache.sorted_ids[p]);
         if (partial.n_remain == 0) {
-            // every stack shape accepts an exhausted, complete piece, except that a token rule
-            // at the token boundary only accepts tokens whose id it matches
-            bool accepted = false;
-            for (const auto * s : stacks) {
-                if (s->empty()) {
-                    accepted = true;
-                } else {
-                    const llama_grammar_element * top = s->back();
-                    if (!token_boundary ||
-                            (top->type != LLAMA_GRETYPE_TOKEN && top->type != LLAMA_GRETYPE_TOKEN_NOT) ||
-                            llama_grammar_match_token(top, tok_id)) {
-                        accepted = true;
-                    }
-                }
-                if (accepted) {
-                    break;
-                }
-            }
-            if (accepted) {
-                ctx.set_bit(tok_id);
-            }
+            // Root token rules are handled separately. Every remaining stack accepts an
+            // exhausted piece, including a token rule reached just at the end of the piece.
+            ctx.set_bit(tok_id);
             continue;
         }
-        // a piece that ends mid-code point is accepted by a token-topped stack at the token
-        // boundary whose token id matches, or by a char-topped stack whose char test the pending
-        // bytes could still satisfy
+        // A partial code point must still be able to satisfy the next character test.
         for (const auto * s : stacks) {
             if (!s->empty()) {
                 const llama_grammar_element * top = s->back();
-                if (token_boundary &&
-                        (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) &&
-                        llama_grammar_match_token(top, tok_id)) {
-                    ctx.set_bit(tok_id);
-                    break;
-                }
                 if ((top->type == LLAMA_GRETYPE_CHAR || top->type == LLAMA_GRETYPE_CHAR_NOT ||
                         top->type == LLAMA_GRETYPE_CHAR_ANY) &&
                         llama_grammar_match_partial_char(top, partial)) {
@@ -2304,29 +2298,11 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
         }
     }
 
-    // token-topped stacks judge pieces by token id alone, per piece -- only at a token boundary
-    // (the start of the piece); a token top reached after char consumption rejects leftover chars
-    bool token_tops = false;
-    if (token_boundary) {
-        for (const auto * s : stacks) {
-            if (llama_grammar_stack_top_is_token(s)) {
-                token_tops = true;
-                break;
-            }
-        }
-    }
-
     for (uint32_t ci = n.first_child; ci < n.first_child + n.n_children; ci++) {
         const auto & ch    = ctx.cache.trie_children[ci];
         const uint32_t child = ch.node;
 
-        if (token_tops) {
-            for (const auto * s : stacks) {
-                if (llama_grammar_stack_top_is_token(s)) {
-                    llama_grammar_walk_token_sweep(ctx, child, s->back());
-                }
-            }
-        } else if (ctx.pending) {
+        if (ctx.pending) {
             // every piece under the child already has its verdict (certified allowed, bit set):
             // skip the subtree
             const auto & cn = ctx.cache.trie_nodes[child];
@@ -2347,7 +2323,7 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
             }
             const llama_grammar_element * top = s->back();
             if (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) {
-                continue; // handled by the token sweep above
+                continue; // a token rule cannot consume leftover characters
             }
             const auto match = llama_grammar_match_char(top, ch.cp);
             if (!match.first) {
@@ -2372,7 +2348,7 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
             next.push_back(&t);
         }
         if (!next.empty()) {
-            llama_grammar_walk(ctx, child, next, false);
+            llama_grammar_walk(ctx, child, next);
         }
         ctx.set_release(next_idx);
     }
@@ -2751,11 +2727,22 @@ bool llama_grammar_mask(const struct llama_grammar * grammar, uint32_t * words, 
             llama_grammar_walk_ctx ctx(grammar->rules, *cache, words);
             ctx.pending = self_loops.empty() ? nullptr : &pending;
             std::vector<const llama_grammar_stack *> root_set;
+            std::vector<const llama_grammar_stack *> token_tops;
             root_set.reserve(grammar->stacks.size());
             for (const auto & stack : grammar->stacks) {
-                root_set.push_back(&stack);
+                if (!stack.empty() && (stack.back()->type == LLAMA_GRETYPE_TOKEN ||
+                                       stack.back()->type == LLAMA_GRETYPE_TOKEN_NOT)) {
+                    token_tops.push_back(&stack);
+                } else {
+                    root_set.push_back(&stack);
+                }
             }
-            llama_grammar_walk(ctx, 0, root_set, true);
+            if (!root_set.empty()) {
+                llama_grammar_walk(ctx, 0, root_set);
+            }
+            if (!token_tops.empty()) {
+                llama_grammar_walk_token_sweep(ctx, token_tops);
+            }
         } else if (grammar->partial_utf8.n_remain == 0) {
             // fast path, insurance fallback: some stack shape the walk does not handle. No such
             // shape is known to be producible (advance_stack never leaves a rule reference or an
