@@ -4,6 +4,7 @@
 #include "log.h"
 #include "server-grammar.h"
 
+#include <algorithm>
 
 namespace server_schema {
 
@@ -561,7 +562,7 @@ task_params eval_llama_cmpl_schema(
     // (team qffl-rework, task_mxznoiga_003d_dc632i, item C) Admission for enforceable grammars:
     //   * OUTPUT_FORMAT/USER grammar with grammar_lazy=true is refused (Phase 1 only enforces
     //     non-lazy OUTPUT_FORMAT/USER; lazy would run silently unenforced).
-    //   * A client-supplied stop string (direct /completion: params.antiprompt; on the chat path
+    //   * A client-supplied stop string (direct /completion: request stop field; on the chat path
     //     user stops were already refused and template additional_stops are allowed) is refused
     //     because it can truncate grammar output.
     //   * ignore_eos is refused (the grammar would never finish).
@@ -590,16 +591,15 @@ task_params eval_llama_cmpl_schema(
             params.chat_parser_params.generation_prompt.clear();
             params.sampling.generation_prompt.clear();
         }
-        bool nonempty_antiprompt = false;
-        for (const auto & word : params.antiprompt) {
-            if (!word.empty()) {
-                nonempty_antiprompt = true;
-                break;
+        if (!from_chat && data.contains("stop")) {
+            const auto & stop = data.at("stop");
+            const auto nonempty = [](const json & word) {
+                return word.is_string() && !word.get<std::string>().empty();
+            };
+            if (nonempty(stop) || (stop.is_array() && std::any_of(stop.begin(), stop.end(), nonempty))) {
+                throw std::invalid_argument(
+                    "Custom stop sequences are not supported with grammar-constrained output");
             }
-        }
-        if (!from_chat && nonempty_antiprompt) {
-            throw std::invalid_argument(
-                "Custom stop sequences are not supported with grammar-constrained output");
         }
         // Template stops were already cleared by server-common; the stop field handler falls back
         // to CLI --reverse-prompt defaults when the request's stop is empty, so clear those too for

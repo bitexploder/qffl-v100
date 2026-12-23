@@ -1148,6 +1148,12 @@ static void validate_supported_schema(const common_json & schema, const std::str
             fail(std::string("\"") + key + "\" is only supported for type \"string\"");
         }
     }
+    if (has("minimum") && has("exclusiveMinimum")) {
+        fail("\"minimum\" cannot be combined with \"exclusiveMinimum\"");
+    }
+    if (has("maximum") && has("exclusiveMaximum")) {
+        fail("\"maximum\" cannot be combined with \"exclusiveMaximum\"");
+    }
     for (const char * key : { "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum" }) {
         if (has(key) && type != "integer") {
             fail(std::string("\"") + key + "\" is only supported for type \"integer\"");

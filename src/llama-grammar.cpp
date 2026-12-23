@@ -970,15 +970,8 @@ using llama_grammar_stack_set = std::set<llama_grammar_stack, llama_grammar_stac
 // transforms a grammar pushdown stack into N possible stacks, all ending
 // at a character range (terminal element).
 //
-// `new_seen` is owned by the caller and persists across every call that appends into the same
-// new_stacks. It holds every stack this batch has *visited* -- the intermediate rule-ref-topped
-// stacks as well as the terminal ones -- and every terminal stack in it is also in new_stacks.
-// The expansion of a stack is a deterministic function of the stack alone and each call runs it
-// to completion (or throws), so a stack already in new_seen has its whole closure in new_stacks
-// already and is skipped. Each distinct stack expands once per batch. Previously each of the
-// 2^K optional positions could re-expand all later positions on every accepted character.
-//
-// Bound the shared visited set as well as the pending work, including intermediate states.
+// Match the mask walk's per-starting-stack closure limit. Only terminal outputs are deduplicated
+// across calls into the same new_stacks.
 static void llama_grammar_advance_stack(
         const llama_grammar_rules  & rules,
         const llama_grammar_stack  & stack,
@@ -986,6 +979,7 @@ static void llama_grammar_advance_stack(
         llama_grammar_stack_set & new_seen) {
     std::vector<llama_grammar_stack> todo;
     todo.push_back(stack);
+    llama_grammar_stack_set visited;
 
     size_t steps = 0;
 
@@ -996,16 +990,19 @@ static void llama_grammar_advance_stack(
         llama_grammar_stack curr_stack_candidate = std::move(todo.back());
         todo.pop_back();
 
-        auto [curr_stack_it, inserted] = new_seen.insert(std::move(curr_stack_candidate));
+        auto [curr_stack_it, inserted] = visited.insert(std::move(curr_stack_candidate));
         if (!inserted) {
             continue;
         }
-        if (new_seen.size() > MAX_GRAMMAR_STACKS) {
+        if (visited.size() > MAX_GRAMMAR_STACKS) {
             throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
         }
         const llama_grammar_stack & curr_stack = *curr_stack_it;
 
         if (curr_stack.empty()) {
+            if (!new_seen.insert(curr_stack).second) {
+                continue;
+            }
             if (new_stacks.size() >= MAX_GRAMMAR_STACKS) {
                 throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
             }
@@ -1029,8 +1026,15 @@ static void llama_grammar_advance_stack(
                 if (!llama_grammar_is_end_of_sequence(subpos)) {
                     // if alternate is nonempty, add to stack
                     next_stack.push_back(subpos);
+                    // A terminal at the very start of a rule can only have been emitted by
+                    // entering that rule with this same return stack. Its other alternatives
+                    // (including an optional's empty suffix) are already queued or emitted.
+                    if (subpos == rules[rule_id].data() && subpos->type != LLAMA_GRETYPE_RULE_REF &&
+                            new_seen.count(next_stack)) {
+                        break;
+                    }
                 }
-                if (todo.size() + new_seen.size() >= MAX_GRAMMAR_STACKS) {
+                if (todo.size() + visited.size() >= MAX_GRAMMAR_STACKS) {
                     throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
                 }
                 todo.push_back(std::move(next_stack));
@@ -1052,7 +1056,9 @@ static void llama_grammar_advance_stack(
         case LLAMA_GRETYPE_CHAR_ANY:
         case LLAMA_GRETYPE_TOKEN:
         case LLAMA_GRETYPE_TOKEN_NOT:
-            // new_seen already deduplicated it (the insert above), so this is a new output
+            if (!new_seen.insert(curr_stack).second) {
+                break;
+            }
             if (new_stacks.size() >= MAX_GRAMMAR_STACKS) {
                 throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
             }
@@ -1713,7 +1719,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
     stacks_new.reserve(grammar.stacks.size());
     llama_grammar_stack_set stacks_new_seen;
 
-    // Advance all character paths together, sharing the nullable closure for each code point.
+    // Advance all character paths together, deduplicating terminal outputs for each code point.
     // Whole-token matches bypass this loop and join only at the final token boundary.
     llama_grammar_stacks chars;
     for (auto it = code_points.begin(), end = code_points.end() - 1; it != end; ++it) {
@@ -1745,12 +1751,19 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 }
                 llama_grammar_advance_stack(grammar.rules, new_stack, stacks_new, stacks_new_seen);
             }
-        } else if (code_points.size() == 1 && stacks_new_seen.insert(stack).second) {
-            // An incomplete lead byte has not consumed a character yet.
-            if (stacks_new_seen.size() > MAX_GRAMMAR_STACKS) {
-                throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
+        }
+    }
+    // Carry incomplete character paths only after expansion: they are not evidence that a
+    // rule was entered during this batch.
+    if (code_points.size() == 1) {
+        for (const auto & stack : grammar.stacks) {
+            if (!stack.empty() && stack.back()->type != LLAMA_GRETYPE_TOKEN &&
+                    stack.back()->type != LLAMA_GRETYPE_TOKEN_NOT && stacks_new_seen.insert(stack).second) {
+                if (stacks_new_seen.size() > MAX_GRAMMAR_STACKS) {
+                    throw std::runtime_error("grammar stack expansion exceeds the maximum number of stacks");
+                }
+                stacks_new.emplace_back(stack);
             }
-            stacks_new.emplace_back(stack);
         }
     }
 
@@ -2158,14 +2171,17 @@ static bool llama_grammar_stack_self_loop(const llama_grammar_rules & rules, con
 // node, the set of stacks reachable from some starting stack through the node's prefix; fusing is
 // sound because acceptance is an existential over the starting stacks and distributes over the
 // prefix decomposition of a piece.
+// Above this width, materializing a separate nullable suffix for every stack can cost
+// quadratic space. Instead accumulate distinct terminal outputs per trie edge, as in accept.
+static constexpr size_t grammar_walk_batch_threshold = 32;
+
 struct llama_grammar_walk_ctx {
     const llama_grammar_rules       & rules;
     const llama_grammar_piece_cache & cache;
     uint32_t                        * words;
 
-    // per-walk memo of advance_stack results keyed by stack value; a deque so references stay
-    // valid while it grows
-    std::deque<std::pair<llama_grammar_stack, llama_grammar_stacks>> next_cache;
+    // Per-walk memo for narrow sets. References stay valid while the map grows.
+    std::map<llama_grammar_stack, llama_grammar_stacks, llama_grammar_stack_less> next_cache;
 
     // freelist of stack-pointer sets for the DFS (the depth-first recursion holds at most one
     // set per level alive, so the pool stays small and steady state allocates nothing); a deque
@@ -2207,26 +2223,16 @@ struct llama_grammar_walk_ctx {
 // not depend on which code point matched, so it is memoized per stack for the whole walk.
 static const llama_grammar_stacks & llama_grammar_walk_next(
         llama_grammar_walk_ctx & ctx, const llama_grammar_stack & stack) {
-    for (const auto & entry : ctx.next_cache) {
-        if (entry.first == stack) {
-            return entry.second;
+    auto entry = ctx.next_cache.try_emplace(stack);
+    if (entry.second) {
+        const auto * after = llama_grammar_match_char(stack.back(), 0).second;
+        llama_grammar_stack stack_after(stack.begin(), stack.end() - 1);
+        if (!llama_grammar_is_end_of_sequence(after)) {
+            stack_after.push_back(after);
         }
+        llama_grammar_advance_stack(ctx.rules, stack_after, entry.first->second);
     }
-
-    const llama_grammar_element * stack_pos = stack.back();
-
-    const auto * stack_pos_after = llama_grammar_match_char(stack_pos, 0).second;
-
-    // update top of stack to next element, if any (same as reject_candidates_for_stack)
-    llama_grammar_stack stack_after(stack.begin(), stack.end() - 1);
-    if (!llama_grammar_is_end_of_sequence(stack_pos_after)) {
-        stack_after.push_back(stack_pos_after);
-    }
-    llama_grammar_stacks next_stacks;
-    llama_grammar_advance_stack(ctx.rules, stack_after, next_stacks);
-
-    ctx.next_cache.emplace_back(stack, std::move(next_stacks));
-    return ctx.next_cache.back().second;
+    return entry.first->second;
 }
 
 // set the bit of every piece in a trie subtree whose token id matches the token element (a
@@ -2340,6 +2346,8 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
         // char-topped stacks advance through the child's code point
         const size_t next_idx = ctx.set_acquire();
         auto & next = ctx.set_pool[next_idx];
+        llama_grammar_stacks batch;
+        llama_grammar_stack_set outputs;
         for (const auto * s : stacks) {
             if (s->empty()) {
                 continue; // an empty stack rejects any piece with more code points
@@ -2348,15 +2356,28 @@ static void llama_grammar_walk(llama_grammar_walk_ctx & ctx, uint32_t node,
             if (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) {
                 continue; // handled by the token sweep above
             }
-            if (llama_grammar_match_char(top, ch.cp).first) {
+            const auto match = llama_grammar_match_char(top, ch.cp);
+            if (!match.first) {
+                continue;
+            }
+            if (stacks.size() > grammar_walk_batch_threshold) {
+                llama_grammar_stack after(s->begin(), s->end() - 1);
+                if (!llama_grammar_is_end_of_sequence(match.second)) {
+                    after.push_back(match.second);
+                }
+                llama_grammar_advance_stack(ctx.rules, after, batch, outputs);
+            } else {
                 for (const auto & t : llama_grammar_walk_next(ctx, *s)) {
-                    if (std::find(next.begin(), next.end(), &t) == next.end()) {
+                    if (outputs.insert(t).second) {
                         next.push_back(&t);
                     }
                 }
             }
         }
 
+        for (const auto & t : batch) {
+            next.push_back(&t);
+        }
         if (!next.empty()) {
             llama_grammar_walk(ctx, child, next, false);
         }
@@ -2601,7 +2622,9 @@ bool llama_grammar_mask(const struct llama_grammar * grammar, uint32_t * words, 
                     top->type != LLAMA_GRETYPE_CHAR_ANY) {
                 continue; // token-topped stacks are handled by the walk's token pass
             }
-            if (!llama_grammar_stack_self_loop(grammar->rules, stack)) {
+            // Certification is optional; don't re-expand every suffix before the batched walk.
+            if (grammar->stacks.size() > grammar_walk_batch_threshold ||
+                    !llama_grammar_stack_self_loop(grammar->rules, stack)) {
                 continue;
             }
             stack_analysis sa;

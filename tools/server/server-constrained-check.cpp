@@ -701,18 +701,32 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
         exp += "r11 ::= \"a\"?\n";
         llama_grammar * h = init(exp);
         int accepted = 0;
+        int masks = 0;
         if (h != nullptr) {
             const auto atoks = common_tokenize(vocab, "a", false, false);
-            while (accepted < 4 && atoks.size() == 1 && llama_grammar_accept_token_id(h, atoks[0])) {
+            while (atoks.size() == 1 && mask_allows(h, atoks[0])) {
+                ++masks;
+                if (accepted == 4 || !llama_grammar_accept_token_id(h, atoks[0])) {
+                    break;
+                }
                 ++accepted;
             }
         }
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
-        report(h != nullptr && accepted == 4 && ms < 2000,
-               "grammar runtime: K=11 stack chain initializes and accepts tokens within 2s",
+        report(h != nullptr && accepted == 4 && masks == 5 && ms < 2000,
+               "grammar runtime: K=11 stack chain initializes, masks and accepts tokens within 2s",
                "ok " + std::to_string(h != nullptr) + ", accepted " + std::to_string(accepted) +
-                   ", ms " + std::to_string(ms));
+                   ", masks " + std::to_string(masks) + ", ms " + std::to_string(ms));
+        llama_grammar_free(h);
+
+        // Each branch fits the closure cap independently, but their intermediate states
+        // together exceed it. The mask and accept must use the same per-branch limit.
+        exp.replace(0, exp.find('\n'), "root ::= \"x\" r0 \"z\" | \"x\" r0 \"y\"");
+        h = init(exp);
+        const auto x = common_tokenize(vocab, "x", false, false);
+        report(h && x.size() == 1 && mask_allows(h, x[0]) && llama_grammar_accept_token_id(h, x[0]),
+               "grammar runtime: K=11 two-branch mask and accept both allow x");
         llama_grammar_free(h);
     }
     {
@@ -1002,6 +1016,12 @@ int admission_checks(const constrained_check_ctx & c) {
     expect_chat_400(c, "admission: schema rejects exclusiveMinimum overflow",
                     chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","exclusiveMinimum":9223372036854775807})"), false) } }),
                     "exclusiveMinimum");
+    expect_chat_400(c, "admission: schema rejects minimum with exclusiveMinimum",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","minimum":5,"exclusiveMinimum":1})"), false) } }),
+                    "exclusiveMinimum");
+    expect_chat_400(c, "admission: schema rejects maximum with exclusiveMaximum",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","maximum":5,"exclusiveMaximum":9})"), false) } }),
+                    "exclusiveMaximum");
     expect_chat_400(c, "admission: schema rejects pattern combined with minLength",
                     chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"string","pattern":"^a+$","minLength":2})"), false) } }),
                     "pattern");
@@ -1024,6 +1044,12 @@ int admission_checks(const constrained_check_ctx & c) {
             ok = false;
         }
         report(ok, "admission: enforceable grammar clears CLI/template antiprompts");
+        const constrained_check_ctx direct{ c.vocab, base, c.logit_bias_eog, c.opt };
+        expect_direct_ok(direct, "admission: direct grammar clears inherited CLI antiprompt",
+                         direct_body({ { "grammar", "root ::= \"x\"" } }),
+                         [](const task_params & p) { return !p.sampling.grammar.empty() && p.antiprompt.empty(); });
+        expect_direct_400(direct, "admission: direct grammar still rejects explicit stop with CLI antiprompt",
+                          direct_body({ { "grammar", "root ::= \"x\"" }, { "stop", "x" } }), "stop");
     }
 
     // stop strings / ignore_eos / reasoning budgets on enforceable output
