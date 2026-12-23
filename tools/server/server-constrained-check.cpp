@@ -693,40 +693,58 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
     {
         // A chain just under the stack cap (K=11) must initialize and accept tokens promptly:
         // no quadratic set rebuild per stack/handoff call.
-        const auto t0 = std::chrono::steady_clock::now();
         std::string exp = "root ::= r0 \"z\"\n";
         for (int i = 0; i < 11; ++i) {
             exp += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " r" + std::to_string(i + 1) + "\n";
         }
-        exp += "r11 ::= \"a\"?\n";
-        llama_grammar * h = init(exp);
-        int accepted = 0;
-        int masks = 0;
-        if (h != nullptr) {
-            const auto atoks = common_tokenize(vocab, "a", false, false);
-            while (atoks.size() == 1 && mask_allows(h, atoks[0])) {
-                ++masks;
-                if (accepted == 4 || !llama_grammar_accept_token_id(h, atoks[0])) {
-                    break;
+        for (const std::string leaf : { "\"a\"?", "\"\" | \"a\"" }) {
+            const auto t0 = std::chrono::steady_clock::now();
+            llama_grammar * h = init(exp + "r11 ::= " + leaf + "\n");
+            int accepted = 0;
+            int masks = 0;
+            if (h != nullptr) {
+                const auto atoks = common_tokenize(vocab, "a", false, false);
+                while (atoks.size() == 1 && mask_allows(h, atoks[0])) {
+                    ++masks;
+                    if (accepted == 4 || !llama_grammar_accept_token_id(h, atoks[0])) {
+                        break;
+                    }
+                    ++accepted;
                 }
-                ++accepted;
             }
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            report(h != nullptr && accepted == 4 && masks == 5 && ms < 2000,
+                   "grammar runtime: K=11 stack chain initializes, masks and accepts tokens within 2s",
+                   "r11 ::= " + leaf + ", accepted " + std::to_string(accepted) +
+                       ", masks " + std::to_string(masks) + ", ms " + std::to_string(ms));
+            llama_grammar_free(h);
         }
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-        report(h != nullptr && accepted == 4 && masks == 5 && ms < 2000,
-               "grammar runtime: K=11 stack chain initializes, masks and accepts tokens within 2s",
-               "ok " + std::to_string(h != nullptr) + ", accepted " + std::to_string(accepted) +
-                   ", masks " + std::to_string(masks) + ", ms " + std::to_string(ms));
-        llama_grammar_free(h);
 
         // Each branch fits the closure cap independently, but their intermediate states
         // together exceed it. The mask and accept must use the same per-branch limit.
+        exp += "r11 ::= \"a\"?\n";
         exp.replace(0, exp.find('\n'), "root ::= \"x\" r0 \"z\" | \"x\" r0 \"y\"");
-        h = init(exp);
+        llama_grammar * h = init(exp);
         const auto x = common_tokenize(vocab, "x", false, false);
         report(h && x.size() == 1 && mask_allows(h, x[0]) && llama_grammar_accept_token_id(h, x[0]),
                "grammar runtime: K=11 two-branch mask and accept both allow x");
+        llama_grammar_free(h);
+
+        // Five individually bounded closures produce more than 8192 distinct terminal stacks.
+        std::string root = "root ::= ";
+        if (x.size() == 1) {
+            for (char suffix = 'b'; suffix <= 'f'; ++suffix) {
+                if (suffix != 'b') {
+                    root += " | ";
+                }
+                root += "<[" + std::to_string(x[0]) + "]> r0 \"" + suffix + "\"";
+            }
+        }
+        exp.replace(0, exp.find('\n'), root);
+        h = x.size() == 1 ? init(exp) : nullptr;
+        report(h && mask_allows(h, x[0]) && llama_grammar_accept_token_id(h, x[0]),
+               "grammar runtime: K=11 five token-ID branches mask and accept both allow x");
         llama_grammar_free(h);
     }
     {
