@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -507,6 +508,38 @@ int differential_mask_checks(const constrained_check_ctx & c) {
                 cont_tok = t;
             }
         }
+        if (cont_tok >= 0) {
+            // Even an exact token-ID match cannot start a UTF-8 sequence with a continuation byte.
+            const std::string gbnf = "root ::= <[" + std::to_string(cont_tok) + "]>";
+            llama_grammar * gt = llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+            report(gt && !mask_allows(gt, cont_tok) && !llama_grammar_accept_token_id(gt, cont_tok),
+                   "diff token-id invalid utf8: mask and accept reject a lone continuation byte");
+            llama_grammar_free(gt);
+        }
+        if (lead_tok >= 0) {
+            // A token-ID rule at the token boundary accepts a token whose piece is only an
+            // incomplete UTF-8 lead byte (a valid prefix);
+            // the reference mask and the trie walk must agree.
+            const std::string gbnf = "root ::= <[" + std::to_string(lead_tok) + "]> \"z\"";
+            llama_grammar * gt = llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+            if (gt == nullptr) {
+                ++st.mismatches;
+                if (st.first.empty()) {
+                    st.first = "diff token-id partial utf8: grammar failed to init";
+                }
+            } else {
+                int step = 0;
+                mask_state_diff(vocab, gt, "diff token-id partial utf8", step, st);
+                const bool mask_allowed = mask_allows(gt, lead_tok);
+                llama_grammar_free(gt);
+                llama_grammar * gt2 = llama_grammar_init(vocab, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+                const bool accepted = gt2 != nullptr && llama_grammar_accept_token_id(gt2, lead_tok);
+                llama_grammar_free(gt2);
+                report(mask_allowed && accepted,
+                       "diff token-id partial utf8: mask and accept both allow a matching token-id lead-byte token",
+                       "mask_allowed " + std::to_string(mask_allowed) + ", accepted " + std::to_string(accepted));
+            }
+        }
         llama_grammar * g = llama_grammar_init(vocab, R"(root ::= "\"" [^"]* "\"")", "root", false, nullptr, 0,
                                                nullptr, 0);
         if (g != nullptr) {
@@ -638,6 +671,49 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
         llama_grammar * ok = init("root ::= \"ok\"");
         report(ok != nullptr, "grammar runtime: ordinary grammar still initializes after stack-cap rejection");
         llama_grammar_free(ok);
+    }
+    {
+        // total element cap across all rules, and the per-symbol cap on plain rule references
+        std::string many_rules = "root ::= r0\n";
+        for (int i = 0; i < 80; ++i) {
+            many_rules += "r" + std::to_string(i) + " ::= \"" + std::string(1800, 'a') + "\"\n";
+        }
+        llama_grammar * h = init(many_rules);
+        report(h == nullptr, "grammar runtime: rejects total elements across rules beyond MAX_GRAMMAR_ELEMENTS");
+        llama_grammar_free(h);
+        std::string many_refs = "root ::= ";
+        for (int i = 0; i < 140000; ++i) {
+            many_refs += "A ";
+        }
+        many_refs += "\nA ::= \"a\"\n";
+        h = init(many_refs);
+        report(h == nullptr, "grammar runtime: rejects a rule with too many plain rule-reference elements");
+        llama_grammar_free(h);
+    }
+    {
+        // A chain just under the stack cap (K=11) must initialize and accept tokens promptly:
+        // no quadratic set rebuild per stack/handoff call.
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string exp = "root ::= r0 \"z\"\n";
+        for (int i = 0; i < 11; ++i) {
+            exp += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " r" + std::to_string(i + 1) + "\n";
+        }
+        exp += "r11 ::= \"a\"?\n";
+        llama_grammar * h = init(exp);
+        int accepted = 0;
+        if (h != nullptr) {
+            const auto atoks = common_tokenize(vocab, "a", false, false);
+            while (accepted < 4 && atoks.size() == 1 && llama_grammar_accept_token_id(h, atoks[0])) {
+                ++accepted;
+            }
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        report(h != nullptr && accepted == 4 && ms < 2000,
+               "grammar runtime: K=11 stack chain initializes and accepts tokens within 2s",
+               "ok " + std::to_string(h != nullptr) + ", accepted " + std::to_string(accepted) +
+                   ", ms " + std::to_string(ms));
+        llama_grammar_free(h);
     }
     {
         // left recursion reachable only through nullable prefixes: B -> D (nullable) and C -> A
@@ -926,6 +1002,29 @@ int admission_checks(const constrained_check_ctx & c) {
     expect_chat_400(c, "admission: schema rejects exclusiveMinimum overflow",
                     chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","exclusiveMinimum":9223372036854775807})"), false) } }),
                     "exclusiveMinimum");
+    expect_chat_400(c, "admission: schema rejects pattern combined with minLength",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"string","pattern":"^a+$","minLength":2})"), false) } }),
+                    "pattern");
+    expect_chat_400(c, "admission: schema rejects format combined with maxLength",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"string","format":"date","maxLength":5})"), false) } }),
+                    "format");
+    expect_chat_400(c, "admission: schema rejects unsigned integer bound above INT64_MAX",
+                    chat_body({ { "response_format", json_schema_rf(json::parse(R"({"type":"integer","maximum":18446744073709551615})"), false) } }),
+                    "out of range");
+    {
+        common_params base = c.params_base;
+        base.antiprompt = { "</assistant>" };
+        bool ok = false;
+        try {
+            json body = chat_body({ { "response_format", json_schema_rf(schema, false) } });
+            const json parsed = oaicompat_chat_params_parse(body, c.opt);
+            const task_params p = server_schema::eval_llama_cmpl_schema(c.vocab, base, c.logit_bias_eog, parsed);
+            ok = !p.sampling.grammar.empty() && p.antiprompt.empty();
+        } catch (const std::exception &) {
+            ok = false;
+        }
+        report(ok, "admission: enforceable grammar clears CLI/template antiprompts");
+    }
 
     // stop strings / ignore_eos / reasoning budgets on enforceable output
     expect_chat_400(c, "admission: json_object rejects a non-empty string stop",

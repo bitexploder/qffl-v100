@@ -601,6 +601,10 @@ task_params eval_llama_cmpl_schema(
             throw std::invalid_argument(
                 "Custom stop sequences are not supported with grammar-constrained output");
         }
+        // Template stops were already cleared by server-common; the stop field handler falls back
+        // to CLI --reverse-prompt defaults when the request's stop is empty, so clear those too for
+        // enforceable grammars (the mask terminates generation at a complete grammar state).
+        params.antiprompt.clear();
         if (params.sampling.ignore_eos) {
             throw std::invalid_argument(
                 "ignore_eos is not supported with grammar-constrained output");

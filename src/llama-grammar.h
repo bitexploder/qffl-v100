@@ -106,6 +106,9 @@ struct llama_grammar_parser {
     // QFFL: current "(" grouping nesting depth; bounded by MAX_GRAMMAR_GROUP_DEPTH (llama-grammar.cpp)
     uint32_t group_depth = 0;
 
+    // QFFL: total elements across every parsed/generated rule, bounded by MAX_GRAMMAR_ELEMENTS
+    size_t total_elements = 0;
+
     llama_grammar_parser(const struct llama_vocab * vocab = nullptr) : vocab(vocab) {}
 
     llama_grammar_stack c_rules() const;

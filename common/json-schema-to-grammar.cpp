@@ -1116,6 +1116,13 @@ static void validate_supported_schema(const common_json & schema, const std::str
         if (!type.empty() && type != "string") {
             fail("\"pattern\" is only supported for type \"string\"");
         }
+        // the converter emits the pattern rule before length/format rules, so these combinations
+        // would silently drop the other constraint unless rejected here
+        for (const char * key : { "minLength", "maxLength", "format" }) {
+            if (has(key)) {
+                fail(std::string("\"pattern\" cannot be combined with \"") + key + "\"");
+            }
+        }
     }
     if (has("format")) {
         if (!schema.at("format").is_string()) {
@@ -1129,6 +1136,11 @@ static void validate_supported_schema(const common_json & schema, const std::str
         }
         if (!type.empty() && type != "string") {
             fail("\"format\" is only supported for type \"string\"");
+        }
+        for (const char * key : { "minLength", "maxLength" }) {
+            if (has(key)) {
+                fail(std::string("\"format\" cannot be combined with \"") + key + "\"");
+            }
         }
     }
     for (const char * key : { "minLength", "maxLength" }) {

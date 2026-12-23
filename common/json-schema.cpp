@@ -29,15 +29,17 @@ class common_chat_schema_builder {
             return def;
         }
         const common_json & value = schema.at(key);
+        if (value.is_number_unsigned()) {
+            const uint64_t u = value.get<uint64_t>();
+            if (u > uint64_t(INT_MAX)) {
+                fail(path, key + " is out of range");
+            }
+            return static_cast<int>(u);
+        }
         if (!value.is_number_integer()) {
             fail(path, key + " must be a non-negative integer");
         }
-        int64_t v = 0;
-        try {
-            v = value.get<int64_t>();
-        } catch (const std::exception &) {
-            fail(path, key + " is out of range");
-        }
+        const int64_t v = value.get<int64_t>();
         if (v < 0 || v > INT_MAX) {
             fail(path, key + " must be a non-negative integer in range");
         }
@@ -47,12 +49,16 @@ class common_chat_schema_builder {
     // a fractional bound is rounded inwards, towards the integers it still admits
     static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool round_up) {
         const common_json & value = schema.at(key);
-        if (value.is_number_integer()) {
-            try {
-                return value.get<int64_t>();
-            } catch (const std::exception &) {
+        if (value.is_number_unsigned()) {
+            // nlohmann::json::get<int64_t>() casts unsigned without a range check; reject > INT64_MAX
+            const uint64_t u = value.get<uint64_t>();
+            if (u > uint64_t(INT64_MAX)) {
                 fail(path, key + " is out of range");
             }
+            return static_cast<int64_t>(u);
+        }
+        if (value.is_number_integer()) {
+            return value.get<int64_t>();
         }
         if (!value.is_number()) {
             fail(path, key + " must be a number");
