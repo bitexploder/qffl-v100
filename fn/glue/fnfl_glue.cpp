@@ -708,6 +708,10 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
         err = "no engine";
         return FNFL_BAD_REQUEST;
     }
+    if (engine->split != nullptr && params.grammar) {
+        err = "constrained output (fnfl_sampling::grammar token masks) is not supported on a split engine";
+        return FNFL_NOT_BUILT;
+    }
     fn::runtime::request_options o;
     o.sampling.temp = params.temperature;
     o.sampling.top_k = params.top_k;
@@ -716,6 +720,7 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
     o.sampling.penalty_last_n = 0; // penalties are refused by the shell; off
     o.sampling.seed = params.seed;
     o.sampling.request = 0;
+    o.sampling.grammar = params.grammar;
     o.max_tokens = params.max_tokens;
     o.n_ctx = params.n_ctx;
     o.ignore_eos = params.ignore_eos;
@@ -736,6 +741,57 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
         return st;
     }
     const fnfl_status st = to_status(engine->rt.set_sampling(slot, o));
+    if (st != FNFL_OK) {
+        err = engine->rt.error();
+    }
+    return st;
+}
+
+fnfl_status fnfl_set_token_mask(fnfl_engine * engine, int32_t slot, const uint32_t * words, int32_t n_words,
+                                std::string & err) {
+    if (engine == nullptr) {
+        err = "no engine";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "constrained output (token masks) is not supported on a split engine";
+        return FNFL_NOT_BUILT;
+    }
+    if (words == nullptr) {
+        err = "token mask: no words";
+        return FNFL_BAD_REQUEST;
+    }
+    const int32_t want = (fn::samp::n_vocab + 31) / 32;
+    if (n_words != want) {
+        err = "token mask: n_words " + std::to_string(n_words) + ", expected " + std::to_string(want) + " for a " +
+              std::to_string(fn::samp::n_vocab) + "-token vocabulary";
+        return FNFL_BAD_REQUEST;
+    }
+    bool any = false;
+    for (int32_t w = 0; w < want; ++w) {
+        any = any || words[w] != 0u;
+    }
+    if (!any) {
+        err = "token mask: no token is allowed";
+        return FNFL_BAD_REQUEST;
+    }
+    const fnfl_status st = to_status(engine->rt.set_token_mask(slot, words, n_words));
+    if (st != FNFL_OK) {
+        err = engine->rt.error();
+    }
+    return st;
+}
+
+fnfl_status fnfl_clear_token_mask(fnfl_engine * engine, int32_t slot, std::string & err) {
+    if (engine == nullptr) {
+        err = "no engine";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "constrained output (token masks) is not supported on a split engine";
+        return FNFL_NOT_BUILT;
+    }
+    const fnfl_status st = to_status(engine->rt.clear_token_mask(slot));
     if (st != FNFL_OK) {
         err = engine->rt.error();
     }

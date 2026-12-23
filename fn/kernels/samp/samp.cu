@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -2184,8 +2185,8 @@ bool options::penalties() const {
 
 bool options::check(int32_t n_ctx, std::string & err) const {
     std::string e;
-    if (dry || top_n_sigma || typical || xtc || mirostat || grammar) {
-        e += "DRY, top-n-sigma, typical-p, XTC, mirostat and grammar are not supported (SM0 section 9); ";
+    if (dry || top_n_sigma || typical || xtc || mirostat) {
+        e += "DRY, top-n-sigma, typical-p, XTC and mirostat are not supported (SM0 section 9); ";
     }
     if (!(temp == temp) || !std::isfinite(temp)) {
         e += "temperature must be finite; ";
@@ -2239,8 +2240,8 @@ params make_params(const options & o, int32_t n_ctx) {
     p.freq = o.penalty_freq;
     p.present = o.penalty_present;
     p.cap = o.penalties() ? (o.penalty_last_n < 0 ? n_ctx : o.penalty_last_n) : 0;
-    p.flags = (o.bias.empty() ? 0u : f_bias) | (o.penalties() ? f_pen : 0u) | (greedy ? f_greedy : 0u) |
-              (o.top_p < 1.0f ? f_topp : 0u) | (o.min_p > 0.0f ? f_minp : 0u);
+    p.flags = ((!o.bias.empty() || o.grammar) ? f_bias : 0u) | (o.penalties() ? f_pen : 0u) |
+              (greedy ? f_greedy : 0u) | (o.top_p < 1.0f ? f_topp : 0u) | (o.min_p > 0.0f ? f_minp : 0u);
     p.window_bins = hist_bins;
     p.seed_lo = static_cast<uint32_t>(o.seed);
     p.seed_hi = static_cast<uint32_t>(o.seed >> 32);
@@ -2458,6 +2459,41 @@ bool write_params(const card_view & v, const params & p, const options & o, void
     }
     return cudaMemcpyAsync(v.prm, &p, sizeof(p), cudaMemcpyHostToDevice, st) == cudaSuccess &&
            cudaMemcpyAsync(v.bias, table.data(), table.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool write_mask(const card_view & v, const uint32_t * words, int32_t n_words, void * stream) {
+    constexpr int32_t want = (n_vocab + 31) / 32;
+    if (!view_ok(v) || stream == nullptr || words == nullptr || n_words != want) {
+        return false;
+    }
+    std::vector<float> table(n_vocab);
+    const float off = -std::numeric_limits<float>::infinity();
+    bool any = false;
+    int32_t id = 0;
+    for (int32_t w = 0; w < want; ++w) {
+        const uint32_t bits = words[w];
+        for (int32_t b = 0; b < 32; ++b, ++id) {
+            const bool ok = ((bits >> b) & 1u) != 0u;
+            table[size_t(id)] = ok ? 0.0f : off;
+            any = any || ok;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    return cudaMemcpyAsync(v.bias, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice, st) ==
+               cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool clear_mask(const card_view & v, void * stream) {
+    if (!view_ok(v) || stream == nullptr) {
+        return false;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    return cudaMemsetAsync(v.bias, 0, size_t(n_vocab) * sizeof(float), st) == cudaSuccess &&
            cudaStreamSynchronize(st) == cudaSuccess;
 }
 

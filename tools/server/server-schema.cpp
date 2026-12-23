@@ -1,5 +1,8 @@
 #include "server-schema.h"
 
+#include "json-schema-to-grammar.h"
+#include "log.h"
+
 
 namespace server_schema {
 
@@ -204,20 +207,45 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         }));
 
     // handle both "json_schema" and "grammar"
+    //
+    // Restored for team fnfl-constrained, 2026-12-22: a /v1/completions caller can supply either a JSON
+    // schema (json_schema; converted to GBNF here, typed as OUTPUT_FORMAT) or a raw GBNF grammar string
+    // (grammar). The grammar's type is taken from grammar_type ("tool_calls", "output_format" or empty);
+    // anything else is USER. Empty schemas mean "any object" ({"type":"object"}).
     add((new field_json("json_schema"))
         ->add_alias("grammar")
         ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema takes precedence if both are provided")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             auto & params = ctx.params;
-            // FNFL: constrained output is refused until the operator decides whether FNFL supports it. The chat
-            // template's tool-call grammar is kept with the request; tool calls are parsed from the text
-            const std::string grammar_type = json_value(data, "grammar_type", std::string());
-            const std::string grammar_str  = json_value(data, "grammar", std::string());
-            if (data.contains("json_schema") || (!grammar_str.empty() && grammar_type != "tool_calls")) {
-                throw std::runtime_error("grammar and JSON-schema constrained output are not supported by FNFL");
-            }
-            if (!grammar_str.empty()) {
-                params.sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar_str};
+            if (data.contains("json_schema") && !data.contains("grammar")) {
+                try {
+                    auto schema = json_value(data, "json_schema", json::object());
+                    if (schema.is_object() && schema.empty()) {
+                        // an empty schema means any object
+                        schema["type"] = "object";
+                    }
+                    SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
+                    std::string grammar_str = json_schema_to_grammar(schema);
+                    SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());
+                    params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
+                } catch (const std::exception & e) {
+                    throw std::runtime_error(std::string("\"json_schema\": ") + e.what());
+                }
+            } else {
+                std::string grammar_str = json_value(data, "grammar", std::string());
+                if (!grammar_str.empty()) {
+                    // grammar_type is set by the chat path / future clients; default USER for raw GBNF.
+                    std::string grammar_type = json_value(data, "grammar_type", std::string());
+                    if (grammar_type == "tool_calls") {
+                        params.sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, std::move(grammar_str)};
+                    } else if (grammar_type == "output_format") {
+                        params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
+                    } else {
+                        params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, std::move(grammar_str)};
+                    }
+                    SRV_DBG("Grammar (%s): %s\n", grammar_type.c_str(),
+                            common_grammar_value(params.sampling.grammar).c_str());
+                }
             }
         }));
 

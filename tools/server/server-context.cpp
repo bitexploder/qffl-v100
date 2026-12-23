@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-grammar.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -52,6 +53,11 @@ struct server_slot {
     int id;
 
     const llama_vocab * vocab = nullptr;
+
+    // Per-slot grammar driver (team fnfl-constrained, 2026-12-22). Built when
+    // task->params.sampling.grammar is OUTPUT_FORMAT or USER with lazy==false,
+    // and ownership is moved through the same lifecycle as the engine slot.
+    std::unique_ptr<server_grammar::server_slot_grammar> grammar;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -147,6 +153,12 @@ struct server_slot {
 
         task_prev = std::move(task);
         task.reset();
+
+        // free any GBNF runtime, mask buffer and trigger tables from a previous task on this slot.
+        // The grammar driver owns llama_grammar* + the mask bitset.
+        if (grammar) {
+            grammar.reset();
+        }
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
@@ -1322,11 +1334,114 @@ private:
                 v.push_back("reasoning_budget_message (" + why + ")");
             }
         }
+        // (team fnfl-constrained, 2026-12-22) Phase 1: USER grammar with lazy==true is not wired
+        // through the per-step mask seam; refuse cleanly. OUTPUT_FORMAT is forced lazy=false by
+        // server-common.cpp, and TOOL_CALLS is unenforced (post-hoc tool-call parser handles).
+        if (s.grammar.type == COMMON_GRAMMAR_TYPE_USER && s.grammar_lazy) {
+            v.push_back("USER grammar with grammar_lazy=true (only non-lazy grammars are enforced)");
+        }
         std::string msg;
         for (const auto & f : v) {
             msg += (msg.empty() ? "" : ", ") + f;
         }
         return msg.empty() ? msg : "not supported by FNFL: " + msg;
+    }
+
+    // Build the fnfl_sampling struct from the slot's task params (mirrors both start_prompt and tu_admit
+    // bodies). Pure CPU; no engine call.
+    void build_fnfl_sampling(server_slot & slot, fnfl_sampling & fs) const {
+        const common_params_sampling & sp = slot.task->params.sampling;
+        fs.seed        = sp.seed == LLAMA_DEFAULT_SEED
+                            ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
+                            : uint64_t(sp.seed);
+        fs.temperature = sp.temp;
+        fs.top_k       = sp.top_k;
+        fs.top_p       = sp.top_p;
+        fs.min_p       = sp.min_p;
+        fs.max_tokens  = slot.n_predict_max;
+        fs.n_ctx       = slot.n_ctx;
+        fs.ignore_eos  = sp.ignore_eos;
+        think_sampling(slot, fs);
+        slot.stats.think_budget = fs.reasoning_budget;
+    }
+
+    // Construct slot.grammar from the slot's task params if the type is enforceable
+    // (OUTPUT_FORMAT or USER with lazy=false). Set fs.grammar = true when an active grammar is in
+    // place. On failure or split engine, send_error + release. Returns true if the slot is still
+    // alive; false if the caller should bail.
+    bool try_init_slot_grammar(server_slot & slot, fnfl_sampling & fs) {
+        if (slot.task == nullptr) {
+            return true;
+        }
+        const common_params_sampling & sp = slot.task->params.sampling;
+
+        // The split engine does not propagate the per-step mask seam (Phase 1 deferral).
+        if (fnfl_is_split(engine)) {
+            if (!sp.grammar.empty() &&
+                server_grammar::server_slot_grammar::is_enforceable(sp.grammar.type, sp.grammar_lazy)) {
+                send_error(slot, "FNFL: grammar-constrained generation is not supported on the split engine",
+                           ERROR_TYPE_INVALID_REQUEST);
+                slot.release();
+                return false;
+            }
+            return true;
+        }
+
+        if (sp.grammar.empty() ||
+            !server_grammar::server_slot_grammar::is_enforceable(sp.grammar.type, sp.grammar_lazy)) {
+            fs.grammar = false;
+            return true;
+        }
+
+        if (!slot.grammar) {
+            slot.grammar = std::make_unique<server_grammar::server_slot_grammar>();
+        }
+        std::string grammar_err;
+        if (!slot.grammar->init(vocab, common_grammar_value(sp.grammar), sp.grammar.type,
+                                slot.task->params.chat_parser_params.generation_prompt, grammar_err)) {
+            SLT_ERR(slot, "FNFL grammar init failed: %s\n", grammar_err.c_str());
+            send_error(slot, "FNFL grammar init failed: " + grammar_err, ERROR_TYPE_INVALID_REQUEST);
+            slot.grammar.reset();
+            slot.release();
+            return false;
+        }
+        fs.grammar = true;
+        SLT_INF(slot, "FNFL grammar enabled: type=%s, n_vocab=%d, n_words=%d\n",
+                slot.grammar->type() == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT ? "output_format" : "user",
+                (int) llama_vocab_n_tokens(vocab), slot.grammar->mask_words());
+        return true;
+    }
+
+    // Set sampling on the engine and (if a grammar is active) upload the initial allowed-token
+    // mask. Returns true if the slot is still alive; false on any failure (caller bails).
+    bool set_sampling_and_grammar(server_slot & slot) {
+        fnfl_sampling fs{};
+        build_fnfl_sampling(slot, fs);
+        if (!try_init_slot_grammar(slot, fs)) {
+            return false;
+        }
+        std::string err;
+        if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
+            send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
+            slot.grammar.reset();
+            slot.release();
+            return false;
+        }
+        // Grammar active: load the mask onto the device BEFORE the prefill finishes (the next step
+        // needs it). The initial mask is recomputed inside slot.grammar->init(); we just upload it.
+        if (slot.grammar && slot.grammar->active()) {
+            std::string mask_err;
+            if (fnfl_set_token_mask(engine, slot.id, slot.grammar->mask_data(),
+                                    slot.grammar->mask_words(), mask_err) != FNFL_OK) {
+                SLT_ERR(slot, "FNFL grammar: initial mask upload failed: %s\n", mask_err.c_str());
+                send_error(slot, "FNFL grammar: initial mask upload failed: " + mask_err,
+                           ERROR_TYPE_SERVER);
+                slot.grammar.reset();
+                slot.release();
+                return false;
+            }
+        }
+        return true;
     }
 
     // SV1 (--fnfl-check-state): the engine's tokens against the slot's after an engine call; false on a mismatch
@@ -2068,26 +2183,8 @@ private:
         }
 
         // SV1: the request's sampling and token budget, before its prefill; a seed of -1 draws one per request
-        {
-            const common_params_sampling & sp = slot.task->params.sampling;
-            fnfl_sampling fs;
-            fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
-                                                           : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
-            fs.n_ctx       = slot.n_ctx;
-            fs.ignore_eos  = sp.ignore_eos;
-            think_sampling(slot, fs);
-            slot.stats.think_budget = fs.reasoning_budget;
-            std::string err;
-            if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
-                send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
-                slot.release();
-                return;
-            }
+        if (!set_sampling_and_grammar(slot)) {
+            return;
         }
 
         // reuse the tokens the slot already holds that are common with the new prompt
@@ -2208,6 +2305,42 @@ private:
             return;
         }
 
+        // (team fnfl-constrained, 2026-12-22) Per-slot grammar: while grammar is active the engine
+        // returns exactly one token per step (engine-mask forces 1-token generate). Accept it
+        // before any early return; on accept failure or n_tokens!=1, fail the request cleanly.
+        // No-throw envelope: an exception from the underlying GBNF wrapper still releases the slot
+        // instead of killing the process.
+        if (slot.grammar && slot.grammar->active()) {
+            if (r.n_tokens != 1) {
+                SLT_ERR(slot, "FNFL grammar: engine returned %d tokens (expected 1)\n", (int) r.n_tokens);
+                send_error(slot, "FNFL grammar: step returned " + std::to_string(r.n_tokens) +
+                                 " tokens, expected 1 (engine-mask seam regression)",
+                           ERROR_TYPE_SERVER);
+                slot.grammar.reset();
+                slot.release();
+                return;
+            }
+            std::string accept_err;
+            bool ok = false;
+            try {
+                ok = slot.grammar->accept(r.tokens[0], accept_err);
+            } catch (const std::exception & e) {
+                SLT_ERR(slot, "FNFL grammar: accept threw: %s\n", e.what());
+                send_error(slot, std::string("FNFL grammar: accept threw: ") + e.what(), ERROR_TYPE_SERVER);
+                slot.grammar.reset();
+                slot.release();
+                return;
+            }
+            if (!ok) {
+                SLT_ERR(slot, "FNFL grammar: token %d rejected: %s\n", (int) r.tokens[0], accept_err.c_str());
+                send_error(slot, "FNFL grammar: token rejected (" + accept_err + ")",
+                           ERROR_TYPE_INVALID_REQUEST);
+                slot.grammar.reset();
+                slot.release();
+                return;
+            }
+        }
+
         // QFFL13 (s6/s7/s8): draft, adaptive depth, and chain telemetry from engine step record
         if (r.d > 0) {
             slot.stats.n_draft_tokens      += (uint64_t) r.d;
@@ -2285,6 +2418,41 @@ private:
                 record_answer(slot);
                 slot.print_timings();
                 send_final_response(slot);
+                slot.release();
+                return;
+            }
+        }
+
+        // (team fnfl-constrained, 2026-12-22) After a non-terminal step with an active grammar,
+        // recompute the allowed-token mask and upload it so the next fnfl_step respects the
+        // grammar state we just advanced through r.tokens[0]. Skipped when r.end -- the slot
+        // has finished, no next step. Grammar exceptions translate to a clean slot release.
+        if (slot.grammar && slot.grammar->active() && !r.end) {
+            std::string mask_err;
+            bool ok = false;
+            try {
+                ok = slot.grammar->recompute_mask(mask_err);
+            } catch (const std::exception & e) {
+                SLT_ERR(slot, "FNFL grammar: mask recompute threw: %s\n", e.what());
+                send_error(slot, std::string("FNFL grammar: mask recompute threw: ") + e.what(),
+                           ERROR_TYPE_SERVER);
+                slot.grammar.reset();
+                slot.release();
+                return;
+            }
+            if (!ok) {
+                SLT_ERR(slot, "FNFL grammar: mask recompute failed: %s\n", mask_err.c_str());
+                send_error(slot, "FNFL grammar: mask recompute failed: " + mask_err, ERROR_TYPE_SERVER);
+                slot.grammar.reset();
+                slot.release();
+                return;
+            }
+            std::string upd_err;
+            if (fnfl_set_token_mask(engine, slot.id, slot.grammar->mask_data(),
+                                    slot.grammar->mask_words(), upd_err) != FNFL_OK) {
+                SLT_ERR(slot, "FNFL grammar: token-mask upload failed: %s\n", upd_err.c_str());
+                send_error(slot, "FNFL grammar: token-mask upload failed: " + upd_err, ERROR_TYPE_SERVER);
+                slot.grammar.reset();
                 slot.release();
                 return;
             }
@@ -2450,23 +2618,7 @@ private:
             return false;
         }
         {
-            const common_params_sampling & sp = slot.task->params.sampling;
-            fnfl_sampling fs;
-            fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
-                                                           : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
-            fs.n_ctx       = slot.n_ctx;
-            fs.ignore_eos  = sp.ignore_eos;
-            think_sampling(slot, fs);
-            slot.stats.think_budget = fs.reasoning_budget;
-            std::string err;
-            if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
-                send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
-                slot.release();
+            if (!set_sampling_and_grammar(slot)) {
                 return false;
             }
         }

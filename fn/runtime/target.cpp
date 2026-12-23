@@ -709,9 +709,10 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     if (!o.check(cells, err)) {
         return false;
     }
-    if (o.transform()) {
+    if (o.penalties()) {
         return fail(err,
-                    "sampling: penalties and logit bias are not served (SV1: their decision stages are not captured)");
+                    "sampling: penalties are not served (SV1: their decision stages are not captured); constrained "
+                    "output masks use the bias table with the grammar flag");
     }
     if (o_.draft.on && o.temp > 0.0f && sp_path(o) != fn::samp::path::topk) {
         return fail(err, "speculation at T > 0 off the sampler's top-k path (top-k 0, or above 256) is refused: the "
@@ -733,6 +734,47 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     var_ = v;
     force_ = -1; // write_params wrote the params whole, the force cleared
     set_pick(v);
+    return true;
+}
+
+bool target::set_token_mask(const uint32_t * words, int32_t n_words, std::string & err) {
+    if (!o_.sample) {
+        return fail(err, "token mask: the target runs without the sampler");
+    }
+    if (!o_.sampling.grammar) {
+        return fail(err, "token mask: the request's sampling grammar flag is off (fnfl_set_sampling)");
+    }
+    const int32_t want = (fn::samp::n_vocab + 31) / 32;
+    if (words == nullptr || n_words != want) {
+        return fail(err, "token mask: need " + std::to_string(want) + " words (" +
+                             std::to_string(fn::samp::n_vocab) + " tokens), got " + std::to_string(n_words));
+    }
+    bool any = false;
+    for (int32_t w = 0; w < want; ++w) {
+        any = any || words[w] != 0u;
+    }
+    if (!any) {
+        return fail(err, "token mask: no token is allowed");
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !fn::samp::write_mask(p_[c].samp, words, n_words, st_[c])) {
+            return err.empty() ? fail(err, "token mask upload") : false;
+        }
+    }
+    return true;
+}
+
+bool target::clear_token_mask(std::string & err) {
+    if (!o_.sample) {
+        return fail(err, "token mask: the target runs without the sampler");
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !fn::samp::clear_mask(p_[c].samp, st_[c])) {
+            return err.empty() ? fail(err, "token mask clear") : false;
+        }
+    }
     return true;
 }
 

@@ -373,6 +373,65 @@ extern "C" {
                             bool   unparse_special);
 
     //
+    // Token data (QFFL: kept for the GBNF grammar runtime in src/llama-grammar.cpp; the FNFL engine
+    // does its own sampling, so there is no sampler chain here)
+    //
+
+    typedef struct llama_token_data {
+        llama_token id; // token id
+        float logit;    // log-odds of the token
+        float p;        // probability of the token
+    } llama_token_data;
+
+    typedef struct llama_token_data_array {
+        llama_token_data * data;
+        size_t size;
+        int64_t selected; // index of selected token or -1
+        bool sorted;
+    } llama_token_data_array;
+
+    //
+    // Grammar (GBNF) runtime
+    //
+    // Port of upstream llama.cpp v0.4.1 src/llama-grammar.{h,cpp} (implemented in src/llama-grammar.cpp).
+    // A grammar is created per request from a GBNF string (usually produced by the chat template's
+    // response_format handling), fed each generated token, and asked for the allowed-token mask
+    // before each sampling step. All functions are safe to call on distinct grammars from separate
+    // threads and never throw across the C ABI.
+    //
+
+    struct llama_grammar;
+
+    // Parse a GBNF grammar and build its pushdown-stack interpreter state. `grammar_root` names the
+    // start rule (usually "root"). With `lazy` set, the grammar only starts constraining after one
+    // of the trigger patterns or tokens is generated. Returns NULL on parse/validation errors.
+    LLAMA_API struct llama_grammar * llama_grammar_init(
+            const struct llama_vocab * vocab,
+                 const char * grammar_str,
+                 const char * grammar_root,
+                        bool lazy,
+                const char ** trigger_patterns,
+                      size_t num_trigger_patterns,
+              const llama_token * trigger_tokens,
+                      size_t num_trigger_tokens);
+
+    // Free a grammar created by llama_grammar_init (NULL is ignored).
+    LLAMA_API void llama_grammar_free(struct llama_grammar * grammar);
+
+    // Feed a generated token into the grammar. Returns false when the token is invalid for the
+    // current grammar state (the caller must stop generating with this grammar); an EOG token
+    // returns true only when the grammar is complete. A false return may leave the grammar in a
+    // dead state: do not call any other grammar function afterwards except llama_grammar_free.
+    LLAMA_API bool llama_grammar_accept_token_id(struct llama_grammar * grammar, llama_token token);
+
+    // Write the allowed-token mask as a bitset: bit (id & 31) of words[id >> 5] is 1 iff token id
+    // may be sampled next. `n_words` must be at least (llama_vocab_n_tokens(vocab) + 31) / 32;
+    // returns false if it is smaller or on error. All of words[0..n_words-1] is written (bits for
+    // ids >= n_vocab stay 0). EOG tokens are allowed only when the grammar is complete; empty and
+    // NUL-led pieces are never allowed.
+    LLAMA_API bool llama_grammar_mask(const struct llama_grammar * grammar, uint32_t * words, size_t n_words);
+
+    //
     // Chat templates
     //
 

@@ -605,11 +605,12 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
         }
     }
 
-    // FNFL: constrained output is refused until the operator decides whether FNFL supports it
-    if (!json_schema.is_null() || !grammar.empty()) {
-        throw std::invalid_argument("grammar and JSON-schema constrained output are not supported by FNFL");
-    }
-
+    // FNFL constrained-output guard removed (team fnfl-constrained, 2026-12-22):
+    // the chat parser / completion field handlers now produce a GBNF grammar for
+    // response_format, body-level json_schema and body-level grammar, and the
+    // server-side grammar driver (tools/server/server-grammar.{h,cpp}) enforces
+    // it through the engine's per-step allowed-token mask.
+    //
     // an absent or empty schema means any object
     if (json_schema.is_object() && json_schema.empty()) {
         json_schema["type"] = "object";
@@ -763,10 +764,32 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     llama_params["chat_format"] = static_cast<int>(chat_params.format);
     llama_params["prompt"]      = chat_params.prompt;
     if (!chat_params.grammar.empty()) {
-        llama_params["grammar"]      = chat_params.grammar;
-        llama_params["grammar_type"] = std::string("tool_calls");
+        llama_params["grammar"] = chat_params.grammar;
+        // grammar_type discriminator for the server-side driver (team fnfl-constrained, 2026-12-22):
+        //   * response_format (json_object / json_schema)  → OUTPUT_FORMAT (prefill generation_prompt)
+        //   * raw user GBNF in the body                    → USER (no prefill)
+        //   * tools-only chat-parser grammar               → TOOL_CALLS  (Phase 1 not enforced: parser
+        //                                                     still extracts tool calls from text)
+        std::string gt;
+        if (!json_schema.is_null()) {
+            gt = "output_format";
+        } else if (!grammar.empty()) {
+            gt = "user";
+        } else {
+            gt = "tool_calls";
+        }
+        llama_params["grammar_type"] = gt;
+        // Phase 1 (fnfl-constrained, 2026-12-22): OUTPUT_FORMAT grammar must apply from
+        // the first generated token, even if the chat parser set grammar_lazy=true for
+        // the tools+response_format edge. USER/TOOL_CALLS keep their lazy flag as is.
+        if (gt == "output_format") {
+            llama_params["grammar_lazy"] = false;
+        } else {
+            llama_params["grammar_lazy"] = chat_params.grammar_lazy;
+        }
+    } else {
+        llama_params["grammar_lazy"] = false;
     }
-    llama_params["grammar_lazy"] = chat_params.grammar_lazy;
     auto grammar_triggers        = json::array();
     for (const auto & trigger : chat_params.grammar_triggers) {
         server_grammar_trigger ct(trigger);
