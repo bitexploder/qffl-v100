@@ -186,6 +186,11 @@ struct fnfl_sampling {
     // newline: reasoning, reserved inside the budget and counted) and after it (its blank line: not reasoning). A
     // forced close feeds them around the closing sequence, at every budget; empty: the sequence alone
     std::vector<int32_t> think_lead, think_tail;
+    // constrained output: the shell updates the slot's allowed-token mask via fnfl_set_token_mask and forces 1-token
+    // (non-speculative) generate steps while active; set before prefill with fnfl_set_sampling. Refused (with
+    // ignore_eos or a reasoning budget >= 0): the budget's forced close writes the sampler's one forced token, which
+    // the grammar mask does not gate, and grammar ends at the shell's accept() rejection, not at the budget
+    bool grammar = false;
 };
 
 // what the server reports and renders with, read from the GGUF on the CPU
@@ -243,8 +248,26 @@ const char * fnfl_status_str(fnfl_status status);
 // returns nullptr and sets err on failure; meta is filled on success
 fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err);
 
-// the request's options, between requests and before its prefill; refused (FNFL_BAD_REQUEST) with the reason in err
+// the request's options, between requests and before its prefill; refused (FNFL_BAD_REQUEST) with the reason in err:
+// logit bias and penalties, and grammar combined with ignore_eos or a reasoning budget (reasoning_budget >= 0)
 fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sampling & params, std::string & err);
+
+// constrained output: the allowed-token bitset's width in uint32 words: (vocab + 31) / 32 (248,320 vocab: 7,760
+// words). The server allocates its mask with exactly this word count; the bits past the vocabulary (width * 32 less
+// vocab) stay 0, and the caller ensures its token count is at most width * 32.
+int32_t fnfl_token_mask_words();
+
+// constrained output: the slot's allowed-token bitset for its next decision. Bit (id & 31) in words[id >> 5] == 1
+// means token id is allowed; n_words must be fnfl_token_mask_words() (248,320 vocab: 7,760 words) and at least one bit
+// must be set -- a null, wrong-width or all-disallowed mask is FNFL_BAD_REQUEST. The request's fnfl_sampling::grammar
+// must be true; applied to both cards; split engines are refused. A device-side failure (upload) is FNFL_ERROR, not a
+// bad request. Synchronous between steps (before prefill/first step or between fnfl_step calls); does not disturb a
+// forced token.
+fnfl_status fnfl_set_token_mask(fnfl_engine * engine, int32_t slot, const uint32_t * words, int32_t n_words,
+                                std::string & err);
+// resets the slot's allowed-token mask to all allowed (the sampler's default zero bias table) on both cards; a
+// device-side failure is FNFL_ERROR
+fnfl_status fnfl_clear_token_mask(fnfl_engine * engine, int32_t slot, std::string & err);
 
 // BG1: a prefill's progress, called on the caller's thread at the end of every chunk but the last. from: where the
 // prefill started (the kept or restored prefix); done: the prompt tokens the slot then holds; total: the whole prompt.

@@ -1,6 +1,7 @@
 #include "json-schema.h"
 #include "common.h"
 
+#include <climits>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -28,23 +29,50 @@ class common_chat_schema_builder {
             return def;
         }
         const common_json & value = schema.at(key);
-        if (!value.is_number_integer() || value.get<int>() < 0) {
+        if (value.is_number_unsigned()) {
+            const uint64_t u = value.get<uint64_t>();
+            if (u > uint64_t(INT_MAX)) {
+                fail(path, key + " is out of range");
+            }
+            return static_cast<int>(u);
+        }
+        if (!value.is_number_integer()) {
             fail(path, key + " must be a non-negative integer");
         }
-        return value.get<int>();
+        const int64_t v = value.get<int64_t>();
+        if (v < 0 || v > INT_MAX) {
+            fail(path, key + " must be a non-negative integer in range");
+        }
+        return static_cast<int>(v);
     }
 
     // a fractional bound is rounded inwards, towards the integers it still admits
     static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool round_up) {
         const common_json & value = schema.at(key);
+        if (value.is_number_unsigned()) {
+            // nlohmann::json::get<int64_t>() casts unsigned without a range check; reject > INT64_MAX
+            const uint64_t u = value.get<uint64_t>();
+            if (u > uint64_t(INT64_MAX)) {
+                fail(path, key + " is out of range");
+            }
+            return static_cast<int64_t>(u);
+        }
         if (value.is_number_integer()) {
             return value.get<int64_t>();
         }
         if (!value.is_number()) {
             fail(path, key + " must be a number");
         }
-        double d = value.get<double>();
-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
+        const double d = value.get<double>();
+        if (!std::isfinite(d)) {
+            fail(path, key + " must be finite");
+        }
+        const double rounded = round_up ? std::ceil(d) : std::floor(d);
+        // 2^63 is exactly representable as a double; reject anything outside int64_t before the cast
+        if (rounded < -9223372036854775808.0 || rounded >= 9223372036854775808.0) {
+            fail(path, key + " is out of range");
+        }
+        return static_cast<int64_t>(rounded);
     }
 
     static common_chat_schema::string_format get_format(const common_json & schema, const std::string & path) {
@@ -214,12 +242,20 @@ class common_chat_schema_builder {
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            const int64_t bound = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
+            if (bound == INT64_MAX) {
+                fail(path, "exclusiveMinimum is out of range");
+            }
+            node->minimum = bound + 1;
         }
         if (schema.contains("maximum")) {
             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            const int64_t bound = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
+            if (bound == INT64_MIN) {
+                fail(path, "exclusiveMaximum is out of range");
+            }
+            node->maximum = bound - 1;
         }
         return node;
     }

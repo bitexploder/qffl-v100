@@ -342,6 +342,8 @@ class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
     bool _dotall;
+    // strict mode (request admission): unsupported constructs are errors, never silent fallbacks
+    bool _strict;
     std::map<std::string, std::string> _rules;
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
@@ -393,6 +395,12 @@ private:
         } catch (const unsupported_pattern & err) {
             // revert rules
             _rules = std::move(rules_snapshot);
+            if (_strict) {
+                // strict mode (admission): an unsupported pattern is a hard error, never the
+                // "accepting any string" fallback that would silently weaken the constraint
+                _errors.push_back("Unsupported pattern " + pattern + " (" + err.what() + ")");
+                return "";
+            }
             _warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
             return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
         } catch (const invalid_pattern & err) {
@@ -812,7 +820,7 @@ private:
     }
 
 public:
-    explicit common_chat_schema_converter(bool dotall) : _dotall(dotall) {
+    explicit common_chat_schema_converter(bool dotall, bool strict = false) : _dotall(dotall), _strict(strict) {
         _rules["space"] = SPACE_RULE;
     }
 
@@ -1006,6 +1014,248 @@ std::string json_schema_to_grammar(const common_json & schema, bool force_gbnf) 
 
 std::string json_schema_to_grammar(const common_chat_schema_document & schema) {
     common_chat_schema_converter converter(false);
+    converter.visit(*schema.root, "");
+    converter.check_errors();
+    return converter.format_grammar();
+}
+
+// Strict conversion for request admission (team qffl-rework): always produces GBNF (never the llguidance
+// passthrough), and every construct that cannot be converted faithfully (e.g. a `pattern` without a GBNF
+// equivalent) is an error instead of a warning + silent "any string" fallback.
+// QFFL: verify that every constraint in the schema is actually represented by the builder /
+// converter. The builder ignores unsupported keywords and discards sibling constraints when an
+// enum/const/anyOf branch returns early, so accepting such a schema would silently weaken it.
+static void validate_supported_schema(const common_json & schema, const std::string & path, int depth) {
+    const auto fail = [&](const std::string & msg) {
+        throw std::runtime_error("JSON schema at " + path + ": " + msg);
+    };
+    if (depth > 128) {
+        fail("schema is nested too deeply");
+    }
+    if (!schema.is_object()) {
+        fail("schema must be an object");
+    }
+    auto has = [&](const char * key) {
+        return schema.contains(key) && !schema.at(key).is_null();
+    };
+    static const char * const unsupported[] = {
+        "oneOf", "not", "if", "then", "else", "patternProperties", "dependentRequired",
+        "dependentSchemas", "dependencies", "propertyNames", "unevaluatedProperties",
+        "contains", "minContains", "maxContains", "additionalItems", "contentSchema",
+        "minProperties", "maxProperties", "uniqueItems", "multipleOf",
+    };
+    for (const char * key : unsupported) {
+        if (has(key)) {
+            fail(std::string("\"") + key + "\" is not supported");
+        }
+    }
+
+    if (has("type") && schema.at("type").is_array()) {
+        const auto & types = schema.at("type");
+        if (types.empty()) {
+            fail("\"type\" must not be empty");
+        }
+        size_t i = 0;
+        for (const auto & t : types) {
+            auto expanded = schema;
+            expanded["type"] = t;
+            validate_supported_schema(expanded, path + "/type/" + std::to_string(i++), depth + 1);
+        }
+        return;
+    }
+
+    std::string type;
+    if (has("type")) {
+        if (!schema.at("type").is_string()) {
+            fail("\"type\" must be a string or an array of strings");
+        }
+        type = schema.at("type").get<std::string>();
+    }
+
+    if (has("anyOf")) {
+        const auto & alts = schema.at("anyOf");
+        if (!alts.is_array() || alts.empty()) {
+            fail("\"anyOf\" must be a non-empty array of schemas");
+        }
+        size_t i = 0;
+        for (const auto & alt : alts) {
+            validate_supported_schema(alt, path + "/anyOf/" + std::to_string(i++), depth + 1);
+        }
+        for (const char * key : { "type", "const", "enum", "properties", "required", "additionalProperties",
+                                  "items", "prefixItems", "minItems", "maxItems", "pattern", "minLength",
+                                  "maxLength", "format", "minimum", "maximum", "exclusiveMinimum",
+                                  "exclusiveMaximum", "allOf", "$ref" }) {
+            if (has(key)) {
+                fail(std::string("\"anyOf\" cannot be combined with \"") + key + "\"");
+            }
+        }
+        return;
+    }
+
+    const bool has_const = has("const");
+    const bool has_enum  = has("enum");
+    if (has_const && has_enum) {
+        fail("\"const\" cannot be combined with \"enum\"");
+    }
+    if (has_const || has_enum) {
+        for (const char * key : { "pattern", "minLength", "maxLength", "format", "minimum", "maximum",
+                                  "exclusiveMinimum", "exclusiveMaximum", "properties", "required",
+                                  "additionalProperties", "items", "prefixItems", "minItems", "maxItems",
+                                  "allOf", "$ref" }) {
+            if (has(key)) {
+                fail(std::string("\"") + key + "\" cannot be combined with " + (has_const ? "\"const\"" : "\"enum\""));
+            }
+        }
+        return;
+    }
+
+    if (has("pattern")) {
+        if (!schema.at("pattern").is_string()) {
+            fail("pattern must be a string");
+        }
+        if (!type.empty() && type != "string") {
+            fail("\"pattern\" is only supported for type \"string\"");
+        }
+        // the converter emits the pattern rule before length/format rules, so these combinations
+        // would silently drop the other constraint unless rejected here
+        for (const char * key : { "minLength", "maxLength", "format" }) {
+            if (has(key)) {
+                fail(std::string("\"pattern\" cannot be combined with \"") + key + "\"");
+            }
+        }
+    }
+    if (has("format")) {
+        if (!schema.at("format").is_string()) {
+            fail("format must be a string");
+        }
+        const std::string f = schema.at("format").get<std::string>();
+        const bool known = f == "date" || f == "time" || f == "date-time" || f == "uuid" ||
+            (f.size() == 5 && f.compare(0, 4, "uuid") == 0 && f[4] >= '1' && f[4] <= '5');
+        if (!known) {
+            fail("unsupported format \"" + f + "\"");
+        }
+        if (!type.empty() && type != "string") {
+            fail("\"format\" is only supported for type \"string\"");
+        }
+        for (const char * key : { "minLength", "maxLength" }) {
+            if (has(key)) {
+                fail(std::string("\"format\" cannot be combined with \"") + key + "\"");
+            }
+        }
+    }
+    for (const char * key : { "minLength", "maxLength" }) {
+        if (has(key) && !type.empty() && type != "string") {
+            fail(std::string("\"") + key + "\" is only supported for type \"string\"");
+        }
+    }
+    if (has("minimum") && has("exclusiveMinimum")) {
+        fail("\"minimum\" cannot be combined with \"exclusiveMinimum\"");
+    }
+    if (has("maximum") && has("exclusiveMaximum")) {
+        fail("\"maximum\" cannot be combined with \"exclusiveMaximum\"");
+    }
+    for (const char * key : { "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum" }) {
+        if (has(key) && type != "integer") {
+            fail(std::string("\"") + key + "\" is only supported for type \"integer\"");
+        }
+    }
+    for (const char * key : { "minItems", "maxItems" }) {
+        if (has(key) && type != "array" && !has("items") && !has("prefixItems")) {
+            fail(std::string("\"") + key + "\" is only supported for arrays");
+        }
+    }
+    if (!type.empty() && type != "object") {
+        for (const char * key : { "properties", "required", "additionalProperties" }) {
+            if (has(key)) {
+                fail(std::string("\"") + key + "\" is only supported for type \"object\"");
+            }
+        }
+    }
+    if (!type.empty() && type != "array") {
+        for (const char * key : { "items", "prefixItems" }) {
+            if (has(key)) {
+                fail(std::string("\"") + key + "\" is only supported for type \"array\"");
+            }
+        }
+    }
+
+    if (has("properties")) {
+        if (!schema.at("properties").is_object()) {
+            fail("\"properties\" must be an object");
+        }
+        for (const auto & item : schema.at("properties").items()) {
+            validate_supported_schema(item.value(), path + "/properties/" + item.key(), depth + 1);
+        }
+    }
+    if (has("required")) {
+        if (!schema.at("required").is_array()) {
+            fail("\"required\" must be an array of strings");
+        }
+        for (const auto & entry : schema.at("required")) {
+            if (!entry.is_string()) {
+                fail("\"required\" must be an array of strings");
+            }
+        }
+    }
+    if (has("additionalProperties") && schema.at("additionalProperties").is_object()) {
+        validate_supported_schema(schema.at("additionalProperties"), path + "/additionalProperties", depth + 1);
+    }
+    if (has("items")) {
+        const auto & items = schema.at("items");
+        if (items.is_array()) {
+            size_t i = 0;
+            for (const auto & item : items) {
+                validate_supported_schema(item, path + "/items/" + std::to_string(i++), depth + 1);
+            }
+        } else if (items.is_object()) {
+            validate_supported_schema(items, path + "/items", depth + 1);
+        } else {
+            fail("\"items\" must be a schema or an array of schemas");
+        }
+    }
+    if (has("prefixItems")) {
+        const auto & items = schema.at("prefixItems");
+        if (!items.is_array()) {
+            fail("\"prefixItems\" must be an array of schemas");
+        }
+        size_t i = 0;
+        for (const auto & item : items) {
+            validate_supported_schema(item, path + "/prefixItems/" + std::to_string(i++), depth + 1);
+        }
+    }
+    if (has("allOf")) {
+        const auto & alts = schema.at("allOf");
+        if (!alts.is_array() || alts.empty()) {
+            fail("\"allOf\" must be a non-empty array of schemas");
+        }
+        size_t i = 0;
+        for (const auto & alt : alts) {
+            validate_supported_schema(alt, path + "/allOf/" + std::to_string(i++), depth + 1);
+        }
+    }
+    for (const char * key : { "$defs", "definitions" }) {
+        if (has(key)) {
+            if (!schema.at(key).is_object()) {
+                fail(std::string("\"") + key + "\" must be an object");
+            }
+            for (const auto & item : schema.at(key).items()) {
+                validate_supported_schema(item.value(), path + "/" + key + "/" + item.key(), depth + 1);
+            }
+        }
+    }
+}
+
+std::string json_schema_to_grammar_strict(const common_json & schema) {
+    try {
+        validate_supported_schema(schema, "$", 0);
+        return json_schema_to_grammar_strict(common_chat_schema_from_json(schema));
+    } catch (const std::runtime_error & e) {
+        throw std::invalid_argument(std::string("JSON schema conversion failed:\n") + e.what());
+    }
+}
+
+std::string json_schema_to_grammar_strict(const common_chat_schema_document & schema) {
+    common_chat_schema_converter converter(/*dotall=*/false, /*strict=*/true);
     converter.visit(*schema.root, "");
     converter.check_errors();
     return converter.format_grammar();

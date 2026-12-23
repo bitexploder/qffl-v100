@@ -262,6 +262,11 @@ json oaicompat_completion_params_parse(const json & body);
 // --reasoning-budget). Throws std::invalid_argument
 int32_t reasoning_budget_from(const json & body, int32_t def);
 
+// True when the request itself supplies any reasoning budget field (including the OpenRouter
+// reasoning.max_tokens). Constrained-output admission rejects an explicit budget >= 0 but
+// auto-disables an inherited server default so ordinary constrained requests work.
+bool reasoning_budget_given(const json & body);
+
 // FBH1 A2: the most tokens a reasoning budget message may have (the engine's limit)
 constexpr int32_t think_message_max = 256;
 

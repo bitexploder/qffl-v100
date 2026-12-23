@@ -8,7 +8,9 @@
 // The pinned chain (common/common.h 261-271 and common/sampling.cpp common_sampler_init at 66e11c3; src/llama-sampler.cpp
 // for each step), in its order: logit bias, penalties, top-k, top-p, min-p, temperature, the draw. top-k, top-p and
 // min-p decide the kept set on untempered logits; temperature then shapes the probabilities inside it. DRY, top-n-sigma,
-// typical-p, XTC, mirostat and grammar are refused (options::check; SM0 section 9's proposal).
+// typical-p, XTC and mirostat are refused (options::check; SM0 section 9's proposal). grammar means "constraint mask
+// active": the caller writes 0.0 (allowed) / -INFINITY (disallowed) to the bias table (expand_mask + upload_mask) with
+// f_bias set; transform() makes path_of route T <= 0 to the top-k path where the inline bias transform is present.
 //
 // The decision paths (path_of):
 //   greedy  T <= 0 with no bias and no penalties: V1's greedy (fn/kernels/head) with T-GREEDY, which carries the
@@ -125,6 +127,7 @@ constexpr int32_t max_rows = 5;   // SP2: [p, d1..d4]
 constexpr int32_t max_drafts = 4; // SP2
 constexpr int32_t max_k = 256;
 constexpr int32_t n_vocab = 248320;
+constexpr int32_t mask_words = (n_vocab + 31) / 32; // the token mask's width in words (fnfl.h: fnfl_token_mask_words)
 constexpr int32_t n_card = 124160;  // a card's target shard
 constexpr int32_t n_chunk = 32;     // chunks a row, whatever B
 constexpr int32_t max_chunk = 3904; // ceil(124,160 / 32) rounded up to 64
@@ -154,12 +157,14 @@ struct options {
     std::vector<std::pair<int32_t, float>> bias; // logit bias (token, value), the vocabulary's suppressed tokens (-inf)
                                                  // appended by the caller
     // refused until the operator decides (SM0 section 9): nonzero means the request asked for them
-    bool dry = false, top_n_sigma = false, typical = false, xtc = false, mirostat = false, grammar = false;
+    bool dry = false, top_n_sigma = false, typical = false, xtc = false, mirostat = false;
+    // constrained output: mask active; f_bias is set and the caller uploads the allowed-token mask to the bias table
+    bool grammar = false;
 
     // the options FNFL refuses, with a message naming each; n_ctx resolves penalty_last_n = -1
     bool check(int32_t n_ctx, std::string & err) const;
     bool penalties() const;
-    bool transform() const { return penalties() || !bias.empty(); }
+    bool transform() const { return penalties() || !bias.empty() || grammar; }
 };
 
 path path_of(const options & o);
@@ -315,6 +320,14 @@ bool rewind(const card_view & v, int32_t cap, const std::vector<int32_t> & ledge
             void * stream);
 bool read_record(const card_view & v, record & out, void * stream);
 bool write_params(const card_view & v, const params & p, const options & o, void * stream);
+// constrained output: the allowed-token mask as the bias table's floats (0.0 allowed, -INFINITY disallowed; bit
+// (id & 31) in words[id >> 5]). expand_mask converts the bitset once on the host (n_words == mask_words, at least one
+// allowed bit; false otherwise), so one table serves every card; upload_mask copies it into the card's bias table,
+// synchronous on stream; only the table is touched (params/flags/force stay). clear_mask writes all allowed (zeros),
+// synchronous
+bool expand_mask(const uint32_t * words, int32_t n_words, std::vector<float> & table);
+bool upload_mask(const card_view & v, const float * table, void * stream);
+bool clear_mask(const card_view & v, void * stream);
 // GLFL16 thinking budget: params::force alone, enqueued on stream (the decisions after it read it); -1 clears it
 bool write_force(const card_view & v, int32_t token, void * stream);
 

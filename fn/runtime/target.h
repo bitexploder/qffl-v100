@@ -156,8 +156,17 @@ class target {
     bool reset(std::string & err);
 
     // SV1: a request's sampling options, between requests (no round in flight): refused unless check passes and their
-    // decision variant was captured; written to both cards on their streams (samp::write_params), synchronous
+    // decision variant was captured; written to both cards on their streams (samp::write_params), synchronous.
+    // Constrained output (o.grammar, the mask uploaded by set_token_mask) is allowed; penalties and logit bias are
+    // refused (write_params rewrites the whole bias table from o.bias, which would erase a mask uploaded before it).
+    // set_sampling rewrites the whole bias table (zeros), clearing any mask from the previous request
     bool set_sampling(const fn::samp::options & o, std::string & err);
+    // constrained output: expands the allowed-token bitset once on the host (samp::expand_mask) and uploads the one
+    // table (0.0 allowed, -INFINITY disallowed) into the sampler's bias table on both cards, synchronously; requires
+    // the sampler and o_.sampling.grammar. Only the table changes (params, flags and any forced token stay); a partial
+    // upload failure resets the cards that took the mask. clear_token_mask resets it to all allowed (zeros)
+    bool set_token_mask(const uint32_t * words, int32_t n_words, std::string & err);
+    bool clear_token_mask(std::string & err);
     // GLFL16 thinking budget: the token the next bootstrap or generate decisions take in place of their draws (-1:
     // none; samp::params::force), written on both cards' streams before the next round when it changes. A front stage
     // decides nothing and needs none

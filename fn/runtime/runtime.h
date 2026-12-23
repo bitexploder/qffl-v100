@@ -336,8 +336,14 @@ class engine {
 
     int32_t n_slots() const { return static_cast<int32_t>(s_.size()); }
 
-    // the request's options, before its prefill (between requests); MU1: the slot's request only
+    // the request's options, before its prefill (between requests); MU1: the slot's request only. Resets the slot's
+    // request state, forced token and mask table (o.sampling.grammar selects constrained output)
     run_status set_sampling(int32_t slot, const request_options & o);
+    // constrained output (fnfl_set_token_mask): the slot's allowed-token bitset into its sampler's bias table; requires
+    // o.sampling.grammar (set_sampling) and no read in progress (before prefill or between steps)
+    run_status set_token_mask(int32_t slot, const uint32_t * words, int32_t n_words);
+    // constrained output: resets the slot's allowed-token mask to all allowed (zeros in the bias table)
+    run_status clear_token_mask(int32_t slot);
     // n_processed: the tokens processed: n_tokens for a pure extension, n_reuse + n_tokens - c after restoring the
     // checkpoint at c (c = 0: from token 0); n_tokens = 0 processes the last kept token again. progress (BG1) runs
     // after every chunk but the last; when it stops the prefill, the slot keeps the prompt's tokens up to that chunk's

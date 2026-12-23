@@ -73,6 +73,11 @@ enum llama_vocab_pre_type {
 struct LLM_KV;
 struct llama_gguf_kv;
 
+// QFFL: the GBNF mask fast path keeps a per-vocab piece cache owned by struct llama_vocab (see
+// llama_grammar_get_piece_cache in src/llama-grammar.cpp) so the cache can never outlive the vocab
+// it was built from. Forward-declared here because the cache type is internal to llama-grammar.cpp.
+struct llama_grammar_piece_cache;
+
 struct llama_vocab {
     struct token_data {
         std::string      text;
@@ -199,6 +204,11 @@ struct llama_vocab {
                                       bool   special) const;
 
     void print_info() const;
+
+    // QFFL: per-vocab cache of decoded token pieces for the GBNF mask fast path. Owned by the
+    // vocab (dies with it, so a recycled address can never serve stale data); read and written
+    // only under the mutex in llama-grammar.cpp; mutable because the mask path holds a const vocab.
+    mutable std::shared_ptr<const llama_grammar_piece_cache> grammar_piece_cache;
 
 private:
     struct impl;

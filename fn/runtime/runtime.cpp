@@ -919,11 +919,52 @@ run_status engine::set_sampling(int32_t slot, const request_options & o) {
     if (!fn::think::check(o.think, err_)) {
         return failed(run_status::bad_request, "set_sampling: " + err_);
     }
+    // target::set_sampling rewrites the params whole (force -1) and the bias table (zeros: logit bias is refused, so
+    // the table is always rewritten): the previous request's constrained-output mask and forced token do not survive
     if (!x.t->set_sampling(o.sampling, err_)) {
         return failed(run_status::bad_request, err_);
     }
     x.req = o;
     x.think.reset(o.think);
+    return run_status::ok;
+}
+
+run_status engine::set_token_mask(int32_t slot, const uint32_t * words, int32_t n_words) {
+    if (!slot_ok(slot)) {
+        return failed(run_status::bad_request, "set_token_mask: slot " + std::to_string(slot) + ": FNFL serves " +
+                                                   std::to_string(n_slots()) + " slot" + (n_slots() > 1 ? "s" : ""));
+    }
+    slot_rt & x = s_[size_t(slot)];
+    if (x.job.live) {
+        return failed(run_status::bad_request,
+                      "set_token_mask: slot " + std::to_string(slot) + "'s read is in progress");
+    }
+    if (!x.req.sampling.grammar) {
+        return failed(run_status::bad_request,
+                      "set_token_mask: slot " + std::to_string(slot) +
+                          "'s request is not constrained (fnfl_sampling::grammar is off; call fnfl_set_sampling first)");
+    }
+    if (!x.t->set_token_mask(words, n_words, err_)) {
+        // the C API (fnfl_set_token_mask) already refused a malformed request with FNFL_BAD_REQUEST; what is left here
+        // is the device's own failure (CUDA, upload), a server error, not the caller's request
+        return failed(run_status::error, "set_token_mask: " + err_);
+    }
+    return run_status::ok;
+}
+
+run_status engine::clear_token_mask(int32_t slot) {
+    if (!slot_ok(slot)) {
+        return failed(run_status::bad_request, "clear_token_mask: slot " + std::to_string(slot) + ": FNFL serves " +
+                                                   std::to_string(n_slots()) + " slot" + (n_slots() > 1 ? "s" : ""));
+    }
+    slot_rt & x = s_[size_t(slot)];
+    if (x.job.live) {
+        return failed(run_status::bad_request,
+                      "clear_token_mask: slot " + std::to_string(slot) + "'s read is in progress");
+    }
+    if (!x.t->clear_token_mask(err_)) {
+        return failed(run_status::error, "clear_token_mask: " + err_);
+    }
     return run_status::ok;
 }
 
@@ -1226,6 +1267,11 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
         b = 1; // a request's first step (the bootstrap) always returns its token
     }
     b = think_budget(x, b);
+    // constrained output: one non-speculative generated token a step while the grammar mask is active (the mask is
+    // uploaded before each step by the shell); budget() in step_leave still uses the real budget
+    if (x.req.sampling.grammar) {
+        b = std::min(b, 1);
+    }
     if (m_->pool != nullptr && int64_t(x.t->slot().tok.size()) + step_cells > x.cells) {
         // MU1: the step's cells mapped before its rounds (the pool's growth, reclaiming idle slots when full); FMU1:
         // only when the slot's mapped cells (cached) do not cover them

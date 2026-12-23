@@ -3,11 +3,14 @@
 #include "log.h"
 #include "llama.h"
 #include "chat.h"
+#include "json-schema-to-grammar.h"
 #include "base64.hpp"
+#include "server-grammar.h"
 
 #include "server-common.h"
 
 #include <random>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <limits>
@@ -553,6 +556,123 @@ json oaicompat_completion_params_parse(const json & body) {
     return llama_params;
 }
 
+// OpenAI strict structured-output admission (response_format.json_schema.strict == true):
+// every object schema must set "additionalProperties": false and list all of its properties in
+// "required", and tuple "items" / reference or conditional constructs that the grammar converter
+// cannot validate faithfully are rejected rather than silently approximated.
+static void validate_openai_strict_schema(const json & schema, const std::string & path, int depth) {
+    const auto fail = [&](const std::string & msg) {
+        throw std::invalid_argument("strict JSON schema at " + path + ": " + msg);
+    };
+    if (depth > 128) {
+        fail("schema is nested too deeply");
+    }
+    if (!schema.is_object()) {
+        fail("must be a JSON object");
+    }
+    static const char * const unsupported[] = {
+        "allOf", "oneOf", "not", "if", "then", "else", "patternProperties", "dependentRequired",
+        "dependentSchemas", "dependencies", "propertyNames", "unevaluatedProperties", "prefixItems",
+        "contains", "minContains", "maxContains", "$ref", "$defs", "definitions", "additionalItems",
+        "contentSchema", "minProperties", "maxProperties", "uniqueItems", "multipleOf",
+    };
+    for (const char * key : unsupported) {
+        if (schema.contains(key) && !schema.at(key).is_null()) {
+            fail(std::string("\"") + key + "\" is not supported in strict mode");
+        }
+    }
+
+    if (schema.contains("anyOf") && !schema.at("anyOf").is_null()) {
+        const json & alternatives = schema.at("anyOf");
+        if (!alternatives.is_array() || alternatives.empty()) {
+            fail("\"anyOf\" must be a non-empty array of schemas");
+        }
+        for (size_t i = 0; i < alternatives.size(); ++i) {
+            validate_openai_strict_schema(alternatives[i], path + "/anyOf/" + std::to_string(i), depth + 1);
+        }
+    }
+
+    bool is_object = false;
+    if (schema.contains("type") && !schema.at("type").is_null()) {
+        const json & type = schema.at("type");
+        if (type.is_string()) {
+            is_object = type.get<std::string>() == "object";
+        } else if (type.is_array()) {
+            for (const auto & entry : type) {
+                if (!entry.is_string()) {
+                    fail("\"type\" array entries must be strings");
+                }
+                if (entry.get<std::string>() == "object") {
+                    is_object = true;
+                }
+            }
+        } else {
+            fail("\"type\" must be a string or an array of strings");
+        }
+    } else if (schema.contains("properties")
+               || (schema.contains("additionalProperties") && schema.at("additionalProperties") != true)) {
+        is_object = true;
+    }
+
+    if (is_object) {
+        if (!schema.contains("additionalProperties") || !schema.at("additionalProperties").is_boolean()
+            || schema.at("additionalProperties").get<bool>() != false) {
+            fail("object schemas must set \"additionalProperties\": false");
+        }
+        const json * properties = nullptr;
+        std::set<std::string> property_names;
+        if (schema.contains("properties") && !schema.at("properties").is_null()) {
+            if (!schema.at("properties").is_object()) {
+                fail("\"properties\" must be an object");
+            }
+            properties = &schema.at("properties");
+            for (const auto & item : properties->items()) {
+                property_names.insert(item.key());
+            }
+        }
+        std::set<std::string> required_names;
+        if (schema.contains("required") && !schema.at("required").is_null()) {
+            const json & required = schema.at("required");
+            if (!required.is_array()) {
+                fail("\"required\" must be an array of strings");
+            }
+            for (const auto & entry : required) {
+                if (!entry.is_string()) {
+                    fail("\"required\" entries must be strings");
+                }
+                const std::string name = entry.get<std::string>();
+                if (!required_names.insert(name).second) {
+                    fail("\"required\" lists property \"" + name + "\" more than once");
+                }
+                if (property_names.find(name) == property_names.end()) {
+                    fail("\"required\" names unknown property \"" + name + "\"");
+                }
+            }
+        }
+        for (const auto & name : property_names) {
+            if (required_names.find(name) == required_names.end()) {
+                fail("object property \"" + name + "\" must be listed in \"required\"");
+            }
+        }
+        if (properties != nullptr) {
+            for (const auto & item : properties->items()) {
+                validate_openai_strict_schema(item.value(), path + "/properties/" + item.key(), depth + 1);
+            }
+        }
+    }
+
+    if (schema.contains("items") && !schema.at("items").is_null()) {
+        const json & items = schema.at("items");
+        if (items.is_array()) {
+            fail("tuple \"items\" is not supported in strict mode");
+        }
+        if (!items.is_object()) {
+            fail("\"items\" must be a JSON object schema");
+        }
+        validate_openai_strict_schema(items, path + "/items", depth + 1);
+    }
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(json &                     body, /* openai api json semantics */
                                  const server_chat_params & opt,
@@ -577,42 +697,134 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     }
 
     // Handle "stop" field
+    // Track whether the request itself supplied a non-empty stop string: constrained output rejects
+    // user stops (they can cut generated JSON/grammar output mid-token and report a normal "stop"),
+    // while template-derived additional_stops appended below remain allowed.
+    bool user_stop_given = false;
+    if (body.contains("stop") && !body.at("stop").is_null()) {
+        const json & stop = body.at("stop");
+        if (stop.is_string()) {
+            user_stop_given = !stop.get<std::string>().empty();
+        } else if (stop.is_array()) {
+            for (const auto & s : stop) {
+                if (s.is_string() && !s.get<std::string>().empty()) {
+                    user_stop_given = true;
+                    break;
+                }
+            }
+        }
+    }
     if (body.contains("stop") && body.at("stop").is_string()) {
         llama_params["stop"] = json::array({body.at("stop").get<std::string>()});
     } else {
         llama_params["stop"] = json_value(body, "stop", json::array());
     }
 
-    auto json_schema = json_value(body, "json_schema", json());
-    auto grammar = json_value(body, "grammar", std::string());
+    // Strict admission (team qffl-rework, task_mxznoiga_003d_dc632i): every constraint field is
+    // type-checked here instead of through json_value, which swallows type errors and returns the
+    // default — a mistyped constraint must be a 400, never a silently ignored request.
+    //   * json_schema:     absent or null = absent; otherwise must be an object
+    //   * grammar:         absent or null = absent; otherwise must be a string
+    //   * response_format: absent or null = absent; otherwise must be an object whose "type"
+    //     (when present) is one of "text", "json_object", "json_schema"
+    auto json_schema = json();
+    if (body.contains("json_schema") && !body.at("json_schema").is_null()) {
+        if (!body.at("json_schema").is_object()) {
+            throw std::invalid_argument("'json_schema' must be a JSON object");
+        }
+        json_schema = body.at("json_schema");
+    }
+    auto grammar = std::string();
+    if (body.contains("grammar") && !body.at("grammar").is_null()) {
+        if (!body.at("grammar").is_string()) {
+            throw std::invalid_argument("'grammar' must be a string");
+        }
+        grammar = body.at("grammar").get<std::string>();
+    }
     if (!json_schema.is_null() && !grammar.empty()) {
-        throw std::runtime_error("Cannot use both json_schema and grammar");
+        throw std::invalid_argument("Cannot use both json_schema and grammar");
     }
 
     // Handle "response_format" field
-    if (body.contains("response_format")) {
-        json response_format      = json_value(body, "response_format", json::object());
-        std::string response_type = json_value(response_format, "type", std::string());
+    // Strict admission: the envelope must name its type, must not be combined with body-level
+    // json_schema/grammar (even type "text"), json_object is exactly {"type":"object"} (no nested
+    // schema), and a json_schema wrapper has a string name, boolean strict, and non-empty schema.
+    bool response_format_supplied_schema = false;
+    if (body.contains("response_format") && !body.at("response_format").is_null()) {
+        const json & response_format = body.at("response_format");
+        if (!response_format.is_object()) {
+            throw std::invalid_argument("'response_format' must be a JSON object");
+        }
+        if (!response_format.contains("type") || response_format.at("type").is_null()) {
+            throw std::invalid_argument("'response_format.type' is required and must be a string");
+        }
+        if (!response_format.at("type").is_string()) {
+            throw std::invalid_argument("'response_format.type' must be a string");
+        }
+        const std::string response_type = response_format.at("type").get<std::string>();
+        if (!json_schema.is_null() || !grammar.empty()) {
+            throw std::invalid_argument(
+                "Cannot combine 'response_format' with body-level 'json_schema' or 'grammar'");
+        }
         if (response_type == "json_object") {
-            if (response_format.contains("schema") || json_schema.empty()) {
-                json_schema = json_value(response_format, "schema", json::object());
+            if ((response_format.contains("schema") && !response_format.at("schema").is_null())
+                || (response_format.contains("json_schema") && !response_format.at("json_schema").is_null())) {
+                throw std::invalid_argument(
+                    "'response_format' with type \"json_object\" must be exactly {\"type\": \"object\"} without a nested schema");
             }
+            response_format_supplied_schema = true;
+            json_schema = json{{"type", "object"}};
         } else if (response_type == "json_schema") {
-            auto schema_wrapper = json_value(response_format, "json_schema", json::object());
-            json_schema = json_value(schema_wrapper, "schema", json::object());
-        } else if (!response_type.empty() && response_type != "text") {
-            throw std::invalid_argument("response_format type must be one of \"text\" or \"json_object\", but got: " + response_type);
+            response_format_supplied_schema = true;
+            if (!response_format.contains("json_schema") || response_format.at("json_schema").is_null()
+                || !response_format.at("json_schema").is_object()) {
+                throw std::invalid_argument("'response_format.json_schema' must be a JSON object");
+            }
+            const json & schema_wrapper = response_format.at("json_schema");
+            if (!schema_wrapper.contains("name") || !schema_wrapper.at("name").is_string()
+                || schema_wrapper.at("name").get<std::string>().empty()) {
+                throw std::invalid_argument("'response_format.json_schema.name' must be a non-empty string");
+            }
+            bool strict = false;
+            if (schema_wrapper.contains("strict") && !schema_wrapper.at("strict").is_null()) {
+                if (!schema_wrapper.at("strict").is_boolean()) {
+                    throw std::invalid_argument("'response_format.json_schema.strict' must be a boolean");
+                }
+                strict = schema_wrapper.at("strict").get<bool>();
+            }
+            if (!schema_wrapper.contains("schema") || schema_wrapper.at("schema").is_null()
+                || !schema_wrapper.at("schema").is_object()) {
+                throw std::invalid_argument("'response_format.json_schema.schema' must be a JSON object");
+            }
+            const json & wrapper_schema = schema_wrapper.at("schema");
+            if (wrapper_schema.empty()) {
+                throw std::invalid_argument("'response_format.json_schema.schema' must not be empty");
+            }
+            if (strict) {
+                validate_openai_strict_schema(wrapper_schema, "$", 0);
+            }
+            json_schema = wrapper_schema;
+        } else if (response_type != "text") {
+            throw std::invalid_argument("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + response_type);
         }
     }
 
-    // FNFL: constrained output is refused until the operator decides whether FNFL supports it
-    if (!json_schema.is_null() || !grammar.empty()) {
-        throw std::invalid_argument("grammar and JSON-schema constrained output are not supported by FNFL");
-    }
-
+    // FNFL constrained-output guard removed (team fnfl-constrained, 2026-12-22):
+    // the chat parser / completion field handlers now produce a GBNF grammar for
+    // response_format, body-level json_schema and body-level grammar, and the
+    // server-side grammar driver (tools/server/server-grammar.{h,cpp}) enforces
+    // it through the engine's per-step allowed-token mask.
+    //
     // an absent or empty schema means any object
     if (json_schema.is_object() && json_schema.empty()) {
         json_schema["type"] = "object";
+    }
+
+    // Strict admission: the schema must convert faithfully to GBNF. Converting here (result
+    // discarded) turns an unsupported `pattern` or any other unconvertible construct into a 400
+    // at the door, instead of the template layer silently degrading that property to "any string".
+    if (!json_schema.is_null()) {
+        json_schema_to_grammar_strict(json_schema);
     }
 
     // get input files
@@ -713,8 +925,17 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     }
     inputs.enable_thinking = opt.enable_thinking;
     if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-        if (body.contains("grammar")) {
+        // Strict admission (team qffl-rework): tools conflict with every explicit constraint.
+        // The autoparser renders the response-format parser and DROPS the tool-call parser when a
+        // schema is present (chat-auto-parser-generator.cpp build_parser), so tools + schema would
+        // silently lose tool extraction. Uses the parsed values, not body.contains(): a null or
+        // empty grammar is no constraint and must not fire this check.
+        if (!grammar.empty()) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
+        }
+        if (!json_schema.is_null() || response_format_supplied_schema) {
+            throw std::invalid_argument(
+                "Cannot use a schema constraint (json_schema or a schema-supplying response_format) with tools.");
         }
         llama_params["parse_tool_calls"] = true;
     }
@@ -759,14 +980,59 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     } catch (const std::exception & e) {
         throw std::invalid_argument(e.what());
     }
+    // Qwen3-Coder and other thinking templates emit a reasoning-open tag in the generation prompt,
+    // but their grammar omits the reasoning wrapper when reasoning_format is "none", so the
+    // generation_prompt prefill would be rejected against the schema. Require reasoning extraction
+    // for schema-constrained output on a thinking template at admission (clean 400).
+    if (!json_schema.is_null() && chat_params.supports_thinking &&
+            inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE) {
+        throw std::invalid_argument(
+            "reasoning_format \"none\" is not supported with constrained output on a thinking template; use a reasoning format that extracts reasoning");
+    }
+
+    const bool constraint_requested = !json_schema.is_null() || !grammar.empty();
+    if (constraint_requested && chat_params.grammar.empty()) {
+        throw std::invalid_argument(
+            "The selected chat template/parser did not produce a grammar for the requested constrained output");
+    }
 
     llama_params["chat_format"] = static_cast<int>(chat_params.format);
     llama_params["prompt"]      = chat_params.prompt;
+    common_grammar_type grammar_type = COMMON_GRAMMAR_TYPE_NONE;
+    bool                grammar_lazy = false;
+    bool                enforceable_grammar = false;
     if (!chat_params.grammar.empty()) {
-        llama_params["grammar"]      = chat_params.grammar;
-        llama_params["grammar_type"] = std::string("tool_calls");
+        llama_params["grammar"] = chat_params.grammar;
+        // grammar-type discriminator for the server-side driver (team fnfl-constrained, 2026-12-22;
+        // key renamed to the reserved internal key by team qffl-rework, task_mxznoiga_003d_dc632i):
+        //   * response_format (json_object / json_schema)  → OUTPUT_FORMAT (prefill generation_prompt)
+        //   * raw user GBNF in the body                    → USER (no prefill)
+        //   * tools-only chat-parser grammar               → TOOL_CALLS  (Phase 1 not enforced: parser
+        //                                                     still extracts tool calls from text)
+        // This is INTERNAL trusted metadata, not a client-settable field: the reserved key is
+        // dropped from raw bodies in the copy loop below, and the /completion field handler
+        // (server-schema.cpp) reads it from here.
+        std::string gt;
+        if (!json_schema.is_null()) {
+            gt = "output_format";
+            grammar_type = COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT;
+        } else if (!grammar.empty()) {
+            gt = "user";
+            grammar_type = COMMON_GRAMMAR_TYPE_USER;
+        } else {
+            gt = "tool_calls";
+            grammar_type = COMMON_GRAMMAR_TYPE_TOOL_CALLS;
+        }
+        llama_params["__qffl_internal_grammar_type"] = gt;
+        // Phase 1 (fnfl-constrained, 2026-12-22): OUTPUT_FORMAT grammar must apply from
+        // the first generated token, even if the chat parser set grammar_lazy=true for
+        // the tools+response_format edge. USER/TOOL_CALLS keep their lazy flag as is.
+        grammar_lazy = grammar_type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT ? false : chat_params.grammar_lazy;
+        llama_params["grammar_lazy"] = grammar_lazy;
+        enforceable_grammar = server_grammar::server_slot_grammar::is_enforceable(grammar_type, grammar_lazy);
+    } else {
+        llama_params["grammar_lazy"] = false;
     }
-    llama_params["grammar_lazy"] = chat_params.grammar_lazy;
     auto grammar_triggers        = json::array();
     for (const auto & trigger : chat_params.grammar_triggers) {
         server_grammar_trigger ct(trigger);
@@ -784,9 +1050,41 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
 
     llama_params["message_delimiters"] = chat_params.message_delimiters.to_json();
 
+    // Strict admission for enforceable (OUTPUT_FORMAT/USER, non-lazy) constrained output:
+    //   * the request may not supply its own stop strings (they can truncate the grammar output);
+    //     template-derived additional_stops appended above remain allowed
+    //   * ignore_eos is refused (the grammar would never finish)
+    //   * an explicit per-request reasoning budget >= 0 is refused (its forced close token bypasses
+    //     the mask), while an inherited server default >= 0 is auto-disabled for this task so an
+    //     ordinary constrained request works without the client knowing the server default
+    if (enforceable_grammar) {
+        if (user_stop_given) {
+            throw std::invalid_argument(
+                "Custom stop sequences are not supported with constrained output");
+        }
+        if (json_value(body, "ignore_eos", false)) {
+            throw std::invalid_argument(
+                "ignore_eos is not supported with constrained output");
+        }
+        // Template-derived stop strings (e.g. a template's </assistant>) can appear legally inside
+        // a JSON string value and would truncate constrained output before the grammar completes.
+        // The grammar mask itself terminates generation (EOG is allowed only when complete).
+        llama_params["stop"] = json::array();
+    }
+
     // GLFL16 thinking budget: the request's (its aliases validated), else the server's default; the engine counts the
     // reasoning and feeds the model's own closing sequence (the server resolves it from this template at load)
-    llama_params["reasoning_budget_tokens"] = reasoning_budget_from(body, opt.reasoning_budget);
+    int32_t task_reasoning_budget = reasoning_budget_from(body, opt.reasoning_budget);
+    if (enforceable_grammar) {
+        if (reasoning_budget_given(body) && task_reasoning_budget >= 0) {
+            throw std::invalid_argument(
+                "An explicit reasoning budget >= 0 is not supported with constrained output; use -1 or omit the budget");
+        }
+        if (task_reasoning_budget >= 0) {
+            task_reasoning_budget = -1;
+        }
+    }
+    llama_params["reasoning_budget_tokens"] = task_reasoning_budget;
 
     // Handle "logprobs" field
     // TODO: The response format of this option is not yet OAI-compatible, but seems like no one really using it; We may need to fix it in the future
@@ -803,6 +1101,18 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     // This allows user to use llama.cpp-specific params like "mirostat", ... via OAI endpoint.
     // See "launch_slot_with_task()" for a complete list of params supported by llama.cpp
     for (const auto & item : body.items()) {
+        // Exception: the reserved internal grammar-type key is server metadata only — a client
+        // cannot set it from the request body (team qffl-rework, task_mxznoiga_003d_dc632i).
+        if (item.key() == "__qffl_internal_grammar_type") {
+            continue;
+        }
+        // Exception: constraint fields are already resolved into llama_params (grammar + internal
+        // type). Copying raw json_schema/response_format would make the /completion schema handler
+        // re-convert a raw schema and lose the chat parser's grammar/type; raw grammar is likewise
+        // already carried by the parser result.
+        if (item.key() == "json_schema" || item.key() == "response_format" || item.key() == "grammar") {
+            continue;
+        }
         // Exception: if "n_predict" is present, we overwrite the value specified earlier by "max_tokens"
         if (!llama_params.contains(item.key()) || item.key() == "n_predict") {
             llama_params[item.key()] = item.value();
@@ -810,6 +1120,23 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
     }
 
     return llama_params;
+}
+
+bool reasoning_budget_given(const json & body) {
+    static const char * const names[] = {
+        "reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget", "thinking_budget" };
+    for (const char * n : names) {
+        if (body.contains(n) && !body.at(n).is_null()) {
+            return true;
+        }
+    }
+    if (body.contains("reasoning") && body.at("reasoning").is_object()) {
+        const json & r = body.at("reasoning");
+        if (r.contains("max_tokens") && !r.at("max_tokens").is_null()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int32_t reasoning_budget_from(const json & body, int32_t def) {

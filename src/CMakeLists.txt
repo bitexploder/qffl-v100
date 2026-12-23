@@ -12,6 +12,7 @@ set(LLAMA_CORE_SOURCES
     llama-arch.cpp
     llama-chat.cpp
     llama-gguf-kv.cpp
+    llama-grammar.cpp
     llama-impl.cpp
     llama-vocab.cpp
     unicode-data.cpp

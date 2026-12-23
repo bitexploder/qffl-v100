@@ -367,6 +367,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         throw std::runtime_error("'messages' is required");
     }
     const json & messages = body.at("messages");
+    if (!messages.is_array()) {
+        throw std::invalid_argument("'messages' must be an array");
+    }
     if (messages.is_array()) {
         for (const auto & msg : messages) {
             std::string role = json_value(msg, "role", std::string());
