@@ -373,31 +373,21 @@ extern "C" {
                             bool   unparse_special);
 
     //
-    // Token data (QFFL: kept for the GBNF grammar runtime in src/llama-grammar.cpp; the FNFL engine
-    // does its own sampling, so there is no sampler chain here)
-    //
-
-    typedef struct llama_token_data {
-        llama_token id; // token id
-        float logit;    // log-odds of the token
-        float p;        // probability of the token
-    } llama_token_data;
-
-    typedef struct llama_token_data_array {
-        llama_token_data * data;
-        size_t size;
-        int64_t selected; // index of selected token or -1
-        bool sorted;
-    } llama_token_data_array;
-
-    //
     // Grammar (GBNF) runtime
     //
-    // Port of upstream llama.cpp v0.4.1 src/llama-grammar.{h,cpp} (implemented in src/llama-grammar.cpp).
-    // A grammar is created per request from a GBNF string (usually produced by the chat template's
-    // response_format handling), fed each generated token, and asked for the allowed-token mask
-    // before each sampling step. All functions are safe to call on distinct grammars from separate
-    // threads and never throw across the C ABI.
+    // The GBNF parser and pushdown-stack interpreter are a port of upstream llama.cpp v0.4.1
+    // src/llama-grammar.{h,cpp} (implemented in src/llama-grammar.cpp, with QFFL parser hardening:
+    // checked repetition arithmetic, rule-count and grouping-depth bounds, and a transitive-nullable
+    // left-recursion check). The four C-ABI functions below are QFFL additions (upstream exposes a
+    // C++-only API), and llama_grammar_mask is computed by a QFFL fast path (per-vocab piece cache,
+    // prefix trie over sorted pieces, memoized masks) that answers exactly what the reference
+    // accept/reject computation answers. A grammar is created per request from a GBNF string
+    // (usually produced by the chat template's response_format handling), fed each generated token,
+    // and asked for the allowed-token mask before each sampling step. All functions are safe to call
+    // on distinct grammars from separate threads and never throw across the C ABI.
+    //
+    // This header deliberately exposes only the opaque struct and the four functions below; the
+    // token-data types used by the internal apply helper live in src/llama-grammar.h.
     //
 
     struct llama_grammar;

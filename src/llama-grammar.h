@@ -1,6 +1,12 @@
-// QFFL (FL2): vendored from upstream llama.cpp v0.4.1 (commit b29c606e28a01b1bc8c1351026a0fa6e616bf6c4),
-// unchanged. This is the internal header; the public grammar API is declared in include/llama.h and
-// implemented at the bottom of llama-grammar.cpp.
+// QFFL (FL2): vendored from upstream llama.cpp v0.4.1 (commit b29c606e28a01b1bc8c1351026a0fa6e616bf6c4).
+// QFFL changes over that baseline: the public C-ABI wrappers (llama_grammar_init/free/accept_token_id/
+// mask) are declared in include/llama.h and implemented at the bottom of llama-grammar.cpp together
+// with the mask fast-path layer (per-vocab piece cache owned by struct llama_vocab, prefix trie over
+// sorted piece positions, self-loop detection, memoized masks); the parser gained hardening (checked
+// repetition arithmetic, MAX_GRAMMAR_RULES / MAX_GRAMMAR_GROUP_DEPTH bounds, group_depth member,
+// transitive-nullable left-recursion check); and the token-data types below were moved out of the
+// public header because they are not part of the C ABI surface.
+// This is the internal header; the public grammar API is declared in include/llama.h.
 
 #pragma once
 
@@ -92,6 +98,9 @@ struct llama_grammar_parser {
     std::map<std::string, uint32_t> symbol_ids;
 
     llama_grammar_rules rules;
+
+    // QFFL: current "(" grouping nesting depth; bounded by MAX_GRAMMAR_GROUP_DEPTH (llama-grammar.cpp)
+    uint32_t group_depth = 0;
 
     llama_grammar_parser(const struct llama_vocab * vocab = nullptr) : vocab(vocab) {}
 
@@ -193,6 +202,22 @@ struct llama_grammar * llama_grammar_init_impl(
 void llama_grammar_free_impl(struct llama_grammar * grammar);
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar);
+
+// QFFL: moved out of the public include/llama.h — these types are not part of the C ABI surface
+// (the FNFL engine does its own sampling); they are used only by llama_grammar_apply_impl below,
+// which has no callers in this tree.
+typedef struct llama_token_data {
+    llama_token id; // token id
+    float logit;    // log-odds of the token
+    float p;        // probability of the token
+} llama_token_data;
+
+typedef struct llama_token_data_array {
+    llama_token_data * data;
+    size_t size;
+    int64_t selected; // index of selected token or -1
+    bool sorted;
+} llama_token_data_array;
 
 // TODO: move the API below as member functions of llama_grammar
 void llama_grammar_apply_impl(

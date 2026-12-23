@@ -1323,6 +1323,16 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             return p.literal(data.generation_prompt) << p.content(p.rest());
         });
         data.parser                    = parser.save();
+        // carry the constrained-output constraint into the result: the pure-content path builds only
+        // prompt/generation_prompt/format/parser, so without this the schema/grammar the caller asked
+        // for would be silently dropped (the autoparser never runs on this path to set data.grammar)
+        if (!inputs.json_schema.empty()) {
+            data.grammar      = json_schema_to_grammar(json::parse(inputs.json_schema), /*force_gbnf=*/true);
+            data.grammar_lazy = false;
+        } else if (!inputs.grammar.empty()) {
+            data.grammar      = inputs.grammar;
+            data.grammar_lazy = false;
+        }
         return data;
     }
 
@@ -1422,7 +1432,9 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     common_chat_params params;
     params.prompt = std::string(buf.data(), res);
     if (!inputs.json_schema.empty()) {
-        params.grammar = json_schema_to_grammar(json::parse(inputs.json_schema));
+        // explicit GBNF conversion: the legacy path feeds the grammar straight into the server's
+        // grammar-mask machinery, which only understands GBNF (not the llguidance passthrough)
+        params.grammar = json_schema_to_grammar(json::parse(inputs.json_schema), /*force_gbnf=*/true);
     } else {
         params.grammar = inputs.grammar;
     }

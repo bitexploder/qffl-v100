@@ -709,10 +709,11 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     if (!o.check(cells, err)) {
         return false;
     }
-    if (o.penalties()) {
+    if (o.penalties() || !o.bias.empty()) {
         return fail(err,
-                    "sampling: penalties are not served (SV1: their decision stages are not captured); constrained "
-                    "output masks use the bias table with the grammar flag");
+                    "sampling: penalties and logit bias are not served (SV1: their decision stages are not captured); "
+                    "constrained output goes through fnfl_set_token_mask's mask, not o.bias: set_sampling rewrites the "
+                    "whole bias table (zeros here), which would erase a mask uploaded before it");
     }
     if (o_.draft.on && o.temp > 0.0f && sp_path(o) != fn::samp::path::topk) {
         return fail(err, "speculation at T > 0 off the sampler's top-k path (top-k 0, or above 256) is refused: the "
@@ -744,21 +745,22 @@ bool target::set_token_mask(const uint32_t * words, int32_t n_words, std::string
     if (!o_.sampling.grammar) {
         return fail(err, "token mask: the request's sampling grammar flag is off (fnfl_set_sampling)");
     }
-    const int32_t want = (fn::samp::n_vocab + 31) / 32;
-    if (words == nullptr || n_words != want) {
-        return fail(err, "token mask: need " + std::to_string(want) + " words (" +
-                             std::to_string(fn::samp::n_vocab) + " tokens), got " + std::to_string(n_words));
-    }
-    bool any = false;
-    for (int32_t w = 0; w < want; ++w) {
-        any = any || words[w] != 0u;
-    }
-    if (!any) {
-        return fail(err, "token mask: no token is allowed");
+    // expand once on the host (the one table serves both cards); the C API (fnfl_set_token_mask) already refused a
+    // null, wrong-width or all-disallowed mask with FNFL_BAD_REQUEST, so a false here is an internal contract violation
+    std::vector<float> table;
+    if (!fn::samp::expand_mask(words, n_words, table)) {
+        return fail(err, "token mask: need " + std::to_string(fn::samp::mask_words) + " words (" +
+                             std::to_string(fn::samp::n_vocab) + " tokens), got " + std::to_string(n_words) +
+                             " with at least one token allowed");
     }
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !fn::samp::write_mask(p_[c].samp, words, n_words, st_[c])) {
+            !fn::samp::upload_mask(p_[c].samp, table.data(), st_[c])) {
+            // best effort: reset the cards that took the mask, so a partial failure leaves no stale card mask
+            for (int32_t k = 0; k < c; ++k) {
+                cudaSetDevice(m_->device[k]);
+                fn::samp::clear_mask(p_[k].samp, st_[k]);
+            }
             return err.empty() ? fail(err, "token mask upload") : false;
         }
     }

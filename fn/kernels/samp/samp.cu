@@ -2462,29 +2462,31 @@ bool write_params(const card_view & v, const params & p, const options & o, void
            cudaStreamSynchronize(st) == cudaSuccess;
 }
 
-bool write_mask(const card_view & v, const uint32_t * words, int32_t n_words, void * stream) {
-    constexpr int32_t want = (n_vocab + 31) / 32;
-    if (!view_ok(v) || stream == nullptr || words == nullptr || n_words != want) {
+bool expand_mask(const uint32_t * words, int32_t n_words, std::vector<float> & table) {
+    if (words == nullptr || n_words != mask_words) {
         return false;
     }
-    std::vector<float> table(n_vocab);
+    table.assign(size_t(n_vocab), 0.0f);
     const float off = -std::numeric_limits<float>::infinity();
     bool any = false;
     int32_t id = 0;
-    for (int32_t w = 0; w < want; ++w) {
+    for (int32_t w = 0; w < n_words && id < n_vocab; ++w) {
         const uint32_t bits = words[w];
-        for (int32_t b = 0; b < 32; ++b, ++id) {
+        for (int32_t b = 0; b < 32 && id < n_vocab; ++b, ++id) {
             const bool ok = ((bits >> b) & 1u) != 0u;
             table[size_t(id)] = ok ? 0.0f : off;
             any = any || ok;
         }
     }
-    if (!any) {
+    return any; // an all-disallowed mask would make every logit -INFINITY: refused
+}
+
+bool upload_mask(const card_view & v, const float * table, void * stream) {
+    if (!view_ok(v) || stream == nullptr || table == nullptr) {
         return false;
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    return cudaMemcpyAsync(v.bias, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice, st) ==
-               cudaSuccess &&
+    return cudaMemcpyAsync(v.bias, table, size_t(n_vocab) * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
            cudaStreamSynchronize(st) == cudaSuccess;
 }
 

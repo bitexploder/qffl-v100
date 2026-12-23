@@ -1,8 +1,16 @@
-// QFFL (FL2): vendored from upstream llama.cpp v0.4.1 (commit b29c606e28a01b1bc8c1351026a0fa6e616bf6c4)
-// with two changes: the unused "llama-sampler.h" include is dropped (QFFL has no samplers) and the
-// public C-ABI wrappers at the bottom of this file (llama_grammar_init/free/accept_token_id/mask,
-// declared in include/llama.h) are added. The GBNF parser and pushdown-stack interpreter above are
-// upstream code, unchanged.
+// QFFL (FL2): vendored from upstream llama.cpp v0.4.1 (commit b29c606e28a01b1bc8c1351026a0fa6e616bf6c4).
+// QFFL additions over that baseline (everything else is upstream code):
+//   - the unused "llama-sampler.h" include is dropped (QFFL has no samplers);
+//   - the public C-ABI wrappers at the bottom of this file (llama_grammar_init/free/accept_token_id/
+//     mask, declared in include/llama.h), which never let exceptions or aborts cross the ABI;
+//   - the llama_grammar_mask fast-path layer below: a per-vocab piece cache (decoded code points,
+//     EOG/empty/NUL classification, prefix trie over sorted pieces), self-looping-stack closure,
+//     a prefix-sharing walk over the piece trie, and per-grammar memoization of finished masks;
+//   - the per-vocab piece cache is owned by struct llama_vocab (src/llama-vocab.h), so it dies with
+//     the vocab instead of outliving it under a recycled address;
+//   - parser hardening: checked repetition arithmetic, a max rule count, a grouping-nesting depth
+//     bound, and a transitive-nullable left-recursion check (see MAX_GRAMMAR_RULES and
+//     MAX_GRAMMAR_GROUP_DEPTH below).
 
 #include "llama-grammar.h"
 
@@ -19,9 +27,20 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
-#include <unordered_map>
 
 #define MAX_REPETITION_THRESHOLD 2000
+
+// QFFL: bound on the total number of rules a single grammar may expand to. Repetition desugaring
+// (handle_repetitions) and grouping both synthesize rules, so without a cap a crafted grammar
+// (e.g. "a"{2000}{2000}...) can grow the rule table without bound during parse. The cap also
+// bounds the C++ recursion depth of llama_grammar_detect_left_recursion, which additionally has
+// its own explicit bound (MAX_RECURSION_DEPTH) below.
+#define MAX_GRAMMAR_RULES 16384
+
+// QFFL: bound on nested "(" grouping during parse. Each level of nesting is two parser frames
+// (parse_alternates + parse_sequence); real grammars nest a handful deep.
+#define MAX_GRAMMAR_GROUP_DEPTH 64
+
 //
 // helpers
 //
@@ -438,6 +457,9 @@ uint32_t llama_grammar_parser::generate_symbol_id(const std::string & base_name)
 
 void llama_grammar_parser::add_rule(uint32_t rule_id, const llama_grammar_rule & rule) {
     if (rules.size() <= rule_id) {
+        if (rule_id >= MAX_GRAMMAR_RULES) {
+            throw std::runtime_error("grammar expands beyond the maximum number of rules, please reduce the number of repetitions or rule complexity");
+        }
         rules.resize(rule_id + 1);
     }
     rules[rule_id] = rule;
@@ -469,8 +491,8 @@ const char * llama_grammar_parser::parse_sequence(
     const char * pos = src;
     uint64_t n_prev_rules = 1;
 
-    // use UINT64_MAX as the empty value because we aligned to the proper uint64_t type so -1 can't be used
-    // (though it's technically the same as -1 now)
+    // QFFL: contract for the lambda below: max_times == UINT64_MAX means "no maximum" (the `*`
+    // and `+` desugars pass it explicitly; `{m,n}` passes a parsed bound or UINT64_MAX).
     auto handle_repetitions = [&](uint64_t min_times, uint64_t max_times) {
         bool no_max = max_times == UINT64_MAX;
         if (last_sym_start == rule.size()) {
@@ -503,7 +525,9 @@ const char * llama_grammar_parser::parse_sequence(
             total_rules = min_times;
         }
 
-        if (n_prev_rules * total_rules > MAX_REPETITION_THRESHOLD) {
+        // QFFL: checked form of n_prev_rules * total_rules > MAX_REPETITION_THRESHOLD (the
+        // multiplication could overflow uint64_t before the check); total_rules is always >= 1.
+        if (n_prev_rules > MAX_REPETITION_THRESHOLD / total_rules) {
             throw std::runtime_error("number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity");
         }
 
@@ -517,6 +541,9 @@ const char * llama_grammar_parser::parse_sequence(
         }
 
         uint32_t last_rec_rule_id = 0;
+        // QFFL: max_times < min_times is rejected at parse time (the "{m,n}" branch throws), so
+        // max_times - min_times below cannot wrap; keep the assertion documenting that.
+        GGML_ASSERT(no_max || max_times >= min_times);
         auto n_opt = no_max ? 1 : max_times - min_times;
 
         llama_grammar_rule rec_rule(prev_rule);
@@ -604,9 +631,15 @@ const char * llama_grammar_parser::parse_sequence(
         } else if (*pos == '(') { // grouping
             // parse nested alternates into synthesized rule
             pos = parse_space(pos + 1, true);
+            // QFFL: bound nesting depth; each level costs two parser frames and can synthesize
+            // rules, so deeply nested grouping is a cheap way to blow the stack or the rule table.
+            if (++group_depth > MAX_GRAMMAR_GROUP_DEPTH) {
+                throw std::runtime_error(std::string("grouping nested too deeply (max ") + std::to_string(MAX_GRAMMAR_GROUP_DEPTH) + " levels)");
+            }
             uint32_t n_rules_before = symbol_ids.size();
             uint32_t sub_rule_id = generate_symbol_id(rule_name);
             pos = parse_alternates(pos, rule_name, sub_rule_id, true);
+            --group_depth;
             n_prev_rules = std::max(1u, (uint32_t)symbol_ids.size() - n_rules_before);
             last_sym_start = rule.size();
             // output reference to synthesized rule
@@ -622,10 +655,10 @@ const char * llama_grammar_parser::parse_sequence(
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '*') {
             pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(0, -1);
+            handle_repetitions(0, UINT64_MAX);
         } else if (*pos == '+') {
             pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(1, -1);
+            handle_repetitions(1, UINT64_MAX);
         } else if (*pos == '?') {
             pos = parse_space(pos + 1, is_nested);
             handle_repetitions(0, 1);
@@ -664,7 +697,13 @@ const char * llama_grammar_parser::parse_sequence(
                 throw std::runtime_error(std::string("number of repetitions exceeds sane defaults, please reduce the number of repetitions"));
             }
             if (max_times != UINT64_MAX && max_times > MAX_REPETITION_THRESHOLD) {
-                max_times = UINT64_MAX;
+                // QFFL: a finite max above the threshold used to be silently clamped to UINT64_MAX
+                // (i.e. treated as unbounded), which turns "{2001,3000}" into "2001 or more".
+                // Reject it instead of changing the meaning of the grammar.
+                throw std::runtime_error(std::string("number of repetitions exceeds sane defaults, please reduce the number of repetitions"));
+            }
+            if (max_times < min_times) {
+                throw std::runtime_error(std::string("expecting the upper repetition bound to be >= the lower bound at ") + pos);
             }
             handle_repetitions(min_times, max_times);
         } else {
@@ -967,12 +1006,92 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
     return rejects;
 }
 
+// QFFL: bound on the C++ recursion depth of llama_grammar_detect_left_recursion. The depth is
+// bounded by the rule count (MAX_GRAMMAR_RULES), but a 16384-deep chain of frames could still
+// overflow a small worker-thread stack, so reject (conservatively, as left recursion) past this.
+#define MAX_RECURSION_DEPTH 1024
+
+// QFFL: transitive nullability. A rule is nullable if it has an empty alternative: one that is
+// syntactically empty (starts with ALT/END) or whose elements are all RULE_REFs to nullable rules
+// (e.g. "A ::= B C" with both B and C nullable). The previous in-DFS check only caught the
+// syntactic case, so a left-recursion cycle reachable only through a nullable prefix
+// (A ::= B C / B ::= D / D ::= "" | "x" / C ::= A "y") was missed and the stack interpreter
+// would then spin at runtime. Worklist least fixed point over the rule graph: each alternative
+// starts with a blocker count of its elements, and when a rule becomes nullable every alternative
+// referencing it has its blocker count decremented; an alternative reaching zero makes its owner
+// nullable. O(total elements) rather than O(n_rules * passes), so a 16k-rule grammar cannot make
+// admission quadratic. All RULE_REFs are guaranteed in range by the callers (parse() validates,
+// and the element-array init_impl re-validates); out-of-range refs are conservatively non-nullable.
+static void llama_grammar_compute_nullable(
+        const llama_grammar_rules & rules,
+        std::vector<bool> & nullable) {
+    struct alt_info {
+        size_t owner;
+        size_t blockers;
+    };
+    const size_t n_rules = rules.size();
+    nullable.assign(n_rules, false);
+
+    std::vector<alt_info> alts;
+    std::vector<std::vector<size_t>> dependents(n_rules); // nullable rule -> alternatives referencing it
+
+    for (size_t i = 0; i < n_rules; i++) {
+        size_t current = alts.size();
+        alts.push_back({ i, 0 });
+        for (const auto & elem : rules[i]) {
+            if (elem.type == LLAMA_GRETYPE_END) {
+                break;
+            }
+            if (elem.type == LLAMA_GRETYPE_ALT) {
+                current = alts.size();
+                alts.push_back({ i, 0 });
+                continue;
+            }
+            alts[current].blockers++;
+            if (elem.type == LLAMA_GRETYPE_RULE_REF && elem.value < n_rules) {
+                dependents[elem.value].push_back(current);
+            }
+        }
+    }
+
+    std::deque<uint32_t> queue;
+    for (size_t a = 0; a < alts.size(); a++) {
+        if (alts[a].blockers == 0) {
+            const size_t owner = alts[a].owner;
+            if (!nullable[owner]) {
+                nullable[owner] = true;
+                queue.push_back((uint32_t) owner);
+            }
+        }
+    }
+    while (!queue.empty()) {
+        const size_t rule = queue.front();
+        queue.pop_front();
+        for (size_t a : dependents[rule]) {
+            if (--alts[a].blockers == 0) {
+                const size_t owner = alts[a].owner;
+                if (!nullable[owner]) {
+                    nullable[owner] = true;
+                    queue.push_back((uint32_t) owner);
+                }
+            }
+        }
+    }
+}
+
 static bool llama_grammar_detect_left_recursion(
         const llama_grammar_rules & rules,
         size_t rule_index,
+        size_t depth,
         std::vector<bool> * rules_visited,
         std::vector<bool> * rules_in_progress,
-        std::vector<bool> * rules_may_be_empty) {
+        const std::vector<bool> & nullable) {
+    // QFFL: past the depth bound, conservatively report recursion (the caller rejects the grammar;
+    // for a chain this deep that is the safe direction even though the message says "left recursion")
+    if (depth > MAX_RECURSION_DEPTH) {
+        return true;
+    }
+
     if ((*rules_in_progress)[rule_index]) {
         return true;
     }
@@ -981,30 +1100,15 @@ static bool llama_grammar_detect_left_recursion(
 
     const llama_grammar_rule & rule = rules[rule_index];
 
-    // First check if the rule might produce the empty string. This could be done combined with the second
-    // step but it's more readable as two steps.
-    bool at_rule_start = true;
-    for (size_t i = 0; i < rule.size(); i++) {
-        if (llama_grammar_is_end_of_sequence(&rule[i])) {
-            if (at_rule_start) {
-                (*rules_may_be_empty)[rule_index] = true;
-                break;
-            }
-            at_rule_start = true;
-        } else {
-            at_rule_start = false;
-        }
-    }
-
-    // Second, recurse into leftmost nonterminals (or next-leftmost as long as the previous nonterminal may
-    // be empty)
+    // Recurse into leftmost nonterminals (or next-leftmost as long as the previous nonterminal may
+    // be empty). Nullability is precomputed transitively by llama_grammar_compute_nullable.
     bool recurse_into_nonterminal = true;
     for (size_t i = 0; i < rule.size(); i++) {
         if (rule[i].type == LLAMA_GRETYPE_RULE_REF && recurse_into_nonterminal) {
-            if (llama_grammar_detect_left_recursion(rules, (size_t)rule[i].value, rules_visited, rules_in_progress, rules_may_be_empty)) {
+            if (llama_grammar_detect_left_recursion(rules, (size_t)rule[i].value, depth + 1, rules_visited, rules_in_progress, nullable)) {
                 return true;
             }
-            if (!((*rules_may_be_empty)[(size_t)rule[i].value])) {
+            if (!nullable[(size_t)rule[i].value]) {
                 recurse_into_nonterminal = false;
             }
         } else if (llama_grammar_is_end_of_sequence(&rule[i])) {
@@ -1169,12 +1273,13 @@ struct llama_grammar * llama_grammar_init_impl(
     // Check for left recursion
     std::vector<bool> rules_visited(n_rules);
     std::vector<bool> rules_in_progress(n_rules);
-    std::vector<bool> rules_may_be_empty(n_rules);
+    std::vector<bool> rules_nullable;
+    llama_grammar_compute_nullable(vec_rules, rules_nullable);
     for (size_t i = 0; i < n_rules; i++) {
         if (rules_visited[i]) {
             continue;
         }
-        if (llama_grammar_detect_left_recursion(vec_rules, i, &rules_visited, &rules_in_progress, &rules_may_be_empty)) {
+        if (llama_grammar_detect_left_recursion(vec_rules, i, 0, &rules_visited, &rules_in_progress, rules_nullable)) {
             LLAMA_LOG_ERROR("unsupported grammar, left recursion detected for nonterminal at index %zu", i);
             return nullptr;
         }
@@ -1264,12 +1369,13 @@ struct llama_grammar * llama_grammar_init_impl(
     // Check for left recursion
     std::vector<bool> rules_visited(n_rules);
     std::vector<bool> rules_in_progress(n_rules);
-    std::vector<bool> rules_may_be_empty(n_rules);
+    std::vector<bool> rules_nullable;
+    llama_grammar_compute_nullable(vec_rules, rules_nullable);
     for (size_t i = 0; i < n_rules; i++) {
         if (rules_visited[i]) {
             continue;
         }
-        if (llama_grammar_detect_left_recursion(vec_rules, i, &rules_visited, &rules_in_progress, &rules_may_be_empty)) {
+        if (llama_grammar_detect_left_recursion(vec_rules, i, 0, &rules_visited, &rules_in_progress, rules_nullable)) {
             LLAMA_LOG_ERROR("unsupported grammar, left recursion detected for nonterminal at index %zu\n", i);
             return nullptr;
         }
@@ -1649,15 +1755,17 @@ struct llama_grammar_piece_cache {
 static const uint32_t llama_grammar_contains_single[8] = { 9, 10, 13, 32, 34, 47, 60, 92 };
 static const std::pair<uint32_t, uint32_t> llama_grammar_contains_range[2] = { { 0, 31 }, { 127, 127 } };
 
+// QFFL: the cache lives in the vocab itself (llama_vocab::grammar_piece_cache), so it dies with
+// the vocab instead of outliving it under a recycled address; the mutex below serializes lookups
+// and fills across threads (one global mutex is enough: fills are rare and hold no other locks).
 static std::mutex llama_grammar_piece_cache_mutex;
-static std::unordered_map<const llama_vocab *, std::shared_ptr<const llama_grammar_piece_cache>> llama_grammar_piece_cache_map;
 
 static std::shared_ptr<const llama_grammar_piece_cache> llama_grammar_get_piece_cache(const llama_vocab * vocab, uint32_t n_tokens) {
     {
         std::lock_guard<std::mutex> lock(llama_grammar_piece_cache_mutex);
-        const auto it = llama_grammar_piece_cache_map.find(vocab);
-        if (it != llama_grammar_piece_cache_map.end() && it->second->n_tokens == n_tokens) {
-            return it->second;
+        const auto existing = vocab->grammar_piece_cache;
+        if (existing && existing->n_tokens == n_tokens) {
+            return existing;
         }
     }
 
@@ -1665,9 +1773,9 @@ static std::shared_ptr<const llama_grammar_piece_cache> llama_grammar_get_piece_
     // the first call after startup pays for touching every piece once
     std::lock_guard<std::mutex> lock(llama_grammar_piece_cache_mutex);
 
-    const auto it = llama_grammar_piece_cache_map.find(vocab);
-    if (it != llama_grammar_piece_cache_map.end() && it->second->n_tokens == n_tokens) {
-        return it->second;
+    const auto existing = vocab->grammar_piece_cache;
+    if (existing && existing->n_tokens == n_tokens) {
+        return existing;
     }
 
     auto cache = std::make_shared<llama_grammar_piece_cache>();
@@ -1841,9 +1949,8 @@ static std::shared_ptr<const llama_grammar_piece_cache> llama_grammar_get_piece_
         }
     }
 
-    auto & slot = llama_grammar_piece_cache_map[vocab];
-    slot = std::move(cache);
-    return slot;
+    vocab->grammar_piece_cache = std::move(cache);
+    return vocab->grammar_piece_cache;
 }
 
 //

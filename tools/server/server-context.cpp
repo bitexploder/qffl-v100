@@ -1334,11 +1334,22 @@ private:
                 v.push_back("reasoning_budget_message (" + why + ")");
             }
         }
-        // (team fnfl-constrained, 2026-12-22) Phase 1: USER grammar with lazy==true is not wired
-        // through the per-step mask seam; refuse cleanly. OUTPUT_FORMAT is forced lazy=false by
-        // server-common.cpp, and TOOL_CALLS is unenforced (post-hoc tool-call parser handles).
-        if (s.grammar.type == COMMON_GRAMMAR_TYPE_USER && s.grammar_lazy) {
-            v.push_back("USER grammar with grammar_lazy=true (only non-lazy grammars are enforced)");
+        // (team fnfl-constrained, 2026-12-22) Phase 1: only OUTPUT_FORMAT and USER with lazy=false are
+        // wired through the per-step mask seam; TOOL_CALLS is unenforced (post-hoc tool-call parser handles).
+        // server-common.cpp forces lazy=false for OUTPUT_FORMAT; refuse a lazy OUTPUT_FORMAT/USER grammar
+        // cleanly instead of letting it run silently unenforced.
+        const bool grammar_output_or_user =
+            s.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT || s.grammar.type == COMMON_GRAMMAR_TYPE_USER;
+        if (grammar_output_or_user && s.grammar_lazy) {
+            v.push_back("OUTPUT_FORMAT/USER grammar with grammar_lazy=true (only non-lazy grammars are enforced)");
+        }
+        // The engine refuses grammar combined with ignore_eos or a reasoning budget (reasoning_budget >= 0):
+        // the budget's forced close writes the sampler's one forced token, which the grammar mask does not gate
+        // (fnfl_set_sampling backstop). Refuse the combination early with a clean 4xx instead of failing later.
+        if (server_grammar::server_slot_grammar::is_enforceable(s.grammar.type, s.grammar_lazy) &&
+            (s.ignore_eos || s.reasoning_budget_tokens >= 0)) {
+            v.push_back("grammar with ignore_eos or reasoning_budget_tokens >= 0 (the engine refuses the combination; "
+                        "use reasoning_budget_tokens -1 with grammar)");
         }
         std::string msg;
         for (const auto & f : v) {
@@ -1384,13 +1395,35 @@ private:
                 slot.release();
                 return false;
             }
+            slot.grammar.reset(); // defensive: an unconstrained/TOOL_CALLS task never inherits a grammar
             return true;
         }
 
         if (sp.grammar.empty() ||
             !server_grammar::server_slot_grammar::is_enforceable(sp.grammar.type, sp.grammar_lazy)) {
             fs.grammar = false;
+            slot.grammar.reset(); // defensive: a slot never carries a previous task's grammar into an unconstrained one
             return true;
+        }
+
+        // The mask width is the engine's contract: fnfl_token_mask_words() is the single source of
+        // truth and fnfl_set_token_mask requires exactly that width. A non-positive width or a vocab
+        // that does not fit in it is an engine-mask seam regression, not a client error.
+        const int32_t mask_words = fnfl_token_mask_words();
+        if (mask_words <= 0) {
+            SLT_ERR(slot, "FNFL grammar: engine mask word count %d is not positive\n", mask_words);
+            send_error(slot, "FNFL grammar: engine mask word count is not positive (engine-mask seam regression)",
+                       ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        if ((int64_t) n_vocab > (int64_t) mask_words * 32) {
+            SLT_ERR(slot, "FNFL grammar: vocab %d does not fit in engine mask width %d words\n", n_vocab, mask_words);
+            send_error(slot, "FNFL grammar: vocab does not fit in the engine mask width (engine-mask seam regression)",
+                       ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
         }
 
         if (!slot.grammar) {
@@ -1398,17 +1431,16 @@ private:
         }
         std::string grammar_err;
         if (!slot.grammar->init(vocab, common_grammar_value(sp.grammar), sp.grammar.type,
-                                slot.task->params.chat_parser_params.generation_prompt, grammar_err)) {
+                                slot.task->params.chat_parser_params.generation_prompt, mask_words, grammar_err)) {
             SLT_ERR(slot, "FNFL grammar init failed: %s\n", grammar_err.c_str());
             send_error(slot, "FNFL grammar init failed: " + grammar_err, ERROR_TYPE_INVALID_REQUEST);
-            slot.grammar.reset();
             slot.release();
             return false;
         }
         fs.grammar = true;
-        SLT_INF(slot, "FNFL grammar enabled: type=%s, n_vocab=%d, n_words=%d\n",
+        SLT_INF(slot, "FNFL grammar enabled: type=%s, n_vocab=%d, mask_words=%d\n",
                 slot.grammar->type() == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT ? "output_format" : "user",
-                (int) llama_vocab_n_tokens(vocab), slot.grammar->mask_words());
+                (int) n_vocab, slot.grammar->mask_words());
         return true;
     }
 
@@ -1421,9 +1453,16 @@ private:
             return false;
         }
         std::string err;
-        if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
-            send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
-            slot.grammar.reset();
+        const fnfl_status st = fnfl_set_sampling(engine, slot.id, fs, err);
+        if (st != FNFL_OK) {
+            // A bad request is the client's fault; not-built and engine-internal failures are not.
+            // (The grammar combinations the engine refuses -- split engine, ignore_eos, reasoning
+            // budget -- are already refused at admission by fnfl_refused / try_init_slot_grammar.)
+            SLT_ERR(slot, "FNFL: set_sampling failed: %s\n", err.c_str());
+            send_error(slot, "FNFL: " + err,
+                       st == FNFL_BAD_REQUEST ? ERROR_TYPE_INVALID_REQUEST
+                       : st == FNFL_NOT_BUILT ? ERROR_TYPE_NOT_SUPPORTED
+                                              : ERROR_TYPE_SERVER);
             slot.release();
             return false;
         }
@@ -1436,7 +1475,6 @@ private:
                 SLT_ERR(slot, "FNFL grammar: initial mask upload failed: %s\n", mask_err.c_str());
                 send_error(slot, "FNFL grammar: initial mask upload failed: " + mask_err,
                            ERROR_TYPE_SERVER);
-                slot.grammar.reset();
                 slot.release();
                 return false;
             }
@@ -2308,15 +2346,15 @@ private:
         // (team fnfl-constrained, 2026-12-22) Per-slot grammar: while grammar is active the engine
         // returns exactly one token per step (engine-mask forces 1-token generate). Accept it
         // before any early return; on accept failure or n_tokens!=1, fail the request cleanly.
-        // No-throw envelope: an exception from the underlying GBNF wrapper still releases the slot
-        // instead of killing the process.
+        // Failure paths follow the engine_failed pattern: send_error + prompt_clear + release.
+        // (release() -> reset() destroys slot.grammar, so no explicit grammar.reset() is needed.)
         if (slot.grammar && slot.grammar->active()) {
             if (r.n_tokens != 1) {
                 SLT_ERR(slot, "FNFL grammar: engine returned %d tokens (expected 1)\n", (int) r.n_tokens);
                 send_error(slot, "FNFL grammar: step returned " + std::to_string(r.n_tokens) +
                                  " tokens, expected 1 (engine-mask seam regression)",
                            ERROR_TYPE_SERVER);
-                slot.grammar.reset();
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
@@ -2325,17 +2363,21 @@ private:
             try {
                 ok = slot.grammar->accept(r.tokens[0], accept_err);
             } catch (const std::exception & e) {
+                // Defensive envelope: the GBNF C ABI wrappers never throw across the ABI, but an
+                // unexpected C++ exception here must release the slot, not kill the process.
                 SLT_ERR(slot, "FNFL grammar: accept threw: %s\n", e.what());
                 send_error(slot, std::string("FNFL grammar: accept threw: ") + e.what(), ERROR_TYPE_SERVER);
-                slot.grammar.reset();
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
             if (!ok) {
+                // The engine only returns tokens inside the mask we uploaded, so a grammar rejection
+                // here is an engine-mask invariant violation, not a client error.
                 SLT_ERR(slot, "FNFL grammar: token %d rejected: %s\n", (int) r.tokens[0], accept_err.c_str());
                 send_error(slot, "FNFL grammar: token rejected (" + accept_err + ")",
-                           ERROR_TYPE_INVALID_REQUEST);
-                slot.grammar.reset();
+                           ERROR_TYPE_SERVER);
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
@@ -2426,24 +2468,28 @@ private:
         // (team fnfl-constrained, 2026-12-22) After a non-terminal step with an active grammar,
         // recompute the allowed-token mask and upload it so the next fnfl_step respects the
         // grammar state we just advanced through r.tokens[0]. Skipped when r.end -- the slot
-        // has finished, no next step. Grammar exceptions translate to a clean slot release.
+        // has finished, no next step. Failure paths follow the engine_failed pattern:
+        // send_error + prompt_clear + release. (release() -> reset() destroys slot.grammar, so no
+        // explicit grammar.reset() is needed.)
         if (slot.grammar && slot.grammar->active() && !r.end) {
             std::string mask_err;
             bool ok = false;
             try {
                 ok = slot.grammar->recompute_mask(mask_err);
             } catch (const std::exception & e) {
+                // Defensive envelope: recompute_mask never throws across the C ABI, but an
+                // unexpected C++ exception here must release the slot, not kill the process.
                 SLT_ERR(slot, "FNFL grammar: mask recompute threw: %s\n", e.what());
                 send_error(slot, std::string("FNFL grammar: mask recompute threw: ") + e.what(),
                            ERROR_TYPE_SERVER);
-                slot.grammar.reset();
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
             if (!ok) {
                 SLT_ERR(slot, "FNFL grammar: mask recompute failed: %s\n", mask_err.c_str());
                 send_error(slot, "FNFL grammar: mask recompute failed: " + mask_err, ERROR_TYPE_SERVER);
-                slot.grammar.reset();
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
@@ -2452,7 +2498,7 @@ private:
                                     slot.grammar->mask_words(), upd_err) != FNFL_OK) {
                 SLT_ERR(slot, "FNFL grammar: token-mask upload failed: %s\n", upd_err.c_str());
                 send_error(slot, "FNFL grammar: token-mask upload failed: " + upd_err, ERROR_TYPE_SERVER);
-                slot.grammar.reset();
+                prompt_clear(slot);
                 slot.release();
                 return;
             }
@@ -4160,6 +4206,8 @@ void server_routes::init_routes() {
 
         // validate input
         json data = json::parse(req.body);
+        // See post_completions: strip the admission layer's internal grammar-type key from raw bodies.
+        data.erase("__qffl_internal_grammar_type");
         if (data.contains("prompt") && !data.at("prompt").is_string()) {
             // prompt is optional
             res->error(format_error_response("\"prompt\" must be a string", ERROR_TYPE_INVALID_REQUEST));
@@ -4218,7 +4266,12 @@ void server_routes::init_routes() {
 
     this->post_completions = [this](const server_http_req & req) {
         auto res = create_response();
-        const json body = json::parse(req.body);
+        json body = json::parse(req.body);
+        // (team fnfl-constrained, 2026-12-22) The admission layer marks internal grammar state under
+        // __qffl_internal_grammar_type; the raw completions path must not forward internal keys into
+        // the schema. Strip it defensively (erasing an absent key is a no-op). The chat/Responses/
+        // Anthropic routes use body_parsed and must keep the key -- do not strip there.
+        body.erase("__qffl_internal_grammar_type");
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -4228,7 +4281,9 @@ void server_routes::init_routes() {
 
     this->post_completions_oai = [this](const server_http_req & req) {
         auto res = create_response();
-        const json body = json::parse(req.body);
+        json body = json::parse(req.body);
+        // See post_completions: strip the admission layer's internal grammar-type key.
+        body.erase("__qffl_internal_grammar_type");
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,

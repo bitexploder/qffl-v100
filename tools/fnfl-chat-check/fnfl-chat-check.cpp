@@ -20,6 +20,7 @@
 #include "llama.h"
 #include "log.h"
 #include "server-common.h"
+#include "server-constrained-check.h"
 #include "server-reasoning-check.h"
 #include "server-schema.h"
 #include "server-task.h"
@@ -254,6 +255,8 @@ int main(int argc, char ** argv) {
                                    { tc }, fnfl_think_utf8_entry, fixture);
     // FBH1 K2: the model's own closing tag after a forced close, through the filter and both routes' renderers
     g_fail += reasoning_check_close({ vocab, params_base, logit_bias_eog, opt }, open, close, { tc });
+    // constrained-output admission and GBNF runtime/mask checks
+    g_fail += constrained_check({ vocab, params_base, logit_bias_eog, opt });
     llama_vocab_free(vocab);
     std::printf("chat-check: %s (%d failed)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

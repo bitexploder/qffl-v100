@@ -342,6 +342,8 @@ class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
     bool _dotall;
+    // strict mode (request admission): unsupported constructs are errors, never silent fallbacks
+    bool _strict;
     std::map<std::string, std::string> _rules;
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
@@ -393,6 +395,12 @@ private:
         } catch (const unsupported_pattern & err) {
             // revert rules
             _rules = std::move(rules_snapshot);
+            if (_strict) {
+                // strict mode (admission): an unsupported pattern is a hard error, never the
+                // "accepting any string" fallback that would silently weaken the constraint
+                _errors.push_back("Unsupported pattern " + pattern + " (" + err.what() + ")");
+                return "";
+            }
             _warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
             return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
         } catch (const invalid_pattern & err) {
@@ -812,7 +820,7 @@ private:
     }
 
 public:
-    explicit common_chat_schema_converter(bool dotall) : _dotall(dotall) {
+    explicit common_chat_schema_converter(bool dotall, bool strict = false) : _dotall(dotall), _strict(strict) {
         _rules["space"] = SPACE_RULE;
     }
 
@@ -1006,6 +1014,24 @@ std::string json_schema_to_grammar(const common_json & schema, bool force_gbnf) 
 
 std::string json_schema_to_grammar(const common_chat_schema_document & schema) {
     common_chat_schema_converter converter(false);
+    converter.visit(*schema.root, "");
+    converter.check_errors();
+    return converter.format_grammar();
+}
+
+// Strict conversion for request admission (team qffl-rework): always produces GBNF (never the llguidance
+// passthrough), and every construct that cannot be converted faithfully (e.g. a `pattern` without a GBNF
+// equivalent) is an error instead of a warning + silent "any string" fallback.
+std::string json_schema_to_grammar_strict(const common_json & schema) {
+    try {
+        return json_schema_to_grammar_strict(common_chat_schema_from_json(schema));
+    } catch (const std::runtime_error & e) {
+        throw std::invalid_argument(std::string("JSON schema conversion failed:\n") + e.what());
+    }
+}
+
+std::string json_schema_to_grammar_strict(const common_chat_schema_document & schema) {
+    common_chat_schema_converter converter(/*dotall=*/false, /*strict=*/true);
     converter.visit(*schema.root, "");
     converter.check_errors();
     return converter.format_grammar();

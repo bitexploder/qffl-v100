@@ -919,8 +919,8 @@ run_status engine::set_sampling(int32_t slot, const request_options & o) {
     if (!fn::think::check(o.think, err_)) {
         return failed(run_status::bad_request, "set_sampling: " + err_);
     }
-    // target::set_sampling rewrites the params whole (force -1) and the bias table (zeros unless o.bias): the previous
-    // request's constrained-output mask and forced token do not survive
+    // target::set_sampling rewrites the params whole (force -1) and the bias table (zeros: logit bias is refused, so
+    // the table is always rewritten): the previous request's constrained-output mask and forced token do not survive
     if (!x.t->set_sampling(o.sampling, err_)) {
         return failed(run_status::bad_request, err_);
     }
@@ -945,7 +945,9 @@ run_status engine::set_token_mask(int32_t slot, const uint32_t * words, int32_t 
                           "'s request is not constrained (fnfl_sampling::grammar is off; call fnfl_set_sampling first)");
     }
     if (!x.t->set_token_mask(words, n_words, err_)) {
-        return failed(run_status::bad_request, "set_token_mask: " + err_);
+        // the C API (fnfl_set_token_mask) already refused a malformed request with FNFL_BAD_REQUEST; what is left here
+        // is the device's own failure (CUDA, upload), a server error, not the caller's request
+        return failed(run_status::error, "set_token_mask: " + err_);
     }
     return run_status::ok;
 }
@@ -961,7 +963,7 @@ run_status engine::clear_token_mask(int32_t slot) {
                       "clear_token_mask: slot " + std::to_string(slot) + "'s read is in progress");
     }
     if (!x.t->clear_token_mask(err_)) {
-        return failed(run_status::bad_request, "clear_token_mask: " + err_);
+        return failed(run_status::error, "clear_token_mask: " + err_);
     }
     return run_status::ok;
 }

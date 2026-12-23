@@ -4,6 +4,7 @@
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/fnfl.h"
 #include "fn/kernels/qsa/qsa.h"
+#include "fn/kernels/samp/samp.h"
 #include "fn/loader/run_load.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
@@ -712,6 +713,16 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
         err = "constrained output (fnfl_sampling::grammar token masks) is not supported on a split engine";
         return FNFL_NOT_BUILT;
     }
+    if (params.grammar && (params.ignore_eos || params.reasoning_budget >= 0)) {
+        // engine backstop: the shell must not ask for both. Grammar ends at the shell's accept() rejection, and a
+        // reasoning budget's forced close writes the sampler's one forced token (samp::params::force), which the
+        // grammar mask does not gate
+        err = "constrained output (fnfl_sampling::grammar) refuses ignore_eos and reasoning_budget >= 0: the budget's "
+              "forced close writes the sampler's one forced token, which the grammar mask does not gate, and grammar "
+              "ends at the shell's accept() rejection, not at the budget; use reasoning_budget -1 (unlimited) with "
+              "grammar";
+        return FNFL_BAD_REQUEST;
+    }
     fn::runtime::request_options o;
     o.sampling.temp = params.temperature;
     o.sampling.top_k = params.top_k;
@@ -747,6 +758,10 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
     return st;
 }
 
+int32_t fnfl_token_mask_words() {
+    return fn::samp::mask_words;
+}
+
 fnfl_status fnfl_set_token_mask(fnfl_engine * engine, int32_t slot, const uint32_t * words, int32_t n_words,
                                 std::string & err) {
     if (engine == nullptr) {
@@ -761,7 +776,7 @@ fnfl_status fnfl_set_token_mask(fnfl_engine * engine, int32_t slot, const uint32
         err = "token mask: no words";
         return FNFL_BAD_REQUEST;
     }
-    const int32_t want = (fn::samp::n_vocab + 31) / 32;
+    const int32_t want = fnfl_token_mask_words();
     if (n_words != want) {
         err = "token mask: n_words " + std::to_string(n_words) + ", expected " + std::to_string(want) + " for a " +
               std::to_string(fn::samp::n_vocab) + "-token vocabulary";

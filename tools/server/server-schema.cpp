@@ -2,6 +2,7 @@
 
 #include "json-schema-to-grammar.h"
 #include "log.h"
+#include "server-grammar.h"
 
 
 namespace server_schema {
@@ -210,32 +211,55 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     //
     // Restored for team fnfl-constrained, 2026-12-22: a /v1/completions caller can supply either a JSON
     // schema (json_schema; converted to GBNF here, typed as OUTPUT_FORMAT) or a raw GBNF grammar string
-    // (grammar). The grammar's type is taken from grammar_type ("tool_calls", "output_format" or empty);
-    // anything else is USER. Empty schemas mean "any object" ({"type":"object"}).
+    // (grammar). The grammar's type is taken from __qffl_internal_grammar_type ("tool_calls", "output_format"
+    // or empty); anything else is USER. Empty schemas mean "any object" ({"type":"object"}).
+    //
+    // Rewritten for team qffl-rework (task_mxznoiga_003d_dc632i, items B + D):
+    //   * json_schema and grammar are mutually exclusive on a request: both non-null is a 400. The chat
+    //     path no longer forwards raw json_schema/response_format (server-common.cpp resolves the
+    //     constraint into the parser's grammar plus the internal grammar-type key), so a coexistence
+    //     seen here is always a client error.
+    //   * Null means absent on both keys (clients can send null to request the server default).
+    //   * Type-checked reads: a non-object "json_schema" or a non-string "grammar" is a 400, never a
+    //     silently ignored constraint (json_value swallows type errors and returns the default).
+    //   * Conversion is strict (json_schema_to_grammar_strict): always GBNF — never the llguidance
+    //     passthrough, which the grammar driver cannot consume — and constructs that cannot be
+    //     converted faithfully (e.g. an unconvertible "pattern") are errors, not warnings with a
+    //     silent "accept any string" fallback. This handler is the admission gate for raw /completion
+    //     bodies, which never pass through oaicompat_chat_params_parse's strict admission.
     add((new field_json("json_schema"))
         ->add_alias("grammar")
-        ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema takes precedence if both are provided")
+        ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. They are mutually exclusive")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             auto & params = ctx.params;
-            if (data.contains("json_schema") && !data.contains("grammar")) {
-                try {
-                    auto schema = json_value(data, "json_schema", json::object());
-                    if (schema.is_object() && schema.empty()) {
-                        // an empty schema means any object
-                        schema["type"] = "object";
-                    }
-                    SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
-                    std::string grammar_str = json_schema_to_grammar(schema);
-                    SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());
-                    params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
-                } catch (const std::exception & e) {
-                    throw std::runtime_error(std::string("\"json_schema\": ") + e.what());
+            const bool has_schema  = data.contains("json_schema") && !data.at("json_schema").is_null();
+            const bool has_grammar = data.contains("grammar") && !data.at("grammar").is_null();
+            if (has_schema && has_grammar) {
+                throw std::runtime_error("Cannot use both \"json_schema\" and \"grammar\"");
+            }
+            if (has_schema) {
+                if (!data.at("json_schema").is_object()) {
+                    throw std::runtime_error("\"json_schema\" must be a JSON object");
                 }
-            } else {
-                std::string grammar_str = json_value(data, "grammar", std::string());
+                auto schema = data.at("json_schema");
+                if (schema.empty()) {
+                    // an empty schema means any object
+                    schema["type"] = "object";
+                }
+                SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
+                std::string grammar_str = json_schema_to_grammar_strict(schema);
+                SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());
+                params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
+            } else if (has_grammar) {
+                if (!data.at("grammar").is_string()) {
+                    throw std::runtime_error("\"grammar\" must be a string");
+                }
+                std::string grammar_str = data.at("grammar").get<std::string>();
                 if (!grammar_str.empty()) {
-                    // grammar_type is set by the chat path / future clients; default USER for raw GBNF.
-                    std::string grammar_type = json_value(data, "grammar_type", std::string());
+                    // __qffl_internal_grammar_type is written by the chat parser (server-common.cpp) and
+                    // stripped from raw client bodies (server-context.cpp post_completions); raw
+                    // /completion grammars are USER unless the internal key says otherwise.
+                    std::string grammar_type = json_value(data, "__qffl_internal_grammar_type", std::string());
                     if (grammar_type == "tool_calls") {
                         params.sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, std::move(grammar_str)};
                     } else if (grammar_type == "output_format") {
@@ -504,6 +528,7 @@ task_params eval_llama_cmpl_schema(
                 const std::vector<llama_logit_bias> & logit_bias_eog,
                 const json & data) {
     task_params params;
+    const bool budget_given = reasoning_budget_given(data);
 
     // Sampling parameter defaults are loaded from the global server context (but individual requests can still override them)
     params.sampling      = params_base.sampling;
@@ -531,6 +556,54 @@ task_params eval_llama_cmpl_schema(
     // eval all fields in the schema
     for (const auto & f : schema) {
         f->eval(ctx, data);
+    }
+
+    // (team qffl-rework, task_mxznoiga_003d_dc632i, item C) Admission for enforceable grammars:
+    //   * OUTPUT_FORMAT/USER grammar with grammar_lazy=true is refused (Phase 1 only enforces
+    //     non-lazy OUTPUT_FORMAT/USER; lazy would run silently unenforced).
+    //   * A client-supplied stop string (direct /completion: params.antiprompt; on the chat path
+    //     user stops were already refused and template additional_stops are allowed) is refused
+    //     because it can truncate grammar output.
+    //   * ignore_eos is refused (the grammar would never finish).
+    //   * An explicit per-request reasoning budget >= 0 is refused (its forced close writes the
+    //     sampler's one forced token, which the grammar mask does not gate); an inherited server
+    //     default >= 0 is auto-disabled (-1) so ordinary constrained requests work.
+    // TOOL_CALLS grammars are deliberately unenforced in Phase 1 (post-hoc tool-call parser), so
+    // they are exempt. The slot-side backstop in server-context.cpp refuses the same combinations
+    // for tasks that reach it by another route.
+    const bool grammar_nonempty = !params.sampling.grammar.empty();
+    const auto grammar_type = params.sampling.grammar.type;
+    if (grammar_nonempty && params.sampling.grammar_lazy
+        && server_grammar::server_slot_grammar::is_enforceable(grammar_type, false)) {
+        throw std::invalid_argument(
+            "grammar_lazy=true is not supported with OUTPUT_FORMAT/USER grammar (only non-lazy grammars are enforced)");
+    }
+    const bool enforceable_grammar =
+        grammar_nonempty && server_grammar::server_slot_grammar::is_enforceable(grammar_type, params.sampling.grammar_lazy);
+    if (enforceable_grammar) {
+        const bool from_chat = data.contains("__qffl_internal_grammar_type");
+        bool nonempty_antiprompt = false;
+        for (const auto & word : params.antiprompt) {
+            if (!word.empty()) {
+                nonempty_antiprompt = true;
+                break;
+            }
+        }
+        if (!from_chat && nonempty_antiprompt) {
+            throw std::invalid_argument(
+                "Custom stop sequences are not supported with grammar-constrained output");
+        }
+        if (params.sampling.ignore_eos) {
+            throw std::invalid_argument(
+                "ignore_eos is not supported with grammar-constrained output");
+        }
+        if (budget_given && params.sampling.reasoning_budget_tokens >= 0) {
+            throw std::invalid_argument(
+                "An explicit reasoning budget >= 0 is not supported with grammar-constrained output; use -1 or omit the budget");
+        }
+        if (params.sampling.reasoning_budget_tokens >= 0) {
+            params.sampling.reasoning_budget_tokens = -1;
+        }
     }
 
     // post-processing
