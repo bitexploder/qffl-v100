@@ -805,6 +805,26 @@ int grammar_runtime_checks(const constrained_check_ctx & c) {
                "init " + std::to_string(h != nullptr) + ", mask failed " + std::to_string(sweep_failed) +
                    ", ms " + std::to_string(sweep_ms));
         llama_grammar_free(h);
+
+        // Singleton expansions alone fit the budget, but scanning all tops per ID does not.
+        root = "root ::= ";
+        for (int id = 1; id <= 30000; ++id) {
+            if (id > 1) {
+                root += " | ";
+            }
+            root += "<[" + std::to_string(id) + "]> \"a\"";
+        }
+        exp.replace(0, exp.find('\n'), root);
+        const auto scan_start = std::chrono::steady_clock::now();
+        h = init(exp);
+        const bool scan_failed = h && !llama_grammar_mask(h, words.data(), words.size());
+        const auto scan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - scan_start).count();
+        report(scan_failed && scan_ms < 2000,
+               "grammar runtime: K=11 30000 named IDs hit cumulative token sweep limit within 2s",
+               "init " + std::to_string(h != nullptr) + ", mask failed " + std::to_string(scan_failed) +
+                   ", ms " + std::to_string(scan_ms));
+        llama_grammar_free(h);
     }
     {
         // left recursion reachable only through nullable prefixes: B -> D (nullable) and C -> A

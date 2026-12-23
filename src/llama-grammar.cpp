@@ -2249,6 +2249,11 @@ static void llama_grammar_walk_token_sweep(llama_grammar_walk_ctx & ctx,
         auto it = named.find(id);
         verdict & result = it == named.end() ? other : it->second;
         if (result == unknown) {
+            // Even a singleton match requires scanning every token top for this ID.
+            sweep_states += tops.size();
+            if (sweep_states > MAX_GRAMMAR_ADVANCE_STEPS) {
+                throw std::runtime_error("grammar token sweep exceeds the cumulative expansion limit");
+            }
             llama_grammar_stacks next;
             llama_grammar_stack_set seen;
             result = unmatched;
